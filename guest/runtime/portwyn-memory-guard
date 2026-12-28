@@ -1,0 +1,425 @@
+#!/usr/bin/python3 -I
+"""Supervise pinned earlyoom and protect desktop processes without cmdline reads.
+
+The native, mlocked earlyoom owns selection, signals and PSI/low-memory policy.
+This small supervisor only sets kernel OOM priorities and records its notice.
+Never protect a desktop ancestor with -1000: games inherit that immunity.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+
+# comm holds 15 characters and Unreal renames its main thread, so a game can't be
+# recognised by name. Name what isn't one. earlyoom reads these as POSIX EREs.
+PROTECTED = re.compile(r'^(init|labwc|Xwayland|Xorg|openbox|picom|seatd|'
+                       r'portwyn-([^m]|memory).*|steam|steamwebhelper|steam-runtime.*|'
+                       r'pipewire.*|wireplumber|pw-audio.*|'
+                       r'dbus-daemon|waybar|tint2|plank|pcmanfm.*|earlyoom)$')
+# Ending one of these frees about 20 MB and breaks the game that needs it.
+WINE_HELPERS = re.compile(r'^(wine.*|(start|services|explorer|plugplay|svchost|rpcss|steam|'
+                          r'tabtip|conhost|cmd|xalia)\.exe|FEXServer)$')
+# Browser and launcher pages go before the game: they can be opened again.
+WEB_PAGES = re.compile(r'^(CrRendererMain|chromium)$')
+PROTECTED_EXES = {'steam', 'steamwebhelper', 'labwc', 'Xwayland', 'portwyn-agent'}
+NOTICES = Path('/run/portwyn/memory-notices')
+
+
+def memory_snapshot(pid, proc=Path('/proc')):
+    """Read identity and pressure immediately; exited victims have explicit nulls."""
+    result = dict(parent_pid=None, parent_program=None, rss_kib=None,
+                  mem_available_kib=None, swap_used_kib=None, psi=None)
+    try:
+        # stat's comm may itself contain spaces and ')' characters.
+        fields = (proc / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+        parent = int(fields[1])
+        result['parent_pid'] = parent
+        result['parent_program'] = (proc / str(parent) / 'comm').read_text().strip()[:64]
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        status = (proc / str(pid) / 'status').read_text()
+        match = re.search(r'^VmRSS:\s+(\d+) kB', status, re.M)
+        if match:
+            result['rss_kib'] = int(match[1])
+    except OSError:
+        pass
+    try:
+        info = {key: int(value.split()[0]) for line in (proc / 'meminfo').read_text().splitlines()
+                for key, value in [line.split(':', 1)]}
+        result['mem_available_kib'] = info['MemAvailable']
+        result['swap_used_kib'] = info['SwapTotal'] - info['SwapFree']
+    except (OSError, KeyError, ValueError):
+        pass
+    try:
+        result['psi'] = (proc / 'pressure/memory').read_text()[:1024].strip()
+    except OSError:
+        pass
+    return result
+
+
+def protect_processes(proc=Path('/proc'), known=None):
+    """Set OOM priorities. With `known` (a set), only PIDs not in it are read.
+
+    Reading comm/exe/oom_score_adj of every process four times a second cost
+    the guard 2-10% of a core during games; callers pass `known` between full
+    rescans, which still catch a renamed or exec'd process within seconds.
+    """
+    seen = set(filter(str.isdecimal, os.listdir(proc)))
+    for pid in seen if known is None else seen - known:
+        entry = os.path.join(proc, pid)
+        try:
+            with open(entry + '/comm') as stream:
+                name = stream.read().strip()
+            protected = PROTECTED.fullmatch(name)
+            if not protected:
+                # A renamed Steam helper still outranks a preferred victim.
+                try:
+                    exe = os.path.basename(os.readlink(entry + '/exe'))
+                    protected = exe.removesuffix(' (deleted)') in PROTECTED_EXES
+                except OSError:
+                    pass
+            score = Path(entry, 'oom_score_adj')
+            current = int(score.read_text())
+            # A game started by Steam inherits its protection; take that back.
+            target = -900 if protected else 300 if name == 'CrRendererMain' else max(current, 0)
+            if current not in (-1000, target):  # Preserve deliberate immunity.
+                score.write_text(str(target))
+        except (OSError, ValueError):
+            continue  # Process exited, or the kernel forbids changing its score.
+    return seen
+
+
+def read_meminfo(proc=Path('/proc')):
+    return {key: int(value.split()[0]) for line in (proc / 'meminfo').read_text().splitlines()
+            for key, value in [line.split(':', 1)]}
+
+
+def psi_avg10(path, kind):
+    """avg10 of the `some` or `full` line of a PSI file, or None."""
+    try:
+        for line in path.read_text().splitlines():
+            if line.startswith(kind + ' '):
+                return float(line.split('avg10=', 1)[1].split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def vmstat_value(name, proc=Path('/proc')):
+    try:
+        for line in (proc / 'vmstat').read_text().splitlines():
+            key, _, value = line.partition(' ')
+            if key == name:
+                return int(value)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+MIB = 1024
+# Written by portwyn-agent while macOS is short of memory.
+MAC_MEMORY = Path('/run/portwyn/mac-memory')
+MAC_STEP_MIB = {'warning': 128, 'critical': 256}
+
+
+def mac_memory(path, now):
+    """How short of memory the Mac says it is, or None. An old report has run out."""
+    try:
+        level, until = path.read_text().split()
+        return level if level in MAC_STEP_MIB and now < float(until) else None
+    except (OSError, ValueError):
+        return None
+
+
+def trim_kib(meminfo, io_some, memory_full, refault_kib_per_s, step_mib=64):
+    """KiB of cold page cache to reclaim now, or 0.
+
+    Page cache is never free memory, so free-page reporting can't return it to
+    the Mac, and the Mac already caches the disk image file itself. Small
+    steps from the oldest generation keep Linux's cache near a floor without
+    evicting a working set: no trim while the disk is busy (a game loading),
+    while the kernel is already reclaiming, or while trimmed pages come back.
+    """
+    total = meminfo.get('MemTotal', 0)
+    file_kib = meminfo.get('Active(file)', 0) + meminfo.get('Inactive(file)', 0)
+    inactive = meminfo.get('Inactive(file)', 0)
+    floor = max(256 * MIB, total // 16)
+    if io_some is None or memory_full is None:
+        return 0
+    if io_some > 10 or memory_full > 0.5 or refault_kib_per_s > 4 * MIB:
+        return 0
+    amount = min(step_mib * MIB, inactive, file_kib - floor)
+    return amount if amount >= 8 * MIB else 0
+
+
+class CacheTrimmer:
+    """Proactive reclaim of cold file pages through the root `memory.reclaim`.
+
+    `swappiness=0` limits the kernel to file pages; anonymous memory and
+    tmpfs are never touched here (zram and earlyoom own those). The private
+    cgroup2 mount enables no controllers and creates no groups.
+
+    While the Mac is short of memory the steps are larger and come every second.
+    Once a program reads trimmed files again that stops for five minutes, so a
+    game can't keep loading what the Mac keeps asking for.
+    """
+    INTERVAL = 5.0
+    MAX_INTERVAL = 60.0
+    MAC_INTERVAL = 1.0
+    MAC_HOLD = 300.0
+
+    def __init__(self, mount=Path('/run/portwyn/memory-cgroup'), proc=Path('/proc'),
+                 clock=time.monotonic, mac=MAC_MEMORY):
+        self.mount, self.proc, self.clock, self.mac = mount, proc, clock, mac
+        self.mac_level = None
+        self.mac_after = 0.0
+        self.reclaim = None
+        self.interval = self.INTERVAL
+        self.next_due = 0.0
+        self.last_refaults = None
+        self.last_sample = None
+        self.trimmed_kib = self.reloaded_kib = 0
+        self.report_due = 0.0
+
+    def start(self):
+        reclaim = self.mount / 'memory.reclaim'
+        try:
+            if not reclaim.exists():
+                self.mount.mkdir(parents=True, exist_ok=True)
+                subprocess.run(['mount', '-t', 'cgroup2', 'cgroup2', str(self.mount)],
+                               check=True, capture_output=True, timeout=10)
+            if not reclaim.exists():
+                raise OSError('memory.reclaim is missing')
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f'PORTWYN_MEMORY_GUARD_DEGRADED:cache-trim:{error}', flush=True)
+            return False
+        self.reclaim = reclaim
+        print('PORTWYN_MEMORY_CACHE_TRIM_READY:step_mib=64:interval_s=5:swappiness=0', flush=True)
+        return True
+
+    def tick(self):
+        if self.reclaim is None:
+            return 0
+        now = self.clock()
+        level = mac_memory(self.mac, now)
+        if level != self.mac_level:
+            self.mac_level = level
+            print(f'PORTWYN_MEMORY_MAC_SHORT:{level or "no"}', flush=True)
+        fast = level is not None and now >= self.mac_after
+        if now < (min(self.next_due, (self.last_sample or 0) + self.MAC_INTERVAL) if fast
+                  else self.next_due):
+            return 0
+        refaults = vmstat_value('workingset_refault_file', self.proc)
+        rate = 0.0
+        if refaults is not None and self.last_refaults is not None and self.last_sample is not None:
+            elapsed = max(now - self.last_sample, 0.001)
+            rate = max(refaults - self.last_refaults, 0) * 4 / elapsed  # 4 KiB guest pages
+            self.reloaded_kib += max(refaults - self.last_refaults, 0) * 4
+        self.last_refaults, self.last_sample = refaults, now
+        try:
+            meminfo = read_meminfo(self.proc)
+        except (OSError, ValueError):
+            meminfo = {}
+        if rate > 4 * MIB:
+            self.mac_after, fast = now + self.MAC_HOLD, False
+        amount = trim_kib(meminfo, psi_avg10(self.proc / 'pressure/io', 'some'),
+                          psi_avg10(self.proc / 'pressure/memory', 'full'), rate,
+                          MAC_STEP_MIB[level] if fast else 64)
+        # Back off while trimmed pages are read again; recover when quiet.
+        self.interval = (min(self.interval * 2, self.MAX_INTERVAL) if rate > 4 * MIB
+                         else self.INTERVAL)
+        self.next_due = now + self.interval
+        if amount:
+            try:
+                self.reclaim.write_text(f'{amount * 1024} swappiness=0')
+            except OSError as error:
+                if error.errno != 11:  # EAGAIN: reclaimed less than asked.
+                    print(f'PORTWYN_MEMORY_GUARD_DEGRADED:cache-trim:{error}', flush=True)
+                    self.reclaim = None
+                    return 0
+            self.trimmed_kib += amount
+        if self.trimmed_kib and now >= self.report_due:
+            file_kib = meminfo.get('Active(file)', 0) + meminfo.get('Inactive(file)', 0)
+            print(f'PORTWYN_MEMORY_CACHE_TRIMMED:requested_mib={self.trimmed_kib // MIB}'
+                  f':file_cache_mib={file_kib // MIB}:reloaded_mib={self.reloaded_kib // MIB}', flush=True)
+            self.trimmed_kib = self.reloaded_kib = 0
+            self.report_due = now + 60
+        return amount
+
+
+def player_name(pid, name, proc=Path('/proc')):
+    """The name a player knows. cwd, unlike cmdline, needs no mmap lock."""
+    if name == 'chromium':
+        return 'The web browser'
+    if name == 'CrRendererMain':
+        return 'A launcher’s web page'
+    try:
+        folders = os.readlink(proc / str(pid) / 'cwd').split('/steamapps/common/', 1)
+        if len(folders) == 2 and folders[1]:
+            return folders[1].split('/', 1)[0]
+    except OSError:
+        pass
+    if name.endswith('Thread'):
+        return 'A game'
+    return re.sub(r'\.(e|ex|exe)?$', '', name) or name
+
+
+def record_notice(pid, name, action, actor='Portwyn', notices=NOTICES,
+                  log_path=Path('/var/log/portwyn/memory.log'), snapshot=None, title=None):
+    # comm is untrusted text. JSON encodes it; never interpret it as shell/markup.
+    name = ''.join(char if char.isprintable() else '?' for char in name[:64])
+    reason = 'Guest memory ran low or sustained memory stalls threatened the desktop.'
+    event = dict(id=time.time_ns(), pid=pid, program=name, action=action, actor=actor, reason=reason)
+    event.update(snapshot or memory_snapshot(pid))
+    message = f'{actor} {action} {name} (PID {pid}). {reason}'
+    marker = 'PORTWYN_MEMORY_NOTICE:' + json.dumps(event, ensure_ascii=True)
+    print(marker, flush=True)
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open('a') as log:
+            log.write(marker + '\n')
+    except OSError as error:
+        print(f'PORTWYN_MEMORY_GUARD_DEGRADED:notice-log:{error}', flush=True)
+    try:
+        notices.mkdir(parents=True, exist_ok=True)
+        notice = notices / f"{event['id']}-{pid}.json"
+        temporary = notice.with_suffix('.tmp')
+        # The title is for the player's dialog only, not for logs or telemetry.
+        temporary.write_text(json.dumps(dict(event, title=title or player_name(pid, name))))
+        temporary.chmod(0o644)
+        temporary.replace(notice)
+        # Keep a small boot-local queue, rather than overwriting concurrent kills.
+        for old in sorted(notices.glob('*.json'))[:-64]:
+            old.unlink(missing_ok=True)
+    except OSError as error:
+        print(f'PORTWYN_MEMORY_GUARD_DEGRADED:notice-file:{error}', flush=True)
+    print(message, flush=True)
+
+
+def notify(notices=NOTICES, log_path=Path('/var/log/portwyn/memory.log'), proc=Path('/proc')):
+    pid = int(os.environ['EARLYOOM_PID'])
+    snapshot = memory_snapshot(pid, proc)
+    title = player_name(pid, os.environ.get('EARLYOOM_NAME', 'program'), proc)
+    action = 'asked to stop' if (proc / str(pid)).exists() else 'stopped'
+    record_notice(pid, os.environ.get('EARLYOOM_NAME', 'program'), action,
+                  notices=notices, log_path=log_path, snapshot=snapshot, title=title)
+
+
+def kernel_notice(record, notices=NOTICES, log_path=Path('/var/log/portwyn/memory.log')):
+    # MGLRU's kernel OOM relief valve can race earlyoom. Those kills must have
+    # the same visible explanation, labelled with their actual actor.
+    match = re.search(r'Killed process (\d+) \((.*)\) total-vm:', record)
+    if not match:
+        return False
+    record_notice(int(match[1]), match[2], 'stopped', actor='Linux',
+                  notices=notices, log_path=log_path)
+    return True
+
+
+def read_kernel_notices(fd):
+    for _ in range(64):
+        try:
+            record = os.read(fd, 8192)
+        except BlockingIOError:
+            break
+        except OSError as error:
+            if error.errno == 32:  # EPIPE: reader fell behind the printk ring.
+                continue
+            raise
+        if not record:
+            break
+        kernel_notice(record.decode('utf-8', errors='replace'))
+
+
+def run_guard():
+    try:
+        Path('/proc/self/oom_score_adj').write_text('-1000')
+    except OSError as error:
+        print(f'PORTWYN_MEMORY_GUARD_DEGRADED:self-protection:{error}', flush=True)
+    protect_processes()
+    kernel_log = None
+    try:
+        kernel_log = os.open('/dev/kmsg', os.O_RDONLY | os.O_NONBLOCK)
+        os.lseek(kernel_log, 0, os.SEEK_END)
+    except OSError as error:
+        if kernel_log is not None:
+            os.close(kernel_log)
+        kernel_log = None
+        print(f'PORTWYN_MEMORY_GUARD_DEGRADED:kernel-notices:{error}', flush=True)
+    trimmer = CacheTrimmer()
+    if not trimmer.start():
+        trimmer = None
+    env = dict(os.environ, PORTWYN_EARLYOOM_PSI='1', PORTWYN_EARLYOOM_NO_CMDLINE='1',
+               PORTWYN_EARLYOOM_SAFE_DESKTOP='1')
+    child = None
+    try:
+        child = subprocess.Popen(['/usr/local/bin/earlyoom', '-m', '3,1', '-s', '100,100',
+                              '-r', '30', '--sort-by-rss', '--ignore-root-user',
+                              '--ignore', f'{PROTECTED.pattern}|{WINE_HELPERS.pattern}',
+                              '--prefer', WEB_PAGES.pattern,
+                              # -N runs after kill_wait, when identity/RSS are
+                              # usually gone. v1.9.0's -P waits up to 200 ms.
+                                  '-P', '/usr/local/sbin/portwyn-memory-notify'], env=env)
+        print('PORTWYN_MEMORY_GUARD_READY:earlyoom=1.9.0:mem_term=3:mem_kill=1:psi_full_term=10:psi_full_kill=25:psi_headroom=20', flush=True)
+        known, ticks = None, 0
+        while child.poll() is None:
+            # New processes every second, everything every five seconds.
+            if ticks % 4 == 0:
+                known = protect_processes(known=None if ticks % 20 == 0 else known)
+            ticks += 1
+            if trimmer is not None:
+                trimmer.tick()
+            if kernel_log is not None:
+                try:
+                    read_kernel_notices(kernel_log)
+                except OSError as error:
+                    print(f'PORTWYN_MEMORY_GUARD_DEGRADED:kernel-notices:{error}', flush=True)
+                    os.close(kernel_log)
+                    kernel_log = None
+            time.sleep(0.25)
+        raise RuntimeError(f'earlyoom exited with status {child.returncode}')
+    finally:
+        if kernel_log is not None:
+            os.close(kernel_log)
+        if child is not None:
+            if child.poll() is None:
+                child.terminate()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+def serve():
+    def stop(_sig, _frame):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    delay = 1
+    while True:
+        started = time.monotonic()
+        try:
+            run_guard()
+        except Exception as error:
+            print(f'PORTWYN_MEMORY_GUARD_DEGRADED:{error}:retry={delay}', flush=True)
+        if time.monotonic() - started >= 60:
+            delay = 1
+        time.sleep(delay)
+        delay = min(delay * 2, 30)
+
+
+if __name__ == '__main__':
+    try:
+        if '--notify' in sys.argv:
+            notify()
+        else:
+            serve()
+    except Exception as error:
+        print(f'PORTWYN_MEMORY_GUARD_DEGRADED:{error}', flush=True)

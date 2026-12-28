@@ -1,0 +1,23 @@
+Subject: Start with a 128 MiB code buffer
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0055
+Upstream: no change found, main starts at 16 MiB
+
+Growing starts an empty buffer, so everything was translated again at 16, 32
+and 64 MiB. Memory is used only as the buffer fills.
+
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index 1ee79c1..d087956 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -14,8 +14,8 @@
+ #endif
+ 
+ namespace FEXCore::CPU {
+-static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+-// We don't want to move above 128MB atm because that means we will have to encode longer jumps
++// A larger buffer starts empty, so growing translates everything again. Memory is only used as the buffer fills.
++static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 128;
+ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 512;
+ 
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)

@@ -1,0 +1,81 @@
+Subject: kk: check converted storage buffer reads once
+
+Every storage buffer load had two bounds checks: ours in NIR (0202), with one
+select for the offset and one for each result, and the converter's own. Ours
+also kept neighbouring loads apart, so Metal couldn't merge them.
+
+When the converter checks, a 32-bit load now has only its check. Wider loads
+keep one compare: a load that isn't wholly inside starts at an offset outside
+of every buffer, and the converter reads zero for it. Loads of 8 and 16 bits
+and shaders without the converter's check keep the old code.
+
+A descriptor larger than 4 GiB - 64 bytes contains that offset. A wide load
+past its end can return words from its last 64 bytes instead of zero.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0357.
+Upstream: main has no shader converter path.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -114,8 +114,9 @@ msc_bounds_mode(void)
+ 
+ /* The converter's check is the only bounds check uniform-buffer loads have on
+  * this path, and what makes a load through a null buffer descriptor read
+- * zero. Storage-buffer accesses have their own check in NIR
+- * (msc_lower_ssbo_bounds, see msc_ssbo_bounds below); buffer device addresses
++ * zero. Storage-buffer accesses have a check in NIR too
++ * (msc_lower_ssbo_bounds, see msc_ssbo_bounds below), which leaves to the
++ * converter what that does as well; buffer device addresses
+  * and vertex pulling (kk_msc_vertex.h) keep theirs in every mode. Vulkan
+  * requires bounds-checked buffer access only with robustBufferAccess,
+  * robustBufferAccess2 or the equivalent pipeline robustness; a shader
+@@ -2560,7 +2561,14 @@ msc_ssbo_checked(nir_builder *b, nir_intrinsic_instr *access, nir_def *size,
+  * hoisted and merged. Offset 0 is always readable: every buffer's memory
+  * extends KK_BUFFER_TAIL_PAD bytes past its end, and null, unwritten and
+  * out-of-range descriptors point at the device's zero table with size 0.
+- * Vulkan lets an access wider than 32 bits be checked as a whole. */
++ * Vulkan lets an access wider than 32 bits be checked as a whole.
++ *
++ * With `data` the converter checks as well: it compares the first word's index
++ * with the size and reads through a null pointer when it is outside, which
++ * yields zero. That is all a single word needs. A wider load that isn't wholly
++ * inside only has to start at an offset outside of every buffer. */
++#define MSC_OUTSIDE_OFFSET (0u - 2 * KK_BUFFER_TAIL_PAD)
++
+ static bool
+ msc_lower_ssbo_select_bounds(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+@@ -2570,11 +2578,20 @@ msc_lower_ssbo_select_bounds(nir_builder *b, nir_intrinsic_instr *intr, void *da
+    nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) & ~MSC_ACCESS_SELECT_BOUNDS);
+    const unsigned bytes = intr->def.bit_size / 8 * intr->def.num_components;
+    assert(bytes <= KK_BUFFER_TAIL_PAD);
++   const bool converter_checks = data && intr->def.bit_size >= 32 &&
++                                 nir_intrinsic_align(intr) >= 4;
++   if (converter_checks && bytes == 4)
++      return true;
+    b->cursor = nir_before_instr(&intr->instr);
+    nir_def *size = nir_get_ssbo_size(b, 32, intr->src[0].ssa);
+    nir_def *offset = intr->src[1].ssa;
+    nir_def *valid = nir_iand(b, nir_uge_imm(b, size, bytes),
+       nir_uge(b, nir_iadd_imm(b, size, -(int)bytes), offset));
++   if (converter_checks) {
++      nir_src_rewrite(&intr->src[1], nir_bcsel(b, valid, offset,
++         nir_imm_int(b, (int)MSC_OUTSIDE_OFFSET)));
++      return true;
++   }
+    nir_src_rewrite(&intr->src[1], nir_bcsel(b, valid, offset, nir_imm_int(b, 0)));
+    b->cursor = nir_after_instr(&intr->instr);
+    nir_def_rewrite_uses_after(&intr->def, nir_bcsel(b, valid, &intr->def,
+@@ -3243,7 +3260,9 @@ passes_done:
+       .remap_binding = msc_remap, .callback_context = &layout,
+    };
+    dxil_spirv_nir_lower_bindless(nir, &bindless);
+-   nir_shader_intrinsics_pass(nir, msc_lower_ssbo_select_bounds, nir_metadata_none, NULL);
++   nir_shader_intrinsics_pass(nir, msc_lower_ssbo_select_bounds, nir_metadata_none,
++      (void *)(uintptr_t)(msc_worker_result ? msc_worker_bounds_check :
++                                              msc_needs_bounds_check(info)));
+    if (msc_selects_pointer(nir)) {
+       *reason = "MSC selected buffer pointer unsupported";
+       goto done;

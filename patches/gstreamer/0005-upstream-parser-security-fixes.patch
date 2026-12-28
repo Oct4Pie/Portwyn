@@ -1,0 +1,689 @@
+Parser security fixes that 0004 leaves out.
+Base: gstreamer bf6ce1d64a (1.22.5) with 0001-0004. 
+
+- !13437 (CVE-2026-127014): MP4 protection data was read as the wrong type.
+- !11794: ID3 sizes, and a volume tag read past its data.
+- !12637: lists of mixed types were compared with the wrong function.
+Adapted to 1.22: fields it lacks in !13437, the unsync loop in !11794, and
+only the comparison and the list check from !12637.
+https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/13437
+https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/11794
+https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/12637
+
+diff --git a/subprojects/gst-plugins-base/gst-libs/gst/tag/id3v2.c b/subprojects/gst-plugins-base/gst-libs/gst/tag/id3v2.c
+index f2b38ca..cdbdc52 100644
+--- a/subprojects/gst-plugins-base/gst-libs/gst/tag/id3v2.c
++++ b/subprojects/gst-plugins-base/gst-libs/gst/tag/id3v2.c
+@@ -149,11 +149,11 @@ empty:
+ }
+ 
+ guint8 *
+-id3v2_ununsync_data (const guint8 * unsync_data, guint32 * size)
++id3v2_ununsync_data (const guint8 * unsync_data, gsize * size)
+ {
+   const guint8 *end;
+   guint8 *out, *uu;
+-  guint out_size;
++  gsize out_size;
+ 
+   uu = out = g_malloc (*size);
+ 
+@@ -170,7 +170,8 @@ id3v2_ununsync_data (const guint8 * unsync_data, guint32 * size)
+   }
+ 
+   out_size = uu - out;
+-  GST_DEBUG ("size after un-unsyncing: %u (before: %u)", out_size, *size);
++  GST_DEBUG ("size after un-unsyncing: %" G_GSIZE_FORMAT " (before: %"
++      G_GSIZE_FORMAT ")", out_size, *size);
+ 
+   *size = out_size;
+   return out;
+@@ -399,40 +400,35 @@ convert_fid_to_v240 (gchar * frame_id)
+ /* add unknown or unhandled ID3v2 frames to the taglist as binary blobs */
+ static void
+ id3v2_add_id3v2_frame_blob_to_taglist (ID3TagsWorking * work,
+-    guint8 * frame_data, guint frame_size)
++    const guint8 * frame_data, guint frame_size)
+ {
+   GstBuffer *blob;
+   GstSample *sample;
+-#if 0
+   GstCaps *caps;
+   gchar *media_type;
+-#endif
+   guint i;
++  gchar frame_id[5] = "";
+ 
+   blob = gst_buffer_new_and_alloc (frame_size);
+   gst_buffer_fill (blob, 0, frame_data, frame_size);
+ 
+-  sample = gst_sample_new (blob, NULL, NULL, NULL);
+-  gst_buffer_unref (blob);
+-
+   /* Sanitize frame id */
+   for (i = 0; i < 4; i++) {
+     if (!g_ascii_isalnum (frame_data[i]))
+-      frame_data[i] = '_';
++      frame_id[i] = '_';
++    else
++      frame_id[i] = g_ascii_tolower (frame_data[i]);
+   }
+ 
+-#if 0
+   media_type = g_strdup_printf ("application/x-gst-id3v2-%c%c%c%c-frame",
+-      g_ascii_tolower (frame_data[0]), g_ascii_tolower (frame_data[1]),
+-      g_ascii_tolower (frame_data[2]), g_ascii_tolower (frame_data[3]));
++      frame_id[0], frame_id[1], frame_id[2], frame_id[3]);
+   caps = gst_caps_new_simple (media_type, "version", G_TYPE_INT,
+       (gint) ID3V2_VER_MAJOR (work->hdr.version), NULL);
+-  gst_buffer_set_caps (blob, caps);
+-  gst_caps_unref (caps);
+   g_free (media_type);
+-#endif
+ 
+-  /* gst_util_dump_mem (GST_BUFFER_DATA (blob), GST_BUFFER_SIZE (blob)); */
++  sample = gst_sample_new (blob, caps, NULL, NULL);
++  gst_buffer_unref (blob);
++  gst_caps_unref (caps);
+ 
+   gst_tag_list_add (work->tags, GST_TAG_MERGE_APPEND,
+       GST_TAG_ID3V2_FRAME, sample, NULL);
+diff --git a/subprojects/gst-plugins-base/gst-libs/gst/tag/id3v2.h b/subprojects/gst-plugins-base/gst-libs/gst/tag/id3v2.h
+index 07cdf58..ffb18dd 100644
+--- a/subprojects/gst-plugins-base/gst-libs/gst/tag/id3v2.h
++++ b/subprojects/gst-plugins-base/gst-libs/gst/tag/id3v2.h
+@@ -34,34 +34,34 @@ guint id3v2_read_synch_uint (const guint8 * data, guint size);
+ #define ID3V2_VERSION 0x0400
+ #define ID3V2_VER_MAJOR(v) ((v) >> 8)
+ #define ID3V2_VER_MINOR(v) ((v) & 0xff)
+-   
++
+ typedef struct {
+   guint16 version;
+   guint8 flags;
+   guint32 size;
+-    
+-  guint8 *frame_data;
+-  guint32 frame_data_size;
++
++  const guint8 *frame_data;
++  gsize frame_data_size;
+ 
+   guint32 ext_hdr_size;
+   guint8 ext_flag_bytes;
+-  guint8 *ext_flag_data;  
++  const guint8 *ext_flag_data;
+ } ID3v2Header;
+ 
+ typedef struct {
+   ID3v2Header hdr;
+-  
++
+   GstBuffer *buffer;
+   GstTagList *tags;
+ 
+   /* Current frame decoding */
+-  guint cur_frame_size;
++  gsize cur_frame_size;
+   gchar *frame_id;
+   guint16 frame_flags;
+-  
+-  guint8 *parse_data;
+-  guint parse_size;
+-  
++
++  const guint8 *parse_data;
++  gsize parse_size;
++
+   /* To collect day/month from obsolete TDAT frame if it exists */
+   guint pending_month;
+   guint pending_day;
+@@ -112,7 +112,7 @@ enum {
+ /* From id3v2frames.c */
+ gboolean id3v2_parse_frame (ID3TagsWorking *work);
+ 
+-guint8 * id3v2_ununsync_data (const guint8 * unsync_data, guint32 * size);
++guint8 * id3v2_ununsync_data (const guint8 * unsync_data, gsize * size);
+ 
+ GstDebugCategory * id3v2_ensure_debug_category (void);
+ 
+diff --git a/subprojects/gst-plugins-base/gst-libs/gst/tag/id3v2frames.c b/subprojects/gst-plugins-base/gst-libs/gst/tag/id3v2frames.c
+index f39659b..ccc89ac 100644
+--- a/subprojects/gst-plugins-base/gst-libs/gst/tag/id3v2frames.c
++++ b/subprojects/gst-plugins-base/gst-libs/gst/tag/id3v2frames.c
+@@ -52,8 +52,8 @@ static void parse_obsolete_tdat_frame (ID3TagsWorking * work);
+ static gboolean id3v2_tag_to_taglist (ID3TagsWorking * work,
+     const gchar * tag_name, const gchar * tag_str);
+ /* Parse a single string into an array of gchar* */
+-static void parse_split_strings (guint8 encoding, gchar * data, gint data_size,
+-    GArray ** out_fields);
++static void parse_split_strings (guint8 encoding, const gchar * data,
++    gsize data_size, GArray ** out_fields);
+ static void free_tag_strings (GArray * fields);
+ static gboolean
+ id3v2_genre_fields_to_taglist (ID3TagsWorking * work, const gchar * tag_name,
+@@ -72,8 +72,8 @@ id3v2_parse_frame (ID3TagsWorking * work)
+   const gchar *tag_name;
+   gboolean result = FALSE;
+   gint i;
+-  guint8 *frame_data = work->hdr.frame_data;
+-  guint frame_data_size = work->cur_frame_size;
++  const guint8 *frame_data = work->hdr.frame_data;
++  gsize frame_data_size = work->cur_frame_size;
+   gchar *tag_str = NULL;
+   GArray *tag_fields = NULL;
+   guint8 *uu_data = NULL;
+@@ -118,11 +118,12 @@ id3v2_parse_frame (ID3TagsWorking * work)
+     }
+     frame_data += 4;
+     frame_data_size -= 4;
+-    GST_LOG ("Un-unsynced data size %d (of %d)", work->parse_size,
+-        frame_data_size);
++    GST_LOG ("Un-unsynced data size %" G_GSIZE_FORMAT " (of %" G_GSIZE_FORMAT
++        ")", work->parse_size, frame_data_size);
+     if (work->parse_size > frame_data_size) {
+-      GST_WARNING ("ID3v2 frame %s data has invalid size %d (>%d)",
+-          work->frame_id, work->parse_size, frame_data_size);
++      GST_WARNING ("ID3v2 frame %s data has invalid size %" G_GSIZE_FORMAT
++          " (>%" G_GSIZE_FORMAT ")", work->frame_id, work->parse_size,
++          frame_data_size);
+       return FALSE;
+     }
+   }
+@@ -159,8 +160,9 @@ id3v2_parse_frame (ID3TagsWorking * work)
+     }
+     if (destSize != work->parse_size) {
+       GST_WARNING
+-          ("Decompressing ID3v2 frame %s did not produce expected size %d bytes (got %lu)",
+-          tag_name, work->parse_size, destSize);
++          ("Decompressing ID3v2 frame %s did not produce expected size %"
++          G_GSIZE_FORMAT " bytes (got %lu)", tag_name, work->parse_size,
++          destSize);
+       g_free (uncompressed_data);
+       g_free (uu_data);
+       return FALSE;
+@@ -258,7 +260,7 @@ parse_comment_frame (ID3TagsWorking * work)
+   language[2] = g_ascii_tolower (work->parse_data[3]);
+   language[3] = '\0';
+ 
+-  parse_split_strings (encoding, (gchar *) work->parse_data + 4,
++  parse_split_strings (encoding, (const gchar *) work->parse_data + 4,
+       work->parse_size - 4, &fields);
+ 
+   if (fields == NULL || fields->len < 2) {
+@@ -323,16 +325,16 @@ parse_text_identification_frame (ID3TagsWorking * work)
+     return NULL;
+ 
+   encoding = work->parse_data[0];
+-  parse_split_strings (encoding, (gchar *) work->parse_data + 1,
++  parse_split_strings (encoding, (const gchar *) work->parse_data + 1,
+       work->parse_size - 1, &fields);
+   if (fields) {
+     if (fields->len > 0) {
+-      GST_LOG ("Read %d fields from Text ID frame of size %d with encoding %d"
+-          ". First is '%s'", fields->len, work->parse_size - 1, encoding,
+-          g_array_index (fields, gchar *, 0));
++      GST_LOG ("Read %d fields from Text ID frame of size %" G_GSIZE_FORMAT
++          " with encoding %d" ". First is '%s'", fields->len,
++          work->parse_size - 1, encoding, g_array_index (fields, gchar *, 0));
+     } else {
+-      GST_LOG ("Read 0 fields from Text ID frame of size %d with encoding %d",
+-          work->parse_size - 1, encoding);
++      GST_LOG ("Read 0 fields from Text ID frame of size %" G_GSIZE_FORMAT
++          " with encoding %d", work->parse_size - 1, encoding);
+     }
+   }
+ 
+@@ -349,14 +351,15 @@ static gchar *
+ parse_url_link_frame (ID3TagsWorking * work, const gchar ** tag_name)
+ {
+   gsize len;
+-  gchar *nul, *data, *link;
++  gchar *link;
++  const gchar *data, *nul;
+ 
+   *tag_name = NULL;
+ 
+   if (work->parse_size == 0)
+     return NULL;
+ 
+-  data = (gchar *) work->parse_data;
++  data = (const gchar *) work->parse_data;
+   /* if there's more data then the string is long, we only want to parse the
+    * data up to the terminating zero to g_convert and ignore the rest, as
+    * per spec */
+@@ -411,7 +414,7 @@ parse_user_text_identification_frame (ID3TagsWorking * work,
+ 
+   encoding = work->parse_data[0];
+ 
+-  parse_split_strings (encoding, (gchar *) work->parse_data + 1,
++  parse_split_strings (encoding, (const gchar *) work->parse_data + 1,
+       work->parse_size - 1, &fields);
+ 
+   if (fields == NULL)
+@@ -426,9 +429,9 @@ parse_user_text_identification_frame (ID3TagsWorking * work,
+   *tag_name =
+       gst_tag_from_id3_user_tag ("TXXX", g_array_index (fields, gchar *, 0));
+ 
+-  GST_LOG ("TXXX frame of size %d. Mapped descriptor '%s' to GStreamer tag %s",
+-      work->parse_size - 1, g_array_index (fields, gchar *, 0),
+-      GST_STR_NULL (*tag_name));
++  GST_LOG ("TXXX frame of size %" G_GSIZE_FORMAT
++      ". Mapped descriptor '%s' to GStreamer tag %s", work->parse_size - 1,
++      g_array_index (fields, gchar *, 0), GST_STR_NULL (*tag_name));
+ 
+   if (*tag_name) {
+     ret = g_strdup (g_array_index (fields, gchar *, 1));
+@@ -442,10 +445,10 @@ parse_user_text_identification_frame (ID3TagsWorking * work,
+ }
+ 
+ static gboolean
+-parse_id_string (ID3TagsWorking * work, gchar ** p_str, gint * p_len,
+-    gint * p_datalen)
++parse_id_string (ID3TagsWorking * work, gchar ** p_str, gsize * p_len,
++    gsize * p_datalen)
+ {
+-  gint len, datalen;
++  gsize len, datalen;
+ 
+   if (work->parse_size < 2)
+     return FALSE;
+@@ -459,7 +462,7 @@ parse_id_string (ID3TagsWorking * work, gchar ** p_str, gint * p_len,
+   if (len == 0 || datalen <= 0)
+     return FALSE;
+ 
+-  *p_str = g_strndup ((gchar *) work->parse_data, len);
++  *p_str = g_strndup ((const gchar *) work->parse_data, len);
+   *p_len = len;
+   *p_datalen = datalen;
+ 
+@@ -471,7 +474,7 @@ parse_private_frame_data (ID3TagsWorking * work)
+ {
+   GstBuffer *binary_data = NULL;
+   GstStructure *owner_info = NULL;
+-  guint8 *owner_str = NULL;
++  const guint8 *owner_str = NULL;
+   gsize owner_len;
+   GstSample *priv_frame = NULL;
+ 
+@@ -480,8 +483,7 @@ parse_private_frame_data (ID3TagsWorking * work)
+     return FALSE;
+   }
+ 
+-  owner_str =
+-      (guint8 *) memchr ((guint8 *) work->parse_data, 0, work->parse_size);
++  owner_str = memchr (work->parse_data, 0, work->parse_size);
+ 
+   if (owner_str == NULL) {
+     GST_WARNING ("Invalid PRIV frame received");
+@@ -512,16 +514,18 @@ parse_private_frame_data (ID3TagsWorking * work)
+ static gchar *
+ parse_unique_file_identifier (ID3TagsWorking * work, const gchar ** tag_name)
+ {
+-  gint len, datalen;
+-  gchar *owner_id, *data, *ret = NULL;
++  gsize len, datalen;
++  const gchar *data;
++  gchar *owner_id, *ret = NULL;
+ 
+-  GST_LOG ("parsing UFID frame of size %d", work->parse_size);
++  GST_LOG ("parsing UFID frame of size %" G_GSIZE_FORMAT, work->parse_size);
+ 
+   if (!parse_id_string (work, &owner_id, &len, &datalen))
+     return NULL;
+ 
+-  data = (gchar *) work->parse_data + len + 1;
+-  GST_LOG ("UFID owner ID: %s (+ %d bytes of data)", owner_id, datalen);
++  data = (const gchar *) work->parse_data + len + 1;
++  GST_LOG ("UFID owner ID: %s (+ %" G_GSIZE_FORMAT " bytes of data)", owner_id,
++      datalen);
+ 
+   if (strcmp (owner_id, "http://musicbrainz.org") == 0 &&
+       g_utf8_validate (data, datalen, NULL)) {
+@@ -538,7 +542,7 @@ parse_unique_file_identifier (ID3TagsWorking * work, const gchar ** tag_name)
+ /* parse data and return length of the next string in the given encoding,
+  * including the NUL terminator */
+ static gint
+-scan_encoded_string (guint8 encoding, gchar * data, gint data_size)
++scan_encoded_string (guint8 encoding, const gchar * data, gsize data_size)
+ {
+   gint i;
+ 
+@@ -571,7 +575,7 @@ parse_picture_frame (ID3TagsWorking * work)
+ {
+   guint8 txt_encoding, pic_type;
+   gchar *mime_str = NULL;
+-  gint len, datalen;
++  gsize len, datalen;
+ 
+   GST_LOG ("APIC frame (ID3v2.%u)", ID3V2_VER_MAJOR (work->hdr.version));
+ 
+@@ -589,7 +593,7 @@ parse_picture_frame (ID3TagsWorking * work)
+     if (work->parse_size < 3)
+       goto not_enough_data;
+ 
+-    mime_str = g_strndup ((gchar *) work->parse_data, 3);
++    mime_str = g_strndup ((const gchar *) work->parse_data, 3);
+     len = 3;
+   } else {
+     if (!parse_id_string (work, &mime_str, &len, &datalen))
+@@ -614,14 +618,15 @@ parse_picture_frame (ID3TagsWorking * work)
+   if (work->parse_size < 1 + 1)
+     goto not_enough_data;
+ 
+-  len = scan_encoded_string (txt_encoding, (gchar *) work->parse_data,
++  len = scan_encoded_string (txt_encoding, (const gchar *) work->parse_data,
+       work->parse_size);
+ 
+   if (len < 1)
+     goto error;
+ 
+   /* just skip the description string ... */
+-  GST_LOG ("Skipping description string (%d bytes in original coding)", len);
++  GST_LOG ("Skipping description string (%" G_GSIZE_FORMAT
++      " bytes in original coding)", len);
+ 
+   if (work->parse_size < len + 1)
+     goto not_enough_data;
+@@ -629,12 +634,12 @@ parse_picture_frame (ID3TagsWorking * work)
+   work->parse_data += len;
+   work->parse_size -= len;
+ 
+-  GST_DEBUG ("image data is %u bytes", work->parse_size);
++  GST_DEBUG ("image data is %" G_GSIZE_FORMAT " bytes", work->parse_size);
+ 
+   if (work->parse_size <= 0)
+     goto not_enough_data;
+ 
+-  if (!gst_tag_list_add_id3_image (work->tags, (guint8 *) work->parse_data,
++  if (!gst_tag_list_add_id3_image (work->tags, work->parse_data,
+           work->parse_size, pic_type)) {
+     goto error;
+   }
+@@ -663,16 +668,18 @@ parse_relative_volume_adjustment_two (ID3TagsWorking * work)
+   const gchar *gain_tag_name = NULL;
+   const gchar *peak_tag_name = NULL;
+   gdouble gain_dB, peak_val;
+-  guint64 peak;
+-  guint8 *data, chan, peak_bits;
++  guint64 peak = 0;
++  const guint8 *data;
++  guint8 chan, peak_bits;
+   gchar *id;
+-  gint len, datalen, i;
++  gsize len, datalen, i;
+ 
+   if (!parse_id_string (work, &id, &len, &datalen))
+     return FALSE;
+ 
+   if (datalen < (1 + 2 + 1)) {
+-    GST_WARNING ("broken RVA2 frame, data size only %d bytes", datalen);
++    GST_WARNING ("broken RVA2 frame, data size only %" G_GSIZE_FORMAT " bytes",
++        datalen);
+     g_free (id);
+     return FALSE;
+   }
+@@ -691,6 +698,13 @@ parse_relative_volume_adjustment_two (ID3TagsWorking * work)
+   }
+   data += 1 + 2 + 1;
+   datalen -= 1 + 2 + 1;
++
++  if (datalen < peak_bits / 8) {
++    GST_WARNING ("only %" G_GSIZE_FORMAT
++        " bytes left for %d peak bits, ignoring", datalen, (gint) peak_bits);
++    peak_bits = 0;
++  }
++
+   if (peak_bits == 16) {
+     peak = GST_READ_UINT16_BE (data);
+   } else {
+@@ -934,7 +948,7 @@ id3v2_genre_fields_to_taglist (ID3TagsWorking * work, const gchar * tag_name,
+   gint i;
+ 
+   for (i = 0; i < tag_fields->len; i++) {
+-    gint len;
++    gsize len;
+ 
+     tag_str = g_array_index (tag_fields, gchar *, i);
+     if (tag_str == NULL)
+@@ -947,7 +961,7 @@ id3v2_genre_fields_to_taglist (ID3TagsWorking * work, const gchar * tag_name,
+       /* Check for genre numbers wrapped in parentheses, possibly
+        * followed by a string */
+       while (len >= 2) {
+-        gint pos;
++        gsize pos;
+         gboolean found = FALSE;
+ 
+         /* Double parenthesis ends the numeric genres, but we need
+@@ -996,7 +1010,7 @@ id3v2_genre_fields_to_taglist (ID3TagsWorking * work, const gchar * tag_name,
+ }
+ 
+ static gboolean
+-find_utf16_bom (gchar * data, gint * p_data_endianness)
++find_utf16_bom (const gchar * data, gint * p_data_endianness)
+ {
+   guint16 marker = (GST_READ_UINT8 (data) << 8) | GST_READ_UINT8 (data + 1);
+ 
+@@ -1081,7 +1095,7 @@ beach:
+ }
+ 
+ static void
+-parse_insert_string_field (guint8 encoding, gchar * data, gint data_size,
++parse_insert_string_field (guint8 encoding, const gchar * data, gsize data_size,
+     GArray * fields)
+ {
+   gchar *field = NULL;
+@@ -1184,12 +1198,12 @@ parse_insert_string_field (guint8 encoding, gchar * data, gint data_size,
+ }
+ 
+ static void
+-parse_split_strings (guint8 encoding, gchar * data, gint data_size,
++parse_split_strings (guint8 encoding, const gchar * data, gsize data_size,
+     GArray ** out_fields)
+ {
+   GArray *fields = g_array_new (FALSE, TRUE, sizeof (gchar *));
+-  gint text_pos;
+-  gint prev = 0;
++  gsize text_pos;
++  gsize prev = 0;
+ 
+   g_return_if_fail (out_fields != NULL);
+ 
+diff --git a/subprojects/gst-plugins-good/gst/isomp4/qtdemux.c b/subprojects/gst-plugins-good/gst/isomp4/qtdemux.c
+index a08f481..27b9a0f 100644
+--- a/subprojects/gst-plugins-good/gst/isomp4/qtdemux.c
++++ b/subprojects/gst-plugins-good/gst/isomp4/qtdemux.c
+@@ -2544,6 +2544,43 @@ gst_qtdemux_stream_flush_samples_data (QtDemuxStream * stream)
+   stream->duration_last_moof = 0;
+ }
+ 
++/* protection_scheme_info's actual type is decided by protection_scheme_type.
++ * free its contents only for the type it was allocated for. */
++static void
++gst_qtdemux_stream_free_protection_scheme_info (QtDemuxStream * stream)
++{
++  if (stream->protection_scheme_info) {
++    switch (stream->protection_scheme_type) {
++      case FOURCC_cenc:
++      case FOURCC_cbcs:
++        /* piff uses the same struct and is converted to cenc once fully
++         * parsed, but may be left over if parsing failed halfway */
++      case FOURCC_piff:{
++        QtDemuxCencSampleSetInfo *info =
++            (QtDemuxCencSampleSetInfo *) stream->protection_scheme_info;
++        if (info->default_properties)
++          gst_structure_free (info->default_properties);
++        if (info->crypto_info)
++          g_ptr_array_free (info->crypto_info, TRUE);
++        break;
++      }
++      case FOURCC_aavd:{
++        QtDemuxAavdEncryptionInfo *info =
++            (QtDemuxAavdEncryptionInfo *) stream->protection_scheme_info;
++        if (info->default_properties)
++          gst_structure_free (info->default_properties);
++        break;
++      }
++      default:
++        break;
++    }
++    g_free (stream->protection_scheme_info);
++    stream->protection_scheme_info = NULL;
++  }
++  stream->protection_scheme_type = 0;
++  stream->protection_scheme_version = 0;
++}
++
+ static void
+ gst_qtdemux_stream_clear (QtDemuxStream * stream)
+ {
+@@ -2572,27 +2609,7 @@ gst_qtdemux_stream_clear (QtDemuxStream * stream)
+   stream->redirect_uri = NULL;
+   stream->sent_eos = FALSE;
+   stream->protected = FALSE;
+-  if (stream->protection_scheme_info) {
+-    if (stream->protection_scheme_type == FOURCC_cenc
+-        || stream->protection_scheme_type == FOURCC_cbcs) {
+-      QtDemuxCencSampleSetInfo *info =
+-          (QtDemuxCencSampleSetInfo *) stream->protection_scheme_info;
+-      if (info->default_properties)
+-        gst_structure_free (info->default_properties);
+-      if (info->crypto_info)
+-        g_ptr_array_free (info->crypto_info, TRUE);
+-    }
+-    if (stream->protection_scheme_type == FOURCC_aavd) {
+-      QtDemuxAavdEncryptionInfo *info =
+-          (QtDemuxAavdEncryptionInfo *) stream->protection_scheme_info;
+-      if (info->default_properties)
+-        gst_structure_free (info->default_properties);
+-    }
+-    g_free (stream->protection_scheme_info);
+-    stream->protection_scheme_info = NULL;
+-  }
+-  stream->protection_scheme_type = 0;
+-  stream->protection_scheme_version = 0;
++  gst_qtdemux_stream_free_protection_scheme_info (stream);
+   g_queue_clear_full (&stream->protection_scheme_event_queue,
+       (GDestroyNotify) gst_event_unref);
+   gst_qtdemux_stream_flush_segments_data (stream);
+@@ -2870,6 +2887,11 @@ qtdemux_parse_piff (GstQTDemux * qtdemux, const guint8 * buffer, gint length,
+ 
+   gst_qtdemux_append_protection_system_id (qtdemux, system_id);
+ 
++  /* an existing info object may be for aavd */
++  if (G_UNLIKELY (stream->protection_scheme_info
++          && stream->protection_scheme_type == FOURCC_aavd))
++    gst_qtdemux_stream_free_protection_scheme_info (stream);
++
+   stream->protected = TRUE;
+   stream->protection_scheme_type = FOURCC_cenc;
+ 
+@@ -3935,8 +3957,14 @@ qtdemux_parse_cenc_aux_info (GstQTDemux * qtdemux, QtDemuxStream * stream,
+   g_return_val_if_fail (qtdemux != NULL, FALSE);
+   g_return_val_if_fail (stream != NULL, FALSE);
+   g_return_val_if_fail (br != NULL, FALSE);
+-  g_return_val_if_fail (stream->protected, FALSE);
+-  g_return_val_if_fail (stream->protection_scheme_info != NULL, FALSE);
++
++  if (G_UNLIKELY (!stream->protected || !stream->protection_scheme_info
++          || (stream->protection_scheme_type != FOURCC_cenc
++              && stream->protection_scheme_type != FOURCC_cbcs))) {
++    GST_ERROR_OBJECT (qtdemux,
++        "Got auxiliary information for a non-CENC stream");
++    return FALSE;
++  }
+ 
+   ss_info = (QtDemuxCencSampleSetInfo *) stream->protection_scheme_info;
+ 
+@@ -4163,7 +4191,10 @@ qtdemux_parse_moof (GstQTDemux * qtdemux, const guint8 * buffer, guint length,
+     saiz_node =
+         qtdemux_tree_get_child_by_type_full (traf_node, FOURCC_saiz,
+         &saiz_data);
+-    if (saiz_node) {
++    /* auxiliary info can only be parsed for CENC streams */
++    if (saiz_node && stream != NULL && stream->protected
++        && (stream->protection_scheme_type == FOURCC_cenc
++            || stream->protection_scheme_type == FOURCC_cbcs)) {
+       guint32 info_type = 0;
+       guint64 offset = 0;
+       guint32 info_type_parameter = 0;
+@@ -10957,6 +10988,11 @@ qtdemux_parse_protection_aavd (GstQTDemux * qtdemux,
+   adrm_size = QT_UINT32 (adrm->data);
+   adrm_buf = gst_buffer_new_memdup (adrm->data, adrm_size);
+ 
++  /* an existing info object may be for another protection scheme */
++  if (G_UNLIKELY (stream->protection_scheme_info
++          && stream->protection_scheme_type != FOURCC_aavd))
++    gst_qtdemux_stream_free_protection_scheme_info (stream);
++
+   stream->protection_scheme_type = FOURCC_aavd;
+ 
+   if (!stream->protection_scheme_info)
+@@ -11025,6 +11061,11 @@ qtdemux_parse_protection_scheme_info (GstQTDemux * qtdemux,
+     GST_DEBUG_OBJECT (qtdemux, "sinf box does not contain schm box");
+     return FALSE;
+   }
++  /* an existing info object may be for aavd */
++  if (G_UNLIKELY (stream->protection_scheme_info
++          && stream->protection_scheme_type == FOURCC_aavd))
++    gst_qtdemux_stream_free_protection_scheme_info (stream);
++
+   stream->protection_scheme_type = QT_FOURCC ((const guint8 *) schm->data + 12);
+   stream->protection_scheme_version =
+       QT_UINT32 ((const guint8 *) schm->data + 16);
+diff --git a/subprojects/gstreamer/gst/gstvalue.c b/subprojects/gstreamer/gst/gstvalue.c
+index 6bfb742..48c6341 100644
+--- a/subprojects/gstreamer/gst/gstvalue.c
++++ b/subprojects/gstreamer/gst/gstvalue.c
+@@ -1149,7 +1149,6 @@ gst_value_compare_value_list (const GValue * value1, const GValue * value2)
+   GValue *v2;
+   gint len, to_remove;
+   guint8 *removed;
+-  GstValueCompareFunc compare;
+ 
+   /* get length and do initial length check. */
+   len = vlist1->len;
+@@ -1160,14 +1159,6 @@ gst_value_compare_value_list (const GValue * value1, const GValue * value2)
+   if (len == 0)
+     return GST_VALUE_EQUAL;
+ 
+-  /* We know lists are not empty. do sanity check on first values */
+-  if (G_VALUE_TYPE (&vlist1->fields[0]) != G_VALUE_TYPE (&vlist2->fields[0]))
+-    return GST_VALUE_UNORDERED;
+-
+-  /* Get the compare function */
+-  if (!(compare = gst_value_get_compare_func (&vlist1->fields[0])))
+-    return GST_VALUE_UNORDERED;
+-
+   /* place to mark removed value indices of array2 */
+   removed = g_newa (guint8, len);
+   memset (removed, 0, len);
+@@ -1183,9 +1174,10 @@ gst_value_compare_value_list (const GValue * value1, const GValue * value2)
+       if (removed[j])
+         continue;
+       v2 = &vlist2->fields[j];
+-      /* Note: compare function can be called directly since we know the types
+-       * are identical */
+-      if (compare (v1, v2) == GST_VALUE_EQUAL) {
++      /* Compare each pair on its own. A list may mix types (e.g. a fraction
++       * range and a scalar), so mismatched pairs come back UNORDERED instead
++       * of misapplying one element's compare function to another type. */
++      if (gst_value_compare (v1, v2) == GST_VALUE_EQUAL) {
+         /* mark item as removed now that we found it in array2 and
+          * decrement the number of remaining items in array2. */
+         removed[j] = 1;
+@@ -2629,6 +2621,14 @@ _priv_gst_value_parse_any_list (gchar * s, gchar ** after, GValue * value,
+ 
+     _gst_value_list_append_val (vlist, &list_value);
+ 
++    /* Reject an untyped list or array with incompatible elements (e.g. the
++     * string and int in "{ I420, 1 }"). With no cast each element is typed on
++     * its own. */
++    if (type == G_TYPE_INVALID && element_spec == NULL && vlist->len > 1
++        && !gst_value_list_or_array_are_compatible (&vlist->fields[0],
++            &vlist->fields[vlist->len - 1]))
++      return FALSE;
++
+     while (g_ascii_isspace (*s))
+       s++;
+ 

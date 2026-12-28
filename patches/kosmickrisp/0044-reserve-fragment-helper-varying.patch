@@ -1,0 +1,17 @@
+Subject: kk: reserve fragment helper varying
+
+Lower maxFragmentInputComponents from 128 to 120 to reserve room for a
+driver helper varying.
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -628,7 +628,7 @@
+       .maxGeometryOutputComponents = 128,
+       .maxGeometryOutputVertices = 1024,
+       .maxGeometryTotalOutputComponents = 1024,
+-      .maxFragmentInputComponents = 128,
++      .maxFragmentInputComponents = 120,
+       .maxFragmentOutputAttachments = KK_MAX_RTS,
+       .maxFragmentDualSrcAttachments = 1,
+       .maxFragmentCombinedOutputResources = KK_MAX_DESCRIPTORS,

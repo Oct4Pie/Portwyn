@@ -1,0 +1,147 @@
+Subject: [PATCH] kk: check deferred work only for dirty graphics stages
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn MSC through 0236
+
+Use the existing dirty bits on shader bind and meta restore. Keep the
+draw policy, render target history and query audit on every draw. Skip
+first-use event and timestamp writes after recording the first successful
+use. PORTWYN_KK_MSC_FIRST_USE_CLOCK=0 retains the old timestamp path.
+
+Portwyn MSC only. Upstream checked
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/40763
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/42621
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/16881
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -3968,14 +3968,16 @@
+    }
+    /* Begin/EndRendering keep their attachment load/store and clear work. */
+    cmd->msc_draw_index++;
+-   bool admitted = kk_msc_draw_ready(cmd, kk_msc_draw_can_skip(cmd));
+-   kk_msc_draw_audit(cmd, admitted);
+-   if (!admitted)
++   /* Binding a graphics shader or restoring it after meta work dirties
++    * its stage. A skipped draw returns before the flush clears those bits. */
++   const uint32_t stages = cmd->state.dirty_shaders &
++      BITFIELD_MASK(MESA_SHADER_STAGES) & ~BITFIELD_BIT(MESA_SHADER_COMPUTE);
++   if (!kk_msc_admit_draw(cmd, stages))
+       return;
+    bool resolved_future = false;
+-   for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
++   u_foreach_bit(i, stages) {
+       struct kk_shader *shader = cmd->state.shaders[i];
+-      if (i == MESA_SHADER_COMPUTE || !shader || !shader->future)
++      if (!shader || !shader->future)
+          continue;
+       shader = kk_msc_future_resolve(cmd, shader, cmd->msc_wait_reason);
+       if (!shader)
+diff --git a/src/kosmickrisp/vulkan/kk_draw_skip.h b/src/kosmickrisp/vulkan/kk_draw_skip.h
+--- a/src/kosmickrisp/vulkan/kk_draw_skip.h
++++ b/src/kosmickrisp/vulkan/kk_draw_skip.h
+@@ -62,7 +62,7 @@
+    return view->draw_skip_frames >= minimum;
+ }
+ 
+-bool
++static bool
+ kk_msc_draw_can_skip(struct kk_cmd_buffer *cmd)
+ {
+    struct kk_msc_device *msc = kk_cmd_buffer_device(cmd)->msc;
+@@ -113,7 +113,7 @@
+       (gfx->pipeline_statistics ? 8u : 0u) | (gfx->xfb.enabled ? 16u : 0u);
+ }
+ 
+-void
++static void
+ kk_msc_draw_audit(struct kk_cmd_buffer *cmd, bool admitted)
+ {
+    if (!kk_msc_query_audit_enabled()) return;
+@@ -149,18 +149,16 @@
+    }
+ }
+ 
+-bool
+-kk_msc_draw_ready(struct kk_cmd_buffer *cmd, bool may_skip)
++static bool
++kk_msc_draw_ready(struct kk_cmd_buffer *cmd, bool may_skip, uint32_t stages)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+-   if (!may_skip && cmd->msc_wait_reason && !strcmp(cmd->msc_wait_reason, "ready"))
+-      cmd->msc_wait_reason = "other-caller";
+    if (!dev->msc || !dev->msc->draw_skip_mode) return true;
+    struct kk_future *pending[MESA_SHADER_STAGES];
+    unsigned count = 0;
+-   for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
++   u_foreach_bit(i, stages) {
+       struct kk_shader *shader = cmd->state.shaders[i];
+-      if (i == MESA_SHADER_COMPUTE || !shader || !shader->future) continue;
++      if (!shader || !shader->future) continue;
+       struct kk_future *job = shader->future;
+       int32_t result;
+       if (kk_future_ready_result(job, &result)) {
+@@ -219,3 +217,13 @@
+    }
+    return false;
+ }
++
++bool
++kk_msc_admit_draw(struct kk_cmd_buffer *cmd, uint32_t stages)
++{
++   /* Target history and query accounting still need draws without binds. */
++   bool may_skip = kk_msc_draw_can_skip(cmd);
++   bool admitted = !stages || kk_msc_draw_ready(cmd, may_skip, stages);
++   kk_msc_draw_audit(cmd, admitted);
++   return admitted;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -94,10 +94,8 @@
+ VkResult kk_msc_future_status(struct kk_shader *shader, bool wait);
+ VkResult kk_msc_future_drain(struct kk_device *dev);
+ VkResult kk_msc_prewarm_drain(struct kk_device *dev);
+-bool kk_msc_draw_can_skip(struct kk_cmd_buffer *cmd);
+-bool kk_msc_draw_ready(struct kk_cmd_buffer *cmd, bool may_skip);
++bool kk_msc_admit_draw(struct kk_cmd_buffer *cmd, uint32_t stages);
+ uint32_t kk_msc_query_mask(struct kk_cmd_buffer *cmd);
+-void kk_msc_draw_audit(struct kk_cmd_buffer *cmd, bool admitted);
+ void kk_msc_query_audit_end(struct kk_cmd_buffer *cmd);
+ bool kk_msc_strict(void);
+ const unsigned char *kk_msc_identity(void);
+diff --git a/src/kosmickrisp/vulkan/kk_msc_futures.h b/src/kosmickrisp/vulkan/kk_msc_futures.h
+--- a/src/kosmickrisp/vulkan/kk_msc_futures.h
++++ b/src/kosmickrisp/vulkan/kk_msc_futures.h
+@@ -569,7 +569,7 @@
+    int enabled = __atomic_load_n(&cached_enabled, __ATOMIC_RELAXED);
+    if (enabled < 0) {
+       const char *v = getenv("PORTWYN_KK_MSC_FIRST_USE_CLOCK");
+-      enabled = v && strcmp(v, "0");
++      enabled = !v || strcmp(v, "0");
+       __atomic_store_n(&cached_enabled, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled;
+@@ -585,14 +585,16 @@
+    struct kk_msc_future_data *data = job->data;
+    int32_t ready;
+    if (kk_future_ready_result(job, &ready) && ready == VK_SUCCESS) {
++      /* A completed first use already recorded the event. This includes
++       * another stage from the same job and later pipeline rebinds. */
++      if (msc_first_use_clock_enabled() &&
++          __atomic_load_n(&data->first_use_ns, __ATOMIC_ACQUIRE))
++         return container_of(data->out[shader->future_stage], struct kk_shader, vk);
+       if (!__atomic_exchange_n(&data->first_use_recorded, 1, __ATOMIC_ACQ_REL))
+          msc_future_use_event(data, "ready", VK_SUCCESS, 0, "ready", cmd);
+-      if (!msc_first_use_clock_enabled() ||
+-          !__atomic_load_n(&data->first_use_ns, __ATOMIC_ACQUIRE)) {
+-         uint64_t zero = 0, now = os_time_get_nano();
+-         __atomic_compare_exchange_n(&data->first_use_ns, &zero, now, false,
+-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+-      }
++      uint64_t zero = 0, now = os_time_get_nano();
++      __atomic_compare_exchange_n(&data->first_use_ns, &zero, now, false,
++                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+       return container_of(data->out[shader->future_stage], struct kk_shader, vk);
+    }
+    __atomic_store_n(&data->first_use_recorded, 1, __ATOMIC_RELEASE);

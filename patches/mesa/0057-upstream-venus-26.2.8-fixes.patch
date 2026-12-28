@@ -1,0 +1,233 @@
+Subject: [PATCH] venus, wsi: fixes from Mesa 26.2.5 to 26.2.8
+
+Commits of the 26.2 branch that the earlier patches do not have yet:
+
+4573d289 wsi/x11: ignore IdleNotify for a reused pixmap XID (!45704)
+d471e7bb vulkan/wsi: fix a bunch of incorrect error code checks (!45704)
+b11daa84 venus: refactor out a vn_descriptor_set_layout_fix_create_info helper (!46186)
+93cf82c0 venus: sanitize GetDescriptorSetLayoutSupport ignored fields (!46186)
+8ba5af82 venus: fix missed cases in vn_descriptor_heap_get_descriptor_count (!46186)
+9d37c776 vulkan/wsi/x11: use resolved present mode to calculate image count (!46186)
+
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/<number>
+
+d471e7bb: cnd_timedwait() returns thrd_timedout, not ETIMEDOUT. A present wait
+on X11 (0032) that timed out returned VK_ERROR_DEVICE_LOST.
+
+Base: Mesa 26.2.3 31e9a6b2e95e and 26.2.4 7b5c29eef7a7, after 0046.
+Upstream: all in 26.2.8. Drop it when the guest moves there.
+
+diff --git a/src/virtio/vulkan/vn_descriptor_heap.c b/src/virtio/vulkan/vn_descriptor_heap.c
+index d77d0028f..359e0ab1d 100644
+--- a/src/virtio/vulkan/vn_descriptor_heap.c
++++ b/src/virtio/vulkan/vn_descriptor_heap.c
+@@ -56,7 +56,7 @@ vn_descriptor_heap_get_descriptor_count(
+ 
+    const VkSamplerYcbcrConversionInfo *ycbcr = vk_find_struct_const(
+       resource->data.pImage->pView->pNext, SAMPLER_YCBCR_CONVERSION_INFO);
+-   if (!ycbcr)
++   if (!ycbcr || ycbcr->conversion == VK_NULL_HANDLE)
+       return 1;
+ 
+    VkImage img_handle = resource->data.pImage->pView->image;
+@@ -75,9 +75,17 @@ vn_descriptor_heap_get_descriptor_count(
+       mod = mod_props.drmFormatModifier;
+    }
+ 
++   const bool is_mutable =
++      img->create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++   const VkImageFormatListCreateInfo list_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
++      .viewFormatCount = 1,
++      .pViewFormats = &img->format,
++   };
+    const VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info = {
+       .sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
++      .pNext = is_mutable ? &list_info : NULL,
+       .drmFormatModifier = mod,
+       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+diff --git a/src/virtio/vulkan/vn_descriptor_set.c b/src/virtio/vulkan/vn_descriptor_set.c
+index 1c0a20964..b7acd19be 100644
+--- a/src/virtio/vulkan/vn_descriptor_set.c
++++ b/src/virtio/vulkan/vn_descriptor_set.c
+@@ -49,6 +49,45 @@ vn_descriptor_set_destroy(struct vn_device *dev,
+ 
+ /* descriptor set layout commands */
+ 
++static const VkDescriptorSetLayoutCreateInfo *
++vn_descriptor_set_layout_fix_create_info(
++   const VkDescriptorSetLayoutCreateInfo *info,
++   VkDescriptorSetLayoutCreateInfo *local_info,
++   VkDescriptorSetLayoutBinding *local_bindings,
++   uint32_t *out_last_binding)
++{
++   uint32_t last_binding = 0;
++
++   if (info->bindingCount) {
++      typed_memcpy(local_bindings, info->pBindings, info->bindingCount);
++
++      for (uint32_t i = 0; i < info->bindingCount; i++) {
++         VkDescriptorSetLayoutBinding *binding = &local_bindings[i];
++
++         if (last_binding < binding->binding)
++            last_binding = binding->binding;
++
++         switch (binding->descriptorType) {
++         case VK_DESCRIPTOR_TYPE_SAMPLER:
++         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++            break;
++         default:
++            binding->pImmutableSamplers = NULL;
++            break;
++         }
++      }
++
++      *local_info = *info;
++      local_info->pBindings = local_bindings;
++      info = local_info;
++   }
++
++   if (out_last_binding)
++      *out_last_binding = last_binding;
++
++   return info;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_GetDescriptorSetLayoutSupport(
+    VkDevice device,
+@@ -57,9 +96,18 @@ vn_GetDescriptorSetLayoutSupport(
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+ 
++   STACK_ARRAY(VkDescriptorSetLayoutBinding, bindings,
++               pCreateInfo->bindingCount);
++
++   VkDescriptorSetLayoutCreateInfo local_info;
++   pCreateInfo = vn_descriptor_set_layout_fix_create_info(
++      pCreateInfo, &local_info, bindings, NULL);
++
+    /* TODO per-device cache */
+    vn_call_vkGetDescriptorSetLayoutSupport(dev->primary_ring, device,
+                                            pCreateInfo, pSupport);
++
++   STACK_ARRAY_FINISH(bindings);
+ }
+ 
+ static VkResult
+@@ -168,31 +216,9 @@ vn_CreateDescriptorSetLayout(
+                pCreateInfo->bindingCount);
+ 
+    uint32_t last_binding = 0;
+-   VkDescriptorSetLayoutCreateInfo local_create_info;
+-   if (pCreateInfo->bindingCount) {
+-      typed_memcpy(bindings, pCreateInfo->pBindings,
+-                   pCreateInfo->bindingCount);
+-
+-      for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+-         VkDescriptorSetLayoutBinding *binding = &bindings[i];
+-
+-         if (last_binding < binding->binding)
+-            last_binding = binding->binding;
+-
+-         switch (binding->descriptorType) {
+-         case VK_DESCRIPTOR_TYPE_SAMPLER:
+-         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+-            break;
+-         default:
+-            binding->pImmutableSamplers = NULL;
+-            break;
+-         }
+-      }
+-
+-      local_create_info = *pCreateInfo;
+-      local_create_info.pBindings = bindings;
+-      pCreateInfo = &local_create_info;
+-   }
++   VkDescriptorSetLayoutCreateInfo local_info;
++   pCreateInfo = vn_descriptor_set_layout_fix_create_info(
++      pCreateInfo, &local_info, bindings, &last_binding);
+ 
+    const size_t layout_size =
+       offsetof(struct vn_descriptor_set_layout, bindings[last_binding + 1]);
+diff --git a/src/vulkan/wsi/wsi_common_display.c b/src/vulkan/wsi/wsi_common_display.c
+index 200d2da68..a54486f5f 100644
+--- a/src/vulkan/wsi/wsi_common_display.c
++++ b/src/vulkan/wsi/wsi_common_display.c
+@@ -2237,14 +2237,14 @@ wsi_display_acquire_next_image(struct wsi_swapchain *drv_chain,
+          wsi_display_debug("image %d state %d\n", i, chain->images[i].state);
+       }
+ 
+-      if (ret == ETIMEDOUT) {
++      if (ret == thrd_timedout) {
+          result = VK_TIMEOUT;
+          goto done;
+       }
+ 
+       ret = wsi_display_wait_for_event(wsi, timeout);
+ 
+-      if (ret && ret != ETIMEDOUT) {
++      if (ret && ret != thrd_timedout) {
+          result = VK_ERROR_SURFACE_LOST_KHR;
+          wsi_display_surface_error(chain, result);
+          goto done;
+@@ -2569,7 +2569,7 @@ wsi_display_fence_wait(struct wsi_display_fence *fence, uint64_t timeout)
+          break;
+       }
+ 
+-      if (ret == ETIMEDOUT) {
++      if (ret == thrd_timedout) {
+          wsi_display_debug("%9lu fence %lu timeout\n",
+                            pthread_self(), fence->sequence);
+          result = VK_TIMEOUT;
+@@ -2581,7 +2581,7 @@ wsi_display_fence_wait(struct wsi_display_fence *fence, uint64_t timeout)
+       else
+          ret = wsi_display_wait_for_event(fence->wsi, timeout);
+ 
+-      if (ret && ret != ETIMEDOUT) {
++      if (ret && ret != thrd_timedout) {
+          wsi_display_debug("%9lu fence %lu error\n",
+                            pthread_self(), fence->sequence);
+          result = VK_ERROR_DEVICE_LOST;
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index a077afeb3..630d309e3 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -1642,7 +1642,11 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
+ 
+       assert(!chain->base.image_info.explicit_sync);
+       for (unsigned i = 0; i < chain->base.image_count; i++) {
+-         if (chain->images[i].pixmap == idle->pixmap) {
++         /* Match both client pixmap and our fence so we handle disconnects
++          * correctly
++          */
++         if (chain->images[i].pixmap == idle->pixmap &&
++             chain->images[i].sync_fence == idle->idle_fence) {
+             chain->sent_image_count--;
+             assert(chain->sent_image_count >= 0);
+             wsi_queue_push(&chain->acquire_queue, i);
+@@ -3052,11 +3056,11 @@ static VkResult x11_wait_for_present(struct wsi_swapchain *wsi_chain,
+       int ret = u_cnd_monotonic_timedwait(&chain->present_progress_cond,
+                                           &chain->present_progress_mutex,
+                                           &abs_timespec);
+-      if (ret == ETIMEDOUT) {
++      if (ret == thrd_timedout) {
+          result = VK_TIMEOUT;
+          break;
+       }
+-      if (ret) {
++      if (ret != thrd_success) {
+          result = VK_ERROR_DEVICE_LOST;
+          break;
+       }
+@@ -3125,7 +3129,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       if (x11_requires_mailbox_image_count(wsi_device, wsi_conn, present_mode) ||
+           wsi_device->x11.ensure_minImageCount) {
+          unsigned present_mode_images = x11_get_min_image_count_for_present_mode(
+-               wsi_device, wsi_conn, pCreateInfo->presentMode);
++               wsi_device, wsi_conn, present_mode);
+          num_images = MAX2(num_images, present_mode_images);
+       }
+    }

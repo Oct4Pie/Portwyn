@@ -1,0 +1,97 @@
+Subject: [PATCH] kk: update changed MSC draw table slots together, opt in
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0247
+
+With PORTWYN_KK_MSC_TABLE_REUSE=1, compare the five final buffer addresses
+on full MSC draws. Emit changed slots in one autorelease pool. Keep all
+descriptor generation, uploads and dynamic state processing. Generic and
+compute writes invalidate the snapshot. GPL already invalidates individual
+slots. Command release clears it. The original argument shadow experiment
+and bind verification take precedence. No shader or cache format changes.
+
+Checked Mesa 1317c0a80111 on 2026-12-16. Portwyn-specific MSC binding.
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14209
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/41842
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/38325
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45831
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46527
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -500,6 +500,9 @@
+          return;
+       cmd->arg_shadow[index] = address;
+       cmd->arg_shadow_valid |= 1u << index;
++   } else {
++      /* A generic or compute write supersedes the last MSC draw table. */
++      cmd->arg_shadow_valid = 0;
+    }
+    mtl_set_address(cmd->argument_table, address, index);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1596,6 +1596,7 @@
+    free(cmd->msc_draw_uploads);
+    cmd->msc_draw_uploads = NULL;
+    cmd->msc_args_gpu = 0;
++   cmd->arg_shadow_valid = 0;
+    cmd->msc_bind_last.valid = false;
+    free(cmd->msc_vertex_snapshot);
+    cmd->msc_vertex_snapshot = NULL;
+@@ -4525,6 +4526,45 @@
+       addresses[30] = p.gpu;
+    }
+    return true;
++}
++
++static bool
++msc_draw_table_reuse(void)
++{
++   static int cached = -1;
++   int mode = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (mode < 0) {
++      const char *value = getenv("PORTWYN_KK_MSC_TABLE_REUSE");
++      mode = value && !strcmp(value, "1");
++      __atomic_store_n(&cached, mode, __ATOMIC_RELAXED);
++   }
++   return mode;
++}
++
++static inline void
++msc_write_draw_table(struct kk_cmd_buffer *cmd, uint64_t heap, uint64_t top,
++                     uint64_t args, uint64_t info)
++{
++   /* Slot 3 belongs to other paths. Compare only addresses produced by
++    * this draw, after uploads and descriptor resolution have finished. */
++   const uint64_t values[] = {heap, heap + MSC_SAMPLER_OFFSET, top, 0, args, info};
++   const uint32_t slots = 0x37;
++   uint32_t changed = slots & ~cmd->arg_shadow_valid;
++   u_foreach_bit(i, slots) {
++      if (cmd->arg_shadow[i] != values[i])
++         changed |= BITFIELD_BIT(i);
++   }
++   if (!changed)
++      return;
++
++   @autoreleasepool {
++      id<MTL4ArgumentTable> table = (id<MTL4ArgumentTable>)cmd->argument_table;
++      u_foreach_bit(i, changed) {
++         [table setAddress:values[i] atIndex:i];
++         cmd->arg_shadow[i] = values[i];
++      }
++   }
++   cmd->arg_shadow_valid |= slots;
+ }
+ 
+ void
+@@ -4680,6 +4720,8 @@
+       kk_cmd_set_address(cmd, top.gpu, 2);
+       kk_cmd_set_address(cmd, args, 4);
+       kk_cmd_set_address(cmd, draw_info.gpu, 5);
++   } else if (msc_draw_table_reuse() && skip_mode != 2) {
++      msc_write_draw_table(cmd, heap_gpu, top.gpu, args, draw_info.gpu);
+    } else {
+       @autoreleasepool {
+          id<MTL4ArgumentTable> table = (id<MTL4ArgumentTable>)cmd->argument_table;

@@ -1,0 +1,106 @@
+Subject: kk: free a failed pipeline once
+
+A failed graphics pipeline freed its shaders twice. Also give geometry shaders
+without transform feedback a word that stays 0 for their capture offset; the
+old one also took counts.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0269.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -243,7 +243,7 @@ struct kk_graphics_state {
+       bool enabled;
+       struct kk_addr_range buffer[POLY_MAX_SO_BUFFERS];
+       uint64_t offsets;
+-      uint64_t scratch;
++      uint64_t zero, scratch;
+       uint64_t query_written[POLY_MAX_VERTEX_STREAMS];
+       uint64_t query_generated[POLY_MAX_VERTEX_STREAMS];
+    } xfb;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -836,10 +836,14 @@ kk_xfb_ensure_storage(struct kk_cmd_buffer *cmd)
+    }
+ 
+    if (!gfx->xfb.scratch) {
+-      struct kk_ptr scratch = kk_pool_alloc(cmd, sizeof(uint32_t), 4);
+-      if (!scratch.gpu)
++      /* The first word stays 0: capture is off, or it has no buffer. The second
++       * takes counts nobody asked for. */
++      const uint32_t zero[2] = {0};
++      struct kk_ptr words = kk_pool_upload(cmd, zero, sizeof(zero), 4);
++      if (!words.gpu)
+          return false;
+-      gfx->xfb.scratch = scratch.gpu;
++      gfx->xfb.zero = words.gpu;
++      gfx->xfb.scratch = words.gpu + sizeof(uint32_t);
+    }
+ 
+    return true;
+@@ -880,7 +884,6 @@ kk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+       for (uint32_t i = 0; i < POLY_MAX_SO_BUFFERS; ++i)
+          libkk_write_u32(cmd, kk_grid_1d(1), true,
+                          gfx->xfb.offsets + i * sizeof(uint32_t), 0);
+-      libkk_write_u32(cmd, kk_grid_1d(1), true, gfx->xfb.scratch, 0);
+    }
+ 
+    for (uint32_t i = 0; i < counterBufferCount; ++i) {
+@@ -1832,16 +1835,17 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+    poly_geometry_params_init(&params, mode, wg_size);
+    params.count_buffer_stride = gs->count_words * sizeof(uint32_t);
+ 
+-   bool xfb_work = gfx->xfb.enabled || kk_xfb_query_active(gfx);
++   bool xfb_work = gfx->xfb.enabled || kk_xfb_query_active(gfx) ||
++                   kk_pipeline_gs_stats_active(gfx);
+    if (xfb_work) {
+-      assert(gfx->xfb.offsets && gfx->xfb.scratch);
++      assert(gfx->xfb.offsets && gfx->xfb.zero && gfx->xfb.scratch);
+       for (uint32_t i = 0; i < POLY_MAX_SO_BUFFERS; ++i) {
+          if (gfx->xfb.enabled) {
+             params.xfb_base_original[i] = gfx->xfb.buffer[i].addr;
+             params.xfb_size[i] = MIN2(gfx->xfb.buffer[i].range, UINT32_MAX);
+             params.xfb_offs_ptrs[i] = gfx->xfb.offsets + i * sizeof(uint32_t);
+          } else {
+-            params.xfb_offs_ptrs[i] = gfx->xfb.scratch;
++            params.xfb_offs_ptrs[i] = gfx->xfb.zero;
+          }
+       }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2790,26 +2790,16 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
+ 
+       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
+       result = kk_compile_graphics_pipeline(dev, shaders[0]);
+-
+-      for (uint32_t i = 0; i < total_shaders; ++i) {
+-         if (shader_origins[i] < 0)
+-            kk_shader_destroy(&dev->vk, shaders[i], pAllocator);
+-      }
+    }
+ 
+ pipeline_compile_failed:
+-   if (result != VK_SUCCESS) {
+-      for (uint32_t i = 0; i < total_shaders; i++) {
+-         kk_shader_destroy(&dev->vk, shaders[i], pAllocator);
+-      }
+-
+-      /* Memset the output array */
++   if (result != VK_SUCCESS)
+       memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+-   } else {
+-      for (uint32_t i = 0; i < total_shaders; ++i) {
+-         if (shader_origins[i] >= 0)
+-            shaders_out[shader_origins[i]] = &shaders[i]->vk;
+-      }
++   for (uint32_t i = 0; i < total_shaders; ++i) {
++      if (result != VK_SUCCESS || shader_origins[i] < 0)
++         kk_shader_destroy(&dev->vk, shaders[i], pAllocator);
++      else
++         shaders_out[shader_origins[i]] = &shaders[i]->vk;
+    }
+ 
+    return result;

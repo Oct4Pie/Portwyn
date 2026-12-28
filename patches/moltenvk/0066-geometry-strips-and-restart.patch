@@ -1,0 +1,241 @@
+Assemble strips and fans in Vulkan's order for geometry shaders.
+
+The topology was fixed when the pipeline was made and restarts were ignored.
+Read the topology when drawing, keep the vertex order of odd triangles, and
+start again at a restart index.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0065.
+Upstream: no report or fix found.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 3752bb2..0ffd54a 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2095,6 +2095,24 @@ void CompilerMSL::emit_mesh_wrapper()
+ 
+ 		end_scope(";");
+ 
++		// DrawInfo::indexed: bit 0 indexed, bit 1 primitive restart, bit 2 8-bit indices widened to 16 when bound.
++		statement(R"END(static bool spvIsRestart(constant DrawInfo *drawInfo, uint inputIndex, thread uint &vertexIndex) {
++	uint restart = 0xffffffff;
++	if (drawInfo->indexSize == 1) {
++		vertexIndex = ((constant uchar *)drawInfo->indexBuffer)[inputIndex];
++		restart = 0xff;
++	} else if (drawInfo->indexSize == 2) {
++		vertexIndex = ((constant ushort *)drawInfo->indexBuffer)[inputIndex];
++		restart = 0xffff;
++	} else {
++		vertexIndex = ((constant uint *)drawInfo->indexBuffer)[inputIndex];
++	}
++	if (vertexIndex != restart) return false;
++	if (drawInfo->indexed & 2) return true;
++	if (drawInfo->indexed & 4) vertexIndex = 0xff;
++	return false;
++})END");
++
+ 		// Object entry point.
+ 		statement("[[object]]  void ", execution.name, "(object_data Payload &payload [[payload]], mesh_grid_properties meshGridProperties, constant DrawInfo *drawInfo [[buffer(", std::to_string(get_msl_options().draw_info_index),")]],");
+ 
+@@ -2137,12 +2155,29 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		}
+ 		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::Triangles)
+ 		{
+-			statement("int startingIndex = positionInGrid.x * 3;");
+-			statement("int vertexCount = 3;");
++			// DrawInfo::topoStrip is the draw's VkPrimitiveTopology: 4 a strip, 5 a fan.
++			statement(R"END(int startingIndex = positionInGrid.x * 3;
++int vertexCount = 3;
++uint inputIndices[3] = { uint(startingIndex), uint(startingIndex + 1), uint(startingIndex + 2) };
++if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
++	uint primitive = positionInGrid.x, segment = 0, ignored;
++	if ((drawInfo->indexed & 3) == 3) {
++		for (uint i = primitive + 1; i > 0; --i) {
++			if (spvIsRestart(drawInfo, i - 1, ignored)) { segment = i; break; }
++		}
++		if (segment > primitive) return;
++	}
++	if (drawInfo->topoStrip == 5) {
++		inputIndices[0] = primitive + 1; inputIndices[1] = primitive + 2; inputIndices[2] = segment;
++	} else {
++		uint odd = (primitive - segment) & 1;
++		inputIndices[0] = primitive; inputIndices[1] = primitive + 1 + odd; inputIndices[2] = primitive + 2 - odd;
++	}
++})END");
+ 		}
+ 		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::Lines)
+ 		{
+-			statement("int startingIndex = positionInGrid.x * 2;");
++			statement("int startingIndex = drawInfo->topoStrip == 2 ? positionInGrid.x : positionInGrid.x * 2;");
+ 			statement("int vertexCount = 2;");
+ 		}
+ 		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::LineStrip)
+@@ -2204,32 +2239,15 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		statement("for (int i = 0; i < vertexCount; ++i)");
+ 		begin_scope();
+ 		statement("uint vertexIndex;");
+-		if (msl_options.input_primitive_type == Options::PrimitiveTopology::TriangleStripAdjacency)
++		if (msl_options.input_primitive_type == Options::PrimitiveTopology::TriangleStripAdjacency ||
++		    msl_options.input_primitive_type == Options::PrimitiveTopology::Triangles)
+ 			statement("uint inputIndex = inputIndices[i];");
+ 		else
+ 			statement("uint inputIndex = startingIndex + i;");
+ 
+ 		statement("if (drawInfo->indexed)");
+ 		begin_scope();
+-
+-		statement(R"END(
+-		if (drawInfo->indexSize == 1) {
+-			vertexIndex = ((constant uchar *)drawInfo->indexBuffer)[inputIndex];
+-			if (vertexIndex == 0xff) {
+-				return;
+-			}
+-		} else if (drawInfo->indexSize == 2) {
+-			vertexIndex = ((constant ushort *)drawInfo->indexBuffer)[inputIndex];
+-			if (vertexIndex == 0xffff) {
+-				return;
+-			}
+-		} else {
+-			vertexIndex = ((constant uint *)drawInfo->indexBuffer)[inputIndex];
+-			if (vertexIndex == 0xffffffff) {
+-				return;
+-			}
+-		})END");
+-
++		statement("if (spvIsRestart(drawInfo, inputIndex, vertexIndex)) return;");
+ 		end_scope();
+ 		statement("else vertexIndex = inputIndex;");
+ 		statement("vertexIndex += drawInfo->vertexOffset;");
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index 742ef5d..4345b7f 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -161,12 +161,12 @@ void MVKCmdBindIndexBuffer::encode(MVKCommandEncoder* cmdEncoder) {
+ 
+ /* Describes the draw parameters for mesh pipelines. */
+ struct DrawInfo {
+-	int32_t indexed;
++	int32_t indexed;	// bit 0 indexed, bit 1 primitive restart, bit 2 8-bit indices widened to 16
+ 	int32_t indexSize;
+ 	uint64_t indexBuffer;
+ 	uint32_t vertexStrides[kMVKMaxBufferCount];
+ 	uint32_t instanceSteps[kMVKMaxBufferCount];
+-	uint8_t topoStrip;
++	uint8_t topoStrip;	// VkPrimitiveTopology
+ 	uint32_t vertexCount;
+ 	uint32_t vertexOffset;
+ 	uint32_t firstInstance;
+@@ -176,12 +176,13 @@ static_assert(kMVKMaxBufferCount == 31,
+               "DrawInfo.vertexStrides must match SPIRV-Cross");
+ static_assert(sizeof(DrawInfo) == 280, "DrawInfo must match MVKMeshDrawInfo");
+ 
+-static void setGeometryVertexLayout(DrawInfo& drawInfo,
++static void setGeometryDrawState(DrawInfo& drawInfo,
+                                      MVKCommandEncoder* cmdEncoder,
+                                      MVKGraphicsPipeline* pipeline) {
+ 	bool dynamicStride =
+ 		pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
+ 	const auto& vkState = cmdEncoder->getVkGraphics();
++	drawInfo.topoStrip = uint8_t(vkState.getPrimitiveTopology());
+ 
+ 	for (size_t vkIdx : pipeline->getVkVertexBuffers()) {
+ 		uint32_t mtlIdx =
+@@ -196,13 +197,18 @@ static void setGeometryVertexLayout(DrawInfo& drawInfo,
+ 	}
+ }
+ 
++static int32_t geometryIndexFlags(MVKCommandEncoder* cmdEncoder, VkIndexType indexType) {
++	return 1 | (cmdEncoder->getVkGraphics().isPrimitiveRestartEnabled() ? 2 : 0) | (indexType == VK_INDEX_TYPE_UINT8 ? 4 : 0);
++}
++
+ static NSUInteger meshPrimitiveCount(VkPrimitiveTopology topology, NSUInteger count) {
+ 	switch (topology) {
+ 		case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return count;
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: return count / 2;
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return count > 1 ? count - 1 : 0;
+ 		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: return count / 3;
+-		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return count > 2 ? count - 2 : 0;
++		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
++		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: return count > 2 ? count - 2 : 0;
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: return count / 4;
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return count > 3 ? count - 3 : 0;
+ 		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return count / 6;
+@@ -256,7 +262,8 @@ static void encodeGeometryIndirect(MVKCommandEncoder* cmdEncoder,
+ 	auto* drawInfoBuffer = cmdEncoder->getTempMTLBuffer(sizeof(DrawInfo) * drawCount, true);
+ 	uint32_t primitiveType = cmdEncoder->getVkGraphics().getPrimitiveTopology();
+ 	DrawInfo drawInfo = {};
+-	setGeometryVertexLayout(drawInfo, cmdEncoder, pipeline);
++	setGeometryDrawState(drawInfo, cmdEncoder, pipeline);
++	if (indexBuffer) { drawInfo.indexed = geometryIndexFlags(cmdEncoder, indexBuffer->vkIndexType); }
+ 	uint32_t indexSize = indexBuffer ? (uint32_t)mvkMTLIndexTypeSizeInBytes((MTLIndexType)indexBuffer->mtlIndexType) : 0;
+ 	uint64_t indexAddress = indexBuffer ? indexBuffer->mtlBuffer.gpuAddress + indexBuffer->offset : 0;
+ 
+@@ -516,7 +523,7 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
+ 					drawInfo.vertexCount = _vertexCount;
+ 					drawInfo.vertexOffset = _firstVertex;
+ 					drawInfo.firstInstance = _firstInstance;
+-					setGeometryVertexLayout(drawInfo, cmdEncoder, pipeline);
++					setGeometryDrawState(drawInfo, cmdEncoder, pipeline);
+ 					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
+ 					auto threadCount = meshPrimitiveCount(cmdEncoder->getVkGraphics().getPrimitiveTopology(), _vertexCount);
+ 
+@@ -791,7 +798,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
+                 } else if (pipeline->isGeometryPipeline()) {
+ 					DrawInfo drawInfo = {};
+ 					bindGeometryTransformFeedback(cmdEncoder);
+-					drawInfo.indexed = true;
++					drawInfo.indexed = geometryIndexFlags(cmdEncoder, ibb.vkIndexType);
+ 					drawInfo.indexSize = (int)idxSize;
+ 					drawInfo.indexBuffer = ibb.mtlBuffer.gpuAddress + idxBuffOffset;
+ 
+@@ -799,7 +806,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
+ 					drawInfo.vertexCount = _indexCount;
+ 					drawInfo.vertexOffset = uint32_t(_vertexOffset);
+ 					drawInfo.firstInstance = _firstInstance;
+-					setGeometryVertexLayout(drawInfo, cmdEncoder, pipeline);
++					setGeometryDrawState(drawInfo, cmdEncoder, pipeline);
+ 					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
+ 					auto threadCount = meshPrimitiveCount(cmdEncoder->getVkGraphics().getPrimitiveTopology(), _indexCount);
+ 
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+index e7ddb13..da84eb1 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+@@ -366,7 +366,8 @@ static uint32_t meshThreadgroupCount(uint32_t vertexCount, uint32_t primitiveTyp
+ 		case 1: return vertexCount / 2;
+ 		case 2: return vertexCount > 1 ? vertexCount - 1 : 0;
+ 		case 3: return vertexCount / 3;
+-		case 4: return vertexCount > 2 ? vertexCount - 2 : 0;
++		case 4:
++		case 5: return vertexCount > 2 ? vertexCount - 2 : 0;
+ 		case 6: return vertexCount / 4;
+ 		case 7: return vertexCount > 3 ? vertexCount - 3 : 0;
+ 		case 8: return vertexCount / 6;
+@@ -410,7 +411,6 @@ kernel void cmdDrawIndexedIndirectMeshConvertBuffers(const device char* srcBuff
+ 	dispatchBuff[idx].threadgroupsPerGrid[1] = src.instanceCount;
+ 	dispatchBuff[idx].threadgroupsPerGrid[2] = 1;
+ 	drawInfoBuff[idx] = drawInfo;
+-	drawInfoBuff[idx].indexed = true;
+ 	drawInfoBuff[idx].indexSize = int32_t(indexSize);
+ 	drawInfoBuff[idx].indexBuffer = indexBuffer + uint64_t(src.indexStart) * indexSize;
+ 	drawInfoBuff[idx].vertexCount = src.indexCount;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index ebc14a5..960de40 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1922,14 +1922,14 @@ static constexpr MSLVertexFormatInfo vertexFormatInfo[] = {
+ 
+ static CompilerMSL::Options::PrimitiveTopology meshInputTopology(VkPrimitiveTopology topology) {
+ 	using Topology = CompilerMSL::Options::PrimitiveTopology;
++	// Lists, strips and fans of one class share a shader, because the topology may be dynamic. DrawInfo selects.
+ 	switch (topology) {
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: return Topology::Lines;
+-		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return Topology::LineStrip;
++		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return Topology::Lines;
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: return Topology::LinesAdjacency;
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return Topology::LineStripAdjacency;
+ 		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return Topology::TrianglesAdjacency;
+ 		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: return Topology::TriangleStripAdjacency;
+-		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return Topology::TriangleStrip;
+ 		case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return Topology::Points;
+ 		default: return Topology::Triangles;
+ 	}

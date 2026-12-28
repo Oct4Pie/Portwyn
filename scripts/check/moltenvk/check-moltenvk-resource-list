@@ -1,0 +1,28 @@
+#!/bin/sh
+# Destroying a buffer must not search the other live ones (0080).
+#   check-moltenvk-resource-list NEW_RESULT_DIR
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/../../.." && pwd)
+source_dir=${PORTWYN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/upstream/moltenvk-utm"}
+runtime_dir=${PORTWYN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+out=${1:?choose a new result directory}
+test ! -e "$out"
+mkdir -p "$out"
+probes=$project_dir/tools/tests/probes/moltenvk
+
+# Take the header from the patch, so that no patched source is needed.
+awk '/^diff --git /{ inside = /MVKResourceList\.h$/ } inside && /^\+/ && !/^\+\+\+ /{ print substr($0, 2) }' \
+    "$project_dir/patches/moltenvk/0080-constant-time-resource-lists.patch" >"$out/MVKResourceList.h"
+xcrun clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I"$out" \
+    "$probes/moltenvk_resource_list.cpp" -o "$out/list"
+"$out/list"
+
+xcrun clang -std=gnu11 -Wall -Wextra -Werror -I"$source_dir/External/Vulkan-Headers/include" \
+    "$probes/moltenvk_buffer_churn.c" -L"$runtime_dir" -lMoltenVK -Wl,-rpath,"$runtime_dir" -o "$out/churn"
+unset DYLD_LIBRARY_PATH
+status=0
+MVK_CONFIG_LOG_LEVEL=1 DYLD_PRINT_LIBRARIES=1 "$out/churn" >"$out/churn.log" 2>&1 || status=1
+grep -v '^dyld\[' "$out/churn.log" || true
+grep -Fq "$runtime_dir/libMoltenVK.dylib" "$out/churn.log" || { echo 'wrong Vulkan driver'; status=1; }
+exit "$status"

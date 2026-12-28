@@ -1,0 +1,53 @@
+Subject: kk: order buffer writes from vertex shaders
+
+A vertex shader that writes a buffer didn't wait for earlier passes that only
+read it. Add one barrier per encoder for such shaders.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0284.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -221,6 +221,14 @@ kk_vertex_release_draw(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc)
+ {
+    if (!kk_vertex_release_enabled(cmd))
+       return;
++
++   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   /* Earlier passes that only read did not make the vertex stage wait. */
++   if (vs && vs->info.memory_access != KK_SHADER_MEMORY_READS &&
++       !cmd->vertex_writes_ordered) {
++      mtl_barrier_after_queue_stages(enc, MTL_STAGE_ALL, MTL_STAGE_VERTEX);
++      cmd->vertex_writes_ordered = true;
++   }
+    for (unsigned stage = MESA_SHADER_VERTEX; stage <= MESA_SHADER_FRAGMENT;
+         stage++) {
+       const struct kk_shader *shader = cmd->state.shaders[stage];
+@@ -231,7 +239,6 @@ kk_vertex_release_draw(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc)
+       }
+    }
+ 
+-   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+    const uint8_t image_sets =
+       vs && vs->info.memory_access == KK_SHADER_MEMORY_UNKNOWN
+          ? 0xff
+@@ -569,6 +576,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+              cmd->es_restart == KK_ES_RESTART_COMPUTE ? KK_ES_RENDER_AFTER_COMPUTE :
+              cmd->es_restart == KK_ES_RESTART_BARRIER ? KK_ES_RENDER_AFTER_BARRIER :
+              KK_ES_RENDER_AFTER_STATE);
++   cmd->vertex_writes_ordered = false;
+    cmd->es_render_from_begin = false;
+    cmd->es_restart = KK_ES_RESTART_NONE;
+    cmd->es_render_draws = 0;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -337,6 +337,8 @@ struct kk_cmd_buffer {
+    bool vertex_sync_at_end;
+    bool vertex_buffer_writes;
+    bool vertex_images_written;
++   /* This render encoder's vertex stage waits for all earlier work. */
++   bool vertex_writes_ordered;
+    /* Bumped whenever an input of kk_msc_bind_draw may have changed. */
+    uint32_t msc_bind_gen;
+    /* Bumped when only graphics push constants changed. */

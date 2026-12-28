@@ -1,0 +1,84 @@
+Apply the viewport's depth range after the geometry shader.
+
+With depth clip and depth clamp both off, the Metal viewport is 0..1 and the
+shader applies the range. Only vertex and tessellation shaders did, so a
+geometry shader's depth ignored the viewport.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0080.
+Upstream: MoltenVK has no geometry shaders. No fix in UTM's fork.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index dac279a..07b28ce 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2597,6 +2597,9 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 
+ 		entry_point_args_discrete_descriptors(mesh_arguments);
+ 		if (!mesh_arguments.empty()) mesh_arguments += ",";
++		if (needs_depth_clip_state_buffer())
++			mesh_arguments += join("constant spvDepthClipState& spvDepthClipState [[buffer(",
++			                       msl_options.depth_clip_state_buffer_index, ")]],");
+ 
+ 		statement(mesh_arguments);
+ 		msl_options.for_mesh_pipeline = true;
+@@ -2689,6 +2692,8 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 				passed_invocation_id = true;
+ 			}
+ 		});
++		if (needs_depth_clip_state_buffer())
++			statement(", spvDepthClipState");
+ 
+ 		statement(");");
+ 		end_scope();
+@@ -2945,6 +2950,8 @@ string CompilerMSL::compile()
+ 				statement("spvNoPrimitive spvPrimitive = {};");
+ 			statement("mesh_stream_t meshStream(spvMeshOut, ", stage_out_var_id ? to_name(stage_out_var_id) : "out", ", ",
+ 			          stage_out_mesh_primitive_var_id ? to_name(stage_out_mesh_primitive_var_id) : "spvPrimitive", ");");
++			if (needs_depth_clip_state_buffer())
++				statement("if (spvDepthClipState.emulateViewportZ != 0u) meshStream.depthRanges = spvDepthClipState.viewportDepthRanges;");
+ 		});
+ 	}
+ 
+@@ -7313,6 +7320,8 @@ void CompilerMSL::emit_custom_templates()
+ 			statement("int currentPrimitive = 0;");
+ 			statement("thread P &primitiveData;");
+ 			statement("thread V &vertexData;");
++			if (needs_depth_clip_state_buffer())
++				statement("constant float2 *depthRanges = nullptr;");
+ 
+ 			statement("spvMeshStream(thread mesh_t &_meshOut, thread V &_v, thread P &_p) : meshOut(_meshOut), primitiveData(_p), vertexData(_v)");
+ 			begin_scope();
+@@ -7337,11 +7346,20 @@ void CompilerMSL::emit_custom_templates()
+ 
+ 			statement("void EmitVertex()");
+ 			begin_scope();
+-			if (options.vertex.flip_vert_y || options.vertex.fixup_clipspace)
++			if (options.vertex.flip_vert_y || options.vertex.fixup_clipspace || needs_depth_clip_state_buffer())
+ 			{
+ 				statement("V v = vertexData;");
+ 				if (options.vertex.fixup_clipspace)
+ 					statement("v.gl_Position.z = (v.gl_Position.z + v.gl_Position.w) * 0.5; // Adjust clip-space for Metal");
++				if (needs_depth_clip_state_buffer())
++				{
++					statement("if (depthRanges)");
++					begin_scope();
++					statement("float2 range = depthRanges[",
++					          active_output_builtins.get(BuiltInViewportIndex) ? "uint(primitiveData.gl_ViewportIndex)" : "0", "];");
++					statement("v.gl_Position.z = v.gl_Position.z * (range.y - range.x) + v.gl_Position.w * range.x; // Emulate viewport Z transform");
++					end_scope();
++				}
+ 				if (options.vertex.flip_vert_y)
+ 					statement("v.gl_Position.y = -v.gl_Position.y; // Invert Y-axis for Metal");
+ 				statement("meshOut.set_vertex(currentVertex++, v);");
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 9644796..cbf7ff0 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -2024,6 +2024,7 @@ bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescr
+ 	shaderConfig.options.mslOptions.for_mesh_pipeline = true;
+ 	shaderConfig.options.mslOptions.msl_version = getPhysicalDevice()->getMetalFeatures()->mslVersion;
+ 	shaderConfig.options.shouldFlipVertexY = true;
++	setDepthClipConfig(shaderConfig, implicit, _isRasterizing && isPossibleBothDepthClipClamp(_dynamicStateFlags, _staticStateData, false));
+ 	// Apply per-stage robustness settings
+ 	shaderConfig.options.mslOptions.robust_buffer_access2 = shouldEnableRobustBufferAccess2(this, pCreateInfo, pGeometrySS);
+ 	shaderConfig.options.mslOptions.robust_image_access2 = shouldEnableRobustImageAccess2(this, pCreateInfo, pGeometrySS);

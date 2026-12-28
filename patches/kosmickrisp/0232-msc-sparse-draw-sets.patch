@@ -1,0 +1,77 @@
+Subject: kk: fill MSC draw addresses and counts together for used slots
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0231
+
+Record which slots have ever held a regular set in this descriptor state.
+Stale bits are harmless. Re-read the actual set and push state on each full
+draw, including after a meta restore. Keep all 30 fallback addresses, push
+precedence, dynamic override and the runtime ABI. Leave compute alone.
+
+Local MSC path, absent upstream at 3d86b093c951. Independent of the set
+contents issue after a blit.
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/17115
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46527
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46361
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -975,6 +975,7 @@
+       desc->msc_push_dirty &= ~BITFIELD_BIT(s);
+       if (desc->sets[s] != set) {
+          if (set != NULL) {
++            desc->msc_sets_seen |= BITFIELD_BIT(s);
+             desc->root.sets[s] = set->addr;
+             desc->set_sizes[s] = set->size;
+          } else {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -87,6 +87,7 @@
+    bool msc_dynamic_dirty;
+    uint64_t msc_dynamic_table;
+    uint32_t msc_dynamic_count;
++   uint32_t msc_sets_seen;
+    struct kk_root_descriptor_table root;
+ 
+    uint32_t set_sizes[KK_MAX_SETS];
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4541,17 +4541,28 @@
+    const float clip_coeff =
+       cmd->vk.dynamic_graphics_state.vp.depth_clip_negative_one_to_one ? 0.5f : 0.0f;
+    memcpy(&runtime[MSC_CLIP_COEFF_WORD], &clip_coeff, sizeof(clip_coeff));
+-   msc_set_counts(shader, desc, runtime);
++   uint64_t addresses[32];
++   for (unsigned s = 0; s < 30; s++)
++      addresses[s] = dev->msc->null_table->gpu;
++   u_foreach_bit(s, (desc->msc_sets_seen | desc->msc_push_active) & BITFIELD_MASK(30)) {
++      if (desc->msc_push_active & BITFIELD_BIT(s)) {
++         addresses[s] = desc->push[s]->msc_table;
++         runtime[32 + s] = desc->push[s]->msc_count;
++      } else if (desc->sets[s]) {
++         struct kk_descriptor_set *set = desc->sets[s];
++         if (set->msc_table)
++            addresses[s] = set->msc_table->gpu;
++         runtime[32 + s] = set->msc_count;
++      }
++   }
++   if (shader->msc.dynamic_count) {
++      addresses[29] = dynamic;
++      runtime[32 + 29] = shader->msc.dynamic_count;
++   }
+    if (!msc_vertex_metadata(cmd, shader, &runtime[MSC_VERTEX_RUNTIME_WORD])) return;
+    struct kk_ptr rt = msc_draw_upload(cmd, 1, runtime, sizeof(runtime), 16);
+    uint16_t index_type = indexed ? (index_size == 2 ? 1 : 2) : 0;
+    struct kk_ptr draw_info = msc_draw_upload(cmd, 2, &index_type, sizeof(index_type), 16);
+-   uint64_t addresses[32] = {0};
+-   for (unsigned s = 0; s < 30; s++)
+-      addresses[s] = (desc->msc_push_active & BITFIELD_BIT(s)) ? desc->push[s]->msc_table :
+-         desc->sets[s] && desc->sets[s]->msc_table ?
+-         desc->sets[s]->msc_table->gpu : dev->msc->null_table->gpu;
+-   if (shader->msc.dynamic_count) addresses[29] = dynamic;
+    addresses[30] = push.gpu;
+    addresses[31] = rt.gpu;
+    struct kk_ptr top = msc_draw_upload(cmd, 3, addresses, sizeof(addresses), 8);

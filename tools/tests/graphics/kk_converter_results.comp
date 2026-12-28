@@ -1,0 +1,27 @@
+#version 460
+/* Shared memory starts out as zero, and each component is quantized by itself.
+ * FILL leaves other values in the memory first. */
+#extension GL_EXT_null_initializer : require
+#extension GL_EXT_spirv_intrinsics : require
+layout(local_size_x = 8) in;
+layout(std430, binding = 0) buffer Data { vec4 value[2]; vec4 quantized[2]; uint left; uint sum; } data;
+struct Item { uint a; uint b[3]; };
+#ifdef FILL
+shared Item items[256];
+#else
+shared Item items[256] = {};
+#endif
+spirv_instruction(id = 116) vec4 quantize(vec4 v);
+void main() {
+    uint i = gl_LocalInvocationIndex;
+#ifdef FILL
+    for (uint n = i; n < 256; n += 8) items[n] = Item(~0u, uint[](~0u, ~0u, ~0u));
+    barrier();
+    atomicAdd(data.sum, items[(data.left + gl_WorkGroupID.x + i) % 256].b[i % 3]);
+#else
+    uint left = 0;
+    for (uint n = i; n < 256; n += 8) left |= items[n].a | items[n].b[0] | items[n].b[1] | items[n].b[2];
+    atomicOr(data.left, left);
+    if (gl_WorkGroupID.x == 0 && i < 2) data.quantized[i] = quantize(data.value[i]);
+#endif
+}

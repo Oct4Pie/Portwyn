@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "stores": {
+    "steam": {
+      "prefix": "steam",
+      "shareable": true,
+      "valid_ids": ["570", "1091500", "4294967295"],
+      "invalid_ids": ["", "0", "0570", "4294967296", "12345678901", "a", "../x", "5 7"],
+      "private_ids": ["480"],
+      "valid_builds": ["1234567"],
+      "invalid_builds": ["", "1.0", "a/b", "1234567890123456789012345"]
+    },
+    "epic": {
+      "prefix": "epic",
+      "shareable": true,
+      "valid_ids": ["Sugar", "0a2d9f6403244d12969e11da6713137b", "a.b_c-d"],
+      "invalid_ids": ["", "..", "../x", "a..b", ".x", "-x", "a/b", "a\\b", "a b", "ü", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+      "private_ids": [],
+      "valid_builds": ["1.0.3+CL-12", "++Release-1"],
+      "invalid_builds": ["", "a b", "a/b", ".."]
+    },
+    "gog": {
+      "prefix": "gog",
+      "shareable": true,
+      "valid_ids": ["1207658924", "1"],
+      "invalid_ids": ["", "0", "0123", "12a", "123456789012345678901", "../1"],
+      "private_ids": [],
+      "valid_builds": ["57241521838466560", "2.1.0"],
+      "invalid_builds": ["", "a b", "a/b"]
+    },
+    "amazon": {
+      "prefix": "amazon",
+      "shareable": true,
+      "valid_ids": ["amzn1.adg.product.5b3c9b4e-0000-4000-8000-000000000000"],
+      "invalid_ids": ["", "-x", "a/b", "a..b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+      "private_ids": [],
+      "valid_builds": ["4c2e5d6f-1a2b"],
+      "invalid_builds": ["", "a/b"]
+    },
+    "local": {
+      "prefix": "exe",
+      "shareable": false,
+      "valid_ids": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+      "invalid_ids": ["", "abc", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+      "private_ids": [],
+      "valid_builds": [],
+      "invalid_builds": ["1"]
+    }
+  },
+  "invalid_title_ids": ["heroic-epic-Sugar", "Epic-Sugar", "local-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "steam", "steam-", "-570", "portable-0123456789abcdef01234567"],
+  "file_names": {
+    "steam-570": "steam-570",
+    "gog-1207658924": "gog-1207658924",
+    "epic-sugar": "epic-sugar",
+    "epic-Sugar": "epic-+sugar",
+    "epic-SUGAR": "epic-+s+u+g+a+r",
+    "amazon-amzn1.adg.A_b-C": "amazon-amzn1.adg.+a_b-+c"
+  },
+  "invalid_file_names": ["epic-Sugar", "epic-+", "epic-+1", "epic-++a"]
+}

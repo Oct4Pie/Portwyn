@@ -1,0 +1,55 @@
+Subject: kk: build partial sample masks as Metal text
+
+Metal has no sample mask in the pipeline, and converted pipelines ignored it.
+Post-depth coverage and alpha to coverage with a stencil output were wrong too.
+
+CTS: pipeline.monolithic.empty_fs.masked_samples, multisample.z_export.*_atc,
+multisample.sample_mask_with_depth_test.*. The sample_mask.* group passes an
+empty mask, so it doesn't cover this.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0293.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4060,6 +4060,31 @@ msc_emulated_recipe(struct kk_device *dev, uint32_t count,
+    return msc_recipe_create(dev, count, infos, state, NULL);
+ }
+ 
++/* Metal takes no sample mask from the pipeline. Metal text writes it in the
++ * fragment function, adding one when the pipeline has none. */
++static bool
++msc_coverage_supported(uint32_t count, const struct vk_shader_compile_info *infos,
++                       const struct vk_graphics_pipeline_state *state, const char **reason)
++{
++   if (!state || !state->ms || !count)
++      return true;
++   const bool any = !state->ms->rasterization_samples ||
++      BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
++   const uint32_t all = any ? UINT16_MAX : BITFIELD_MASK(state->ms->rasterization_samples);
++   *reason = "MSC partial sample mask unsupported";
++   if ((state->ms->sample_mask & all) != all)
++      return false;
++   if (infos[count - 1].stage != MESA_SHADER_FRAGMENT)
++      return true;
++   nir_shader *fs = infos[count - 1].nir;
++   *reason = "MSC post-depth coverage unsupported";
++   if (fs->info.fs.post_depth_coverage)
++      return false;
++   *reason = "MSC alpha to coverage with a stencil output unsupported";
++   return !state->ms->alpha_to_coverage_enable ||
++      !nir_find_variable_with_location(fs, nir_var_shader_out, FRAG_RESULT_STENCIL);
++}
++
+ /* The linker leaves the control shader's position and point size alone, but
+  * the control point must have the same members in both signatures. */
+ static bool
+@@ -4400,6 +4425,8 @@ msc_compile(struct kk_device *dev, uint32_t count,
+       for (unsigned i = 0; i < count && i < MESA_SHADER_STAGES; i++)
+          ralloc_free(linked[i].nir);
+    }
++   if (!msc_coverage_supported(count, infos, state, reason))
++      return false;
+    if (emulated && !msc_worker_result && kk_msc_tess_enabled())
+       return msc_compile_tess(dev, count, infos, state, alloc, out, reason,
+          kk_msc_observed_enabled() ? msc_effective_emulation(dev) :

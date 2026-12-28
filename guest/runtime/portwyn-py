@@ -1,0 +1,29 @@
+#!/usr/bin/python3 -I
+"""Run a Portwyn helper from its compiled copy.
+
+Usage: portwyn-py HELPER [arguments...]
+
+Python recompiles a program without a .py name at every start. The runtime
+build compiles the launch helpers into __pycache__ beside them
+(tools/build/compile_guest_helpers.py). A missing copy, or one whose recorded
+source hash differs from the helper, is compiled as before.
+"""
+import runpy
+import sys
+from importlib.machinery import SourceFileLoader
+
+sys.dont_write_bytecode = True
+
+
+def run_path(path, init_globals=None, run_name='<run_path>'):
+    path = str(path)
+    values = dict(init_globals or {}, __name__=run_name, __file__=path)
+    exec(SourceFileLoader(run_name, path).get_code(run_name), values)
+    return values
+
+
+runpy.run_path = run_path  # Helpers load each other through it.
+if __name__ == '__main__':
+    del sys.argv[0]
+    __file__ = sys.argv[0]
+    exec(SourceFileLoader('__main__', __file__).get_code('__main__'))

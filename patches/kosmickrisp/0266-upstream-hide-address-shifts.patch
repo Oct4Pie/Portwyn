@@ -1,0 +1,306 @@
+Subject: kk: work around wrong addresses after a 32-bit shift
+
+Apple's compiler ignores 32-bit wraparound when a shifted index becomes an
+address: with high bits set in the index, loads return 0 and stores are lost.
+Shaders compiled as Metal source are affected. Converter shaders clamp the
+offset, which hides it: the same test passes there.
+
+From the main form of
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46565 (open): xor the offset with a zero read from the root table, and always
+bind the table. Also covers an index masked before the shift. Our internal
+shaders keep their code.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 after Portwyn 0265.
+
+--- a/src/kosmickrisp/clc/kk_clc.c
++++ b/src/kosmickrisp/clc/kk_clc.c
+@@ -287,7 +287,7 @@
+ 
+          msl_preprocess_nir(s);
+          msl_preprocess_nir_workarounds(nir, 0);
+-         msl_optimize_nir(nir);
++         msl_optimize_nir(nir, -1);
+ 
+          NIR_PASS(_, s, nir_opt_deref);
+          NIR_PASS(_, s, nir_lower_vars_to_ssa);
+--- a/src/kosmickrisp/compiler/msl_nir_lower_common.c
++++ b/src/kosmickrisp/compiler/msl_nir_lower_common.c
+@@ -11,6 +11,7 @@
+ #include "nir_builtin_builder.h"
+ 
+ #include "util/format/u_format.h"
++#include "util/u_dynarray.h"
+ 
+ bool
+ msl_nir_vs_remove_point_size_write(nir_builder *b, nir_intrinsic_instr *intrin,
+@@ -989,5 +990,134 @@
+    if (alpha_to_one)
+       NIR_PASS(progress, s, nir_lower_alpha_to_one);
+ 
++   return progress;
++}
++
++/* KK_WORKAROUND_21: Metal reads the wrong address for zext(shl i32 x, c) when
++ * the bits shifted out are set, as if it had shifted in 64 bits. Multiplying
++ * by a constant and adding to either is the same. Xor the 32-bit value with a
++ * zero Metal can't see, a word of buffer 0. The value doesn't change. */
++#define SHIFT_MAX_DEPTH 4
++
++static bool
++shift_is_op(nir_scalar s)
++{
++   if (nir_def_instr_type(s.def) != nir_instr_type_alu || s.def->bit_size != 32 ||
++       s.def->num_components != 1)
++      return false;
++   switch (nir_scalar_alu_op(s)) {
++   case nir_op_ishl:
++   case nir_op_iadd:
++   case nir_op_ior:
++   case nir_op_imul:
++      return true;
++   case nir_op_iand: {
++      /* Metal drops a mask that keeps the top bits, as in (x << 4) & ~15. One
++       * that clears them stays, and hides the shift. */
++      nir_scalar mask = nir_scalar_chase_alu_src(s, 1);
++      return nir_scalar_is_const(mask) && nir_scalar_as_uint(mask) >> 31;
++   }
++   default:
++      return false;
++   }
++}
++
++static bool
++shift_in_tree(nir_scalar s, unsigned depth)
++{
++   if (depth == 0 || !shift_is_op(s))
++      return false;
++   nir_op op = nir_scalar_alu_op(s);
++   if (op == nir_op_ishl)
++      return true;
++   if (op == nir_op_imul && (nir_scalar_is_const(nir_scalar_chase_alu_src(s, 0)) ||
++                             nir_scalar_is_const(nir_scalar_chase_alu_src(s, 1))))
++      return true;
++   return shift_in_tree(nir_scalar_chase_alu_src(s, 0), depth - 1) ||
++          shift_in_tree(nir_scalar_chase_alu_src(s, 1), depth - 1);
++}
++
++static bool
++shift_site(nir_instr *instr, nir_scalar *src)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->op != nir_op_u2u64 || alu->def.num_components != 1 ||
++       nir_src_bit_size(alu->src[0].src) != 32)
++      return false;
++
++   *src = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
++   return shift_in_tree(*src, SHIFT_MAX_DEPTH);
++}
++
++/* Peels iadd(x, const) down to x, so the fields of a struct share one ixor.
++ * (x ^ z) | c would lose the known zero bits that fold c into the address. */
++static nir_scalar
++shift_base(nir_scalar s)
++{
++   while (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
++      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
++      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
++      if (nir_scalar_is_const(s1))
++         s = s0;
++      else if (nir_scalar_is_const(s0))
++         s = s1;
++      else
++         break;
++   }
++   return s;
++}
++
++static bool
++hide_shifts_impl(nir_function_impl *impl, uint32_t root_offset)
++{
++   /* Collect first: an ixor already in the tree would hide its shift. */
++   struct set *seen = _mesa_pointer_set_create(NULL);
++   struct util_dynarray bases;
++   util_dynarray_init(&bases, NULL);
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         nir_scalar src;
++         if (!shift_site(instr, &src))
++            continue;
++         nir_scalar base = shift_base(src);
++         assert(shift_is_op(base) && base.comp == 0);
++         bool found;
++         _mesa_set_search_or_add(seen, base.def, &found);
++         if (!found)
++            util_dynarray_append(&bases, base.def);
++      }
++   }
++   _mesa_set_destroy(seen, NULL);
++
++   if (!util_dynarray_num_elements(&bases, nir_def *)) {
++      util_dynarray_fini(&bases);
++      return nir_no_progress(impl);
++   }
++
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   nir_def *root = nir_load_buffer_ptr_kk(&b, 1, 64, .binding = 0);
++   nir_def *zero = nir_build_load_global_constant(
++      &b, 1, 32, nir_iadd_imm(&b, root, root_offset), .align_mul = 4,
++      .access = ACCESS_CAN_SPECULATE);
++
++   util_dynarray_foreach(&bases, nir_def *, xp) {
++      nir_def *x = *xp;
++      b.cursor = nir_after_instr(nir_def_instr(x));
++      nir_def *x_xor = nir_ixor(&b, x, zero);
++      nir_def_rewrite_uses_after(x, x_xor);
++   }
++
++   util_dynarray_fini(&bases);
++   return nir_progress(true, impl, nir_metadata_control_flow);
++}
++
++bool
++msl_nir_hide_address_shifts(nir_shader *nir, uint32_t zero_offset)
++{
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir)
++      progress |= hide_shifts_impl(impl, zero_offset);
+    return progress;
+ }
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -88,3 +88,4 @@
+ void msl_nir_lower_subgroups(nir_shader *nir);
+ 
+ bool msl_nir_lower_algebraic_late(nir_shader *shader);
++bool msl_nir_hide_address_shifts(nir_shader *nir, uint32_t zero_offset);
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -2810,7 +2810,7 @@
+ }
+ 
+ bool
+-msl_optimize_nir(struct nir_shader *nir)
++msl_optimize_nir(struct nir_shader *nir, int32_t zero_offset)
+ {
+    bool progress;
+    NIR_PASS(_, nir, nir_lower_int64);
+@@ -2850,6 +2850,8 @@
+     * the store. */
+    NIR_PASS(_, nir, nir_opt_shrink_stores, false);
+    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
++   if (zero_offset >= 0)
++      NIR_PASS(_, nir, msl_nir_hide_address_shifts, zero_offset);
+    NIR_PASS(_, nir, msl_nir_lower_algebraic_late);
+    NIR_PASS(_, nir, msl_lower_sparse_fetches);
+    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -44,7 +44,8 @@
+ 
+ /* Call this after all API-specific lowerings. It will bring the NIR out of SSA
+  * at the end */
+-bool msl_optimize_nir(struct nir_shader *nir);
++/* zero_offset: a 32-bit word of buffer 0 that is always zero, or -1. */
++bool msl_optimize_nir(struct nir_shader *nir, int32_t zero_offset);
+ 
+ /* Call this before all API-speicific lowerings, it will */
+ void msl_preprocess_nir(struct nir_shader *nir);
+--- a/src/kosmickrisp/kosmicomp.c
++++ b/src/kosmickrisp/kosmicomp.c
+@@ -112,7 +112,7 @@
+    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+ 
+-   msl_optimize_nir(nir);
++   msl_optimize_nir(nir, -1);
+ }
+ 
+ static mesa_shader_stage
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -81,6 +81,10 @@
+    uint8_t set_dynamic_buffer_start[KK_MAX_SETS];
+ };
+ 
++/* A word of the root table that is always zero (KK_WORKAROUND_21) */
++#define KK_ROOT_ZERO_OFFSET                                                    \
++   ((int32_t)offsetof(struct kk_root_descriptor_table, dynamic_buffers[0].zero))
++
+ struct kk_descriptor_state {
+    bool root_dirty;
+    uint32_t msc_push_active, msc_push_dirty;
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -45,7 +45,8 @@
+       kk_cmd_buffer_flush_push_descriptors(cmd, desc);
+    struct kk_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+    /* MSC binds its own table. A later native dispatch still needs this root. */
+-   if (desc->root_dirty && (!shader->uses_msc || !kk_msc_defer_compute_root()))
++   /* KK_WORKAROUND_21 reads the root even when nothing is bound. */
++   if ((desc->root_dirty || !desc->root.addr) && (!shader->uses_msc || !kk_msc_defer_compute_root()))
+       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+ 
+    if (shader->uses_msc) {
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2228,7 +2228,8 @@
+ {
+    kk_flush_vertex_root(cmd);
+    struct kk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+-   if (desc->root_dirty)
++   /* KK_WORKAROUND_21 reads the root even when nothing is bound */
++   if (desc->root_dirty || !desc->root.addr)
+       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+    if (desc->root.addr)
+       kk_cmd_bind_root_to_argument_table(cmd, desc->root.addr);
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1433,7 +1433,7 @@
+ {
+    NIR_PASS(_, nir, kk_nir_lower_poly);
+ 
+-   msl_optimize_nir(nir);
++   msl_optimize_nir(nir, KK_ROOT_ZERO_OFFSET);
+    modify_nir_info(nir);
+ 
+    struct nir_to_msl_options translate_options = {
+@@ -1855,7 +1855,7 @@
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, kk_point_lower_provoking_last,
+             nir_metadata_control_flow, NULL);
+    NIR_PASS(_, nir, kk_nir_lower_poly);
+-   msl_optimize_nir(nir);
++   msl_optimize_nir(nir, KK_ROOT_ZERO_OFFSET);
+    modify_nir_info(nir);
+ 
+    struct nir_to_msl_options translate_options = {
+--- a/src/kosmickrisp/vulkan/kk_shader_gpl.h
++++ b/src/kosmickrisp/vulkan/kk_shader_gpl.h
+@@ -169,7 +169,7 @@
+       goto fail;
+    nir_opts(nir, NULL);
+    NIR_PASS(_, nir, nir_opt_shrink_vectors, false);
+-   msl_optimize_nir(nir);
++   msl_optimize_nir(nir, KK_ROOT_ZERO_OFFSET);
+    modify_nir_info(nir);
+    struct nir_to_msl_options options = {
+       .disabled_workarounds = pdev->settings.disabled_workarounds,
+@@ -236,7 +236,7 @@
+    kk_lower_vs_vbo(b.shader, state, &body->robustness);
+    NIR_PASS(_, b.shader, msl_nir_lower_instance_id);
+    nir_opts(b.shader, NULL);
+-   msl_optimize_nir(b.shader);
++   msl_optimize_nir(b.shader, KK_ROOT_ZERO_OFFSET);
+    modify_nir_info(b.shader);
+    return b.shader;
+ }
+@@ -348,7 +348,7 @@
+    if (stage == MESA_SHADER_FRAGMENT)
+       shader->info.fs.uses_flat_varyings = fs_uses_flat_varying(body->io);
+    nir_opts(b.shader, NULL);
+-   msl_optimize_nir(b.shader);
++   msl_optimize_nir(b.shader, KK_ROOT_ZERO_OFFSET);
+    if (KK_DEBUG(NIR))
+       nir_print_shader(b.shader, stderr);
+    modify_nir_info(b.shader);

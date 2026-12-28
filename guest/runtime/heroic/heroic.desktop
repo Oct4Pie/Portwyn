@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Heroic
+GenericName=Game launcher
+Comment=Epic, GOG and Amazon games
+Exec=/usr/local/bin/portwyn-heroic start %U
+Icon=/usr/local/share/icons/hicolor/256x256/apps/heroic.png
+Terminal=false
+Categories=Game;
+MimeType=x-scheme-handler/heroic;
+StartupWMClass=heroic

@@ -1,0 +1,14 @@
+# One build at a time in a checkout: the builders share build/runtime and build/upstream.
+# Source it after defining project_dir. A builder started by another one runs under its
+# lock. Descriptor 9 stays open in every program started from here, so the lock lasts until
+# the last of them ends; close it (9>&-) for programs that stay in the background.
+if ! python3 -B "${project_dir:?}/tools/build/build_lock.py" held "$project_dir/build/build.lock"; then
+    mkdir -p "$project_dir/.cache"
+    exec 9<>"$project_dir/build/build.lock"
+    PORTWYN_BUILD_LOCK=$(python3 -B "$project_dir/tools/build/build_lock.py" take "$project_dir/build/build.lock" $$ "${0##*/} $*") || exit 1
+    PORTWYN_BUILD_JOURNAL="$project_dir/build/build.journal"
+    export PORTWYN_BUILD_LOCK PORTWYN_BUILD_JOURNAL PATH="$project_dir/tools/build/shims:$PATH"
+fi
+# patching begin SOURCE, before the first patch of a clean checkout; patching end SOURCE, when
+# they are off again. In between, the next build puts the checkout back.
+patching() { python3 -B "$project_dir/tools/build/leftovers.py" "$1" "$2"; }

@@ -1,0 +1,42 @@
+VKD3D-Proton: bind consecutive dirty legacy descriptor sets together
+
+Base: 30b0eb9bc12dc9f40e1a33a2be8c87cf0846447b
+Isolated Exp11 experiment only. Keep gaps, unbound heaps, static samplers,
+descriptor buffers and descriptor heaps on their original paths. One
+Vulkan call per contiguous run reduces Venus traffic on signature changes.
+
+Master still binds one legacy set per call.
+https://github.com/HansKristian-Work/vkd3d-proton/blob/f5210c14b390d2d8000f5d234a3e4d97b3e6d415/libs/vkd3d/command.c#L7955
+https://github.com/HansKristian-Work/vkd3d-proton/pull/3013
+https://github.com/HansKristian-Work/vkd3d-proton/pull/3017
+
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -7953,12 +7953,22 @@
+         while (bindings->legacy_descriptor_set_dirty_mask)
+         {
+             unsigned int heap_index = vkd3d_bitmask_iter64(&bindings->legacy_descriptor_set_dirty_mask);
++            unsigned int end = heap_index + 1;
+ 
+-            if (list->descriptor_heap.sets.vk_sets[heap_index])
++            if (!list->descriptor_heap.sets.vk_sets[heap_index])
++                continue;
++
++            /* Never overwrite a clean or unbound intervening set. */
++            while ((bindings->legacy_descriptor_set_dirty_mask & (1ull << end)) &&
++                    list->descriptor_heap.sets.vk_sets[end])
+             {
+-                VK_CALL(vkCmdBindDescriptorSets(list->cmd.vk_command_buffer, vk_bind_point,
+-                        layout, heap_index, 1,
+-                        &list->descriptor_heap.sets.vk_sets[heap_index], 0, NULL));
++                bindings->legacy_descriptor_set_dirty_mask &= ~(1ull << end);
++                end++;
+             }
++
++            TRACE("Legacy sets first %u count %u.\n", heap_index, end - heap_index);
++            VK_CALL(vkCmdBindDescriptorSets(list->cmd.vk_command_buffer, vk_bind_point,
++                    layout, heap_index, end - heap_index,
++                    &list->descriptor_heap.sets.vk_sets[heap_index], 0, NULL));
+         }
+     }

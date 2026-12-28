@@ -1,0 +1,81 @@
+Subject: venus: read query results after their availability
+
+vkGetQueryPoolResults read the availability word of the feedback buffer and
+then the result with plain loads. An ARM CPU may do the second load first and
+return the value from before the query ended, marked as available. A game that
+polls occlusion queries can lose an object for a frame.
+
+Load the word with acquire. Do the same for the event status and the timeline
+counter, after which the program may read memory the GPU wrote. The timeline
+counter is used only without timeline sync objects.
+
+Not fixed: a result with several values (pipeline statistics, stream output)
+that crosses a cache line. The GPU's writes can reach memory in any order.
+
+Assisted-by: LLM
+Base: Mesa 26.2.4 7b5c29eef7a7508d368153b5cc187ac9f73e5f7b after 0044.
+Upstream: main (bac924725e37) has the same plain loads,
+no MR found. https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/38435
+(merged) fixed the ordering of the ring words only.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/virtio/vulkan/vn_query_pool.c
+
+diff --git a/src/virtio/vulkan/vn_feedback.h b/src/virtio/vulkan/vn_feedback.h
+index c0a839a..dd2dfa6 100644
+--- a/src/virtio/vulkan/vn_feedback.h
++++ b/src/virtio/vulkan/vn_feedback.h
+@@ -151,7 +151,8 @@ vn_feedback_pool_free(struct vn_feedback_pool *pool,
+ static inline VkResult
+ vn_feedback_get_status(struct vn_feedback_slot *slot)
+ {
+-   return *slot->status;
++   /* The caller may read memory that was written before the event was set. */
++   return p_atomic_read(slot->status);
+ }
+ 
+ static inline void
+@@ -172,7 +173,8 @@ static inline uint64_t
+ vn_feedback_get_counter(struct vn_feedback_slot *slot)
+ {
+    assert(slot->type == VN_FEEDBACK_TYPE_SEMAPHORE);
+-   return *slot->counter;
++   /* The caller may read memory that was written before the signal. */
++   return p_atomic_read(slot->counter);
+ }
+ 
+ static inline void
+diff --git a/src/virtio/vulkan/vn_query_pool.c b/src/virtio/vulkan/vn_query_pool.c
+index 21d6ad7..be6c9f9 100644
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -311,7 +311,7 @@ vn_query_feedback_wait_ready(struct vn_device *dev,
+    struct vn_relax_state relax_state =
+       vn_relax_init(dev->instance, VN_RELAX_REASON_QUERY);
+    for (uint32_t i = 0, j = 0; i < query_count; i++, j += step) {
+-      while (!avail[j]) {
++      while (!p_atomic_read(&avail[j])) {
+          if (vn_ring_is_lost(dev->primary_ring)) {
+             vn_relax_fini(&relax_state);
+             return false;
+@@ -374,8 +374,11 @@ vn_get_query_pool_feedback(VkDevice device,
+       uint64_t *dst = pData;
+       uint32_t index_stride = stride / sizeof(uint64_t);
+       for (uint32_t i = 0; i < queryCount; i++) {
+-         /* Copy the result if its available */
+-         const uint64_t avail = src[src_index + pool->result_array_size];
++         /* Copy the result if its available. The acquire keeps the result
++          * from being read before the availability.
++          */
++         const uint64_t avail =
++            p_atomic_read(&src[src_index + pool->result_array_size]);
+          if (avail) {
+             memcpy(&dst[dst_index], &src[src_index],
+                    pool->result_array_size * sizeof(uint64_t));
+@@ -400,7 +403,7 @@ vn_get_query_pool_feedback(VkDevice device,
+       for (uint32_t i = 0; i < queryCount; i++) {
+          /* Copy the result if its available, converting down to uint32_t */
+          const uint32_t avail =
+-            (uint32_t)src[src_index + pool->result_array_size];
++            (uint32_t)p_atomic_read(&src[src_index + pool->result_array_size]);
+          if (avail) {
+             for (uint32_t j = 0; j < pool->result_array_size; j++) {
+                const uint64_t src_val = src[src_index + j];

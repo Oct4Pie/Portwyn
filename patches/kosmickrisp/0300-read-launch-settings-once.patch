@@ -1,0 +1,170 @@
+Subject: kk: read per-game launch settings once per device
+
+PORTWYN_KK_INDIRECT_COUNT_VERTEX and PORTWYN_KK_UNROLL_VERTEX were looked up in
+the environment, and the game's name hashed, on every draw that asked. Both now
+share one parser and are read when the device is created.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0299.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2356,37 +2356,13 @@ kk_init_count_vertex(const void *data)
+    mtl_release(lib);
+ }
+ 
+-static bool
+-kk_count_vertex_enabled(struct kk_cmd_buffer *cmd)
+-{
+-   const char *enabled = getenv("PORTWYN_KK_INDIRECT_COUNT_VERTEX");
+-   bool value = !enabled || strcmp(enabled, "0");
+-   const char *name = kk_cmd_buffer_device(cmd)->vk.physical->instance->app_info.app_name;
+-   if (!name)
+-      return value;
+-   uint64_t hash = 14695981039346656037ull;
+-   for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+-      hash = (hash ^ *p) * 1099511628211ull;
+-   char key[20];
+-   snprintf(key, sizeof(key), "%016" PRIx64 "=", hash);
+-   const char *overrides = getenv("PORTWYN_KK_INDIRECT_COUNT_VERTEX_APPS");
+-   for (const char *p = overrides; p && *p; p = strchr(p, ',')) {
+-      if (*p == ',')
+-         ++p;
+-      if (!strncmp(p, key, 17) && (p[17] == '0' || p[17] == '1') &&
+-          (p[18] == ',' || !p[18]))
+-         return p[17] == '1';
+-   }
+-   return value;
+-}
+-
+ static bool
+ kk_predicate_count_vertex(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
+    if (!data->indirect || !data->predicate_count ||
+        data->predicate_op[0] != KK_PREDICATE_GT_DRAW_ID)
+       return false;
+-   if (!kk_count_vertex_enabled(cmd)) {
++   if (!kk_cmd_buffer_device(cmd)->count_vertex) {
+       kk_es_add(KK_ES_COUNT_FALLBACK_OFF);
+       return false;
+    }
+@@ -3716,31 +3692,6 @@ kk_unroll_vertex_cpu(uint32_t *out, uint32_t mode, uint32_t prims, bool first)
+    }
+ }
+ 
+-static bool
+-kk_unroll_vertex_enabled(struct kk_cmd_buffer *cmd)
+-{
+-   const char *enabled = getenv("PORTWYN_KK_UNROLL_VERTEX");
+-   bool value = !enabled || strcmp(enabled, "0");
+-   const char *name =
+-      kk_cmd_buffer_device(cmd)->vk.physical->instance->app_info.app_name;
+-   if (!name)
+-      return value;
+-   uint64_t hash = 14695981039346656037ull;
+-   for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+-      hash = (hash ^ *p) * 1099511628211ull;
+-   char key[20];
+-   snprintf(key, sizeof(key), "%016" PRIx64 "=", hash);
+-   const char *overrides = getenv("PORTWYN_KK_UNROLL_VERTEX_APPS");
+-   for (const char *p = overrides; p && *p; p = strchr(p, ',')) {
+-      if (*p == ',')
+-         ++p;
+-      if (!strncmp(p, key, 17) && (p[17] == '0' || p[17] == '1') &&
+-          (p[18] == ',' || !p[18]))
+-         return p[17] == '1';
+-   }
+-   return value;
+-}
+-
+ /* Returns true if the draw was rewritten to a direct uint32 list draw. */
+ static bool
+ kk_unroll_vertex(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+@@ -3780,7 +3731,7 @@ kk_unroll_vertex(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       kk_es_add(KK_ES_UNROLL_VERTEX_FALLBACK_STATE);
+       return false;
+    }
+-   if (!kk_unroll_vertex_enabled(cmd)) {
++   if (!kk_cmd_buffer_device(cmd)->unroll_vertex) {
+       kk_es_add(KK_ES_UNROLL_VERTEX_FALLBACK_OFF);
+       return false;
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -35,7 +35,9 @@
+ 
+ #include "util/u_debug.h"
+ 
++#include <inttypes.h>
+ #include <stdio.h>
++#include <string.h>
+ #include <time.h>
+ 
+ struct kk_mtl_compiler {
+@@ -350,6 +352,32 @@ kk_ExportMetalObjectsEXT(VkDevice device,
+    }
+ }
+ 
++bool
++kk_app_setting(const struct kk_device *dev, const char *name)
++{
++   const char *enabled = getenv(name);
++   const bool value = !enabled || strcmp(enabled, "0");
++   const char *app = dev->vk.physical->instance->app_info.app_name;
++   char key[64];
++   snprintf(key, sizeof(key), "%s_APPS", name);
++   const char *entry = getenv(key);
++   if (!app || !entry)
++      return value;
++
++   uint64_t hash = 14695981039346656037ull;
++   for (const unsigned char *c = (const unsigned char *)app; *c; c++)
++      hash = (hash ^ *c) * 1099511628211ull;
++   snprintf(key, sizeof(key), "%016" PRIx64 "=", hash);
++   for (; entry; entry = strchr(entry, ',')) {
++      if (*entry == ',')
++         entry++;
++      if (!strncmp(entry, key, 17) && (entry[17] == '0' || entry[17] == '1') &&
++          (entry[18] == ',' || !entry[18]))
++         return entry[17] == '1';
++   }
++   return value;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+                 const VkDeviceCreateInfo *pCreateInfo,
+@@ -399,6 +427,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    dev->vk.command_buffer_ops = &kk_cmd_buffer_ops;
+    dev->vk.command_dispatch_table = &dev->vk.dispatch_table;
+    dev->vk.get_timestamp = kk_get_timestamp;
++   dev->count_vertex = kk_app_setting(dev, "PORTWYN_KK_INDIRECT_COUNT_VERTEX");
++   dev->unroll_vertex = kk_app_setting(dev, "PORTWYN_KK_UNROLL_VERTEX");
+ 
+    /* Create a new Metal pipeline compiler for the device */
+    dev->mtl_compiler_handle = kk_acquire_compiler(dev);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -115,6 +115,9 @@ struct kk_device {
+    /* Geomtry heap */
+    struct kk_bo *heap;
+    bool heap_ready;
++   /* Launch settings with per-game values (kk_app_setting) */
++   bool count_vertex;
++   bool unroll_vertex;
+    util_once_flag count_vertex_once;
+    mtl_render_pipeline_state *count_vertex_pipeline;
+    util_once_flag unroll_vertex_once;
+@@ -132,6 +135,10 @@ kk_device_physical(const struct kk_device *dev)
+    return (struct kk_physical_device *)dev->vk.physical;
+ }
+ 
++/* An on/off launch setting, on unless `name` is 0. `name`_APPS overrides it per
++ * game: "hash=0|1" separated by commas, FNV-1a of the Vulkan app name. */
++bool kk_app_setting(const struct kk_device *dev, const char *name);
++
+ VkResult kk_device_init_meta(struct kk_device *dev);
+ void kk_device_finish_meta(struct kk_device *dev);
+ VkResult kk_device_init_lib(struct kk_device *dev);

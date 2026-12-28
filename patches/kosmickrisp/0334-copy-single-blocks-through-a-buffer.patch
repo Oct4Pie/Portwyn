@@ -1,0 +1,32 @@
+Subject: kk: copy single compressed blocks through a buffer
+
+Metal ignores the offset in one texture when it copies a single block from or
+to a level that is one block in size, if that texture has mipmaps (plain
+Metal does the same).
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0333.
+Upstream: same code in Mesa main. No request found.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/kosmickrisp/vulkan/kk_cmd_copy.c
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_copy.c b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_copy.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+@@ -337,6 +337,17 @@ can_do_image_to_image_copy(struct kk_image *src, uint32_t src_index,
+           (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+       return false;
+ 
++   /* A copy of one block into or out of a level that is a single block ignores
++    * the offset in the other texture if the level is of a mipmapped one
++    * (macOS 27, Apple M5). */
++   if (util_format_is_compressed(src_format) &&
++       (src_plane->layout.levels > 1 || dst_plane->layout.levels > 1) &&
++       region->extent.width <= util_format_get_blockwidth(src_format) &&
++       region->extent.height <= util_format_get_blockheight(src_format) &&
++       (region->srcOffset.x || region->srcOffset.y || region->dstOffset.x ||
++        region->dstOffset.y))
++      return false;
++
+    return src_format == dst_format && src_plane->layout.sample_count_sa ==
+                                          dst_plane->layout.sample_count_sa;
+ }

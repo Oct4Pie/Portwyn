@@ -1,0 +1,9 @@
+# Portwyn's virtual pointers can't bounce. libinput's 25 ms debounce merges
+# fast synthetic clicks (a double-click becomes one click).
+[Portwyn Absolute Pointer]
+MatchName=Portwyn Absolute Pointer
+ModelBouncingKeys=1
+
+[Portwyn Relative Pointer]
+MatchName=Portwyn Relative Pointer
+ModelBouncingKeys=1

@@ -1,0 +1,148 @@
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0028
+Upstream: no open PR and no equivalent on main at 6fa382e582db. https://github.com/FEX-Emu/FEX/pull/4951 (merged) added the growth.
+
+L1 was indexed by the raw address. Functions are usually 16-byte aligned, so
+most entries stayed empty and indirect call targets evicted each other. Use one
+entry per 16 bytes and let the low four bits pick another part of the table.
+Grow after 4096 misses instead of waiting for the one second period.
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 3b29830..950e7ac 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -181,7 +181,9 @@ void Dispatcher::EmitDispatcher() {
+     ARMEmitter::ForwardLabel TrySpare;
+     (void)cbz(ARMEmitter::Size::i64Bit, RipReg, &NoBlock);
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    ubfiz(ARMEmitter::Size::i64Bit, TMP4, RipReg.R(), LookupCache::L1HashShift, 4);
++    eor(ARMEmitter::Size::i64Bit, TMP4, TMP4, RipReg.R());
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4);
+     add(TMP1, TMP1, TMP2);
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
+     sub(TMP2, TMP2, RipReg);
+@@ -239,11 +241,13 @@ void Dispatcher::EmitDispatcher() {
+       // If we've made it here then we have a real compiled block
+       {
+         // update L1 cache
+-        ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-
+-        // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++        // Calculate (tmp1 + (LookupCache::L1Hash(ripreg) & (L1_ENTRIES_MASK << 4))) for the address
+         // L1Mask is pre-shifted.
+-        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++        ubfiz(ARMEmitter::Size::i64Bit, TMP2, RipReg.R(), LookupCache::L1HashShift, 4);
++        eor(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R());
++        ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
++        and_(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP2);
++        ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+         add(TMP1, TMP1, TMP2);
+ 
+         stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
+@@ -572,9 +576,11 @@ void Dispatcher::EmitDispatcher() {
+       add(ARMEmitter::Size::i64Bit, TMP3, TMP3, rip_offset);
+     }
+ 
+-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++    // Calculate (tmp1 + (LookupCache::L1Hash(ripreg) & (L1_ENTRIES_MASK << 4))) for the address
+     // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    ubfiz(ARMEmitter::Size::i64Bit, TMP4, TMP3, LookupCache::L1HashShift, 4);
++    eor(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4);
+     add(TMP1, TMP1, TMP2);
+ 
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 003357b..ac17d79 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -209,9 +209,11 @@ DEF_OP(ExitFunction) {
+     // L1 Cache
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++    // Calculate (tmp1 + (LookupCache::L1Hash(ripreg) & (L1_ENTRIES_MASK << 4))) for the address
+     // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    ubfiz(ARMEmitter::Size::i64Bit, TMP3, RipReg, LookupCache::L1HashShift, 4);
++    eor(ARMEmitter::Size::i64Bit, TMP3, TMP3, RipReg);
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3);
+     add(TMP1, TMP1, TMP2);
+ 
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 0caa7ce..b0a63a2 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -176,9 +176,17 @@ public:
+     Shared = &NewMap;
+   }
+ 
++  // The byte offset of an address in L1, before masking. The JIT and dispatcher inline this.
++  // One entry per 16 bytes of code keeps the entries of nearby functions together, as functions are usually 16-byte aligned.
++  // The low four bits pick a different part of the cache, so stubs packed closer than that don't collide.
++  constexpr static uint32_t L1HashShift = 13;
++  static uint64_t L1Hash(uint64_t Address) {
++    return Address ^ ((Address & 15) << L1HashShift);
++  }
++
+   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+     // Try L1, no lock needed
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
++    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address)];
+     if (L1Entry.GuestCode == Address) {
+       return L1Entry.HostCode;
+     }
+@@ -238,10 +246,10 @@ public:
+ 
+     const auto CurrentTime = std::chrono::system_clock::now();
+     const auto Period = CurrentTime - LastPeriod;
+-    if (Period >= SamplePeriod) {
++    if (Period >= SamplePeriod || L2L3CacheHits >= EarlyGrowthHits) {
+       // If larger than the sample period then check if we need to increase L1 cache size.
+       const double AveragePerSecond = static_cast<double>(L2L3CacheHits) /
+-                                      static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count()) * 1000.0;
++                                      static_cast<double>(std::max<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count(), 1)) * 1000.0;
+ 
+       if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
+         if (CurrentL1Entries < MAX_L1_ENTRIES) {
+@@ -310,8 +318,8 @@ public:
+   // Invalidates L1/L2 for a given guest block
+   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+     // Do L1
+-    const auto L1Index = Address & L1PointerMask;
+-    for (const auto Index : {L1Index, L1Index ^ 1}) {
++    const auto Primary = L1Index(Address);
++    for (const auto Index : {Primary, Primary ^ 1}) {
+       auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Index];
+       if (L1Entry.GuestCode == Address) {
+         L1Entry.GuestCode = 0;
+@@ -392,11 +400,16 @@ public:
+   }
+ 
+ private:
++  uintptr_t L1Index(uint64_t Address) const {
++    static_assert(sizeof(LookupCacheEntry) == 16 && MIN_L1_ENTRIES == 1U << L1HashShift);
++    return (L1Hash(Address) >> 4) & L1PointerMask;
++  }
++
+   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
+-    const auto Index = GuestAddress & L1PointerMask;
++    const auto Index = L1Index(GuestAddress);
+     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Index];
+     auto& Spare = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Index ^ 1];
+-    if (L1Entry.GuestCode && L1Entry.GuestCode != GuestAddress && (L1Entry.GuestCode & L1PointerMask) == Index) {
++    if (L1Entry.GuestCode && L1Entry.GuestCode != GuestAddress && L1Index(L1Entry.GuestCode) == Index) {
+       // Keep the displaced block in the neighbouring slot, where the dispatcher also looks.
+       Spare.GuestCode = 0;
+       Spare.HostCode = L1Entry.HostCode;
+@@ -491,6 +504,8 @@ private:
+   uint64_t L2L3CacheHits {};
+   std::chrono::time_point<std::chrono::system_clock> LastPeriod {};
+   constexpr static std::chrono::seconds SamplePeriod {1};
++  // Don't wait for the sample period when the cache is clearly too small.
++  constexpr static uint64_t EarlyGrowthHits = 4096;
+   FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
+   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
+ 

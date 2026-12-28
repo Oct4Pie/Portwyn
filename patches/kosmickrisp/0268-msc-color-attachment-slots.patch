@@ -1,0 +1,37 @@
+Subject: kk: put blend state on the slot the shader writes
+
+With remapped attachments (dynamic rendering local read) blend state and
+write masks went to the attachment index. Use the color map.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0267.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -3499,10 +3499,14 @@ static void
+ msc_set_color_attachments(MTL4RenderPipelineColorAttachmentDescriptorArray *colors,
+                           struct kk_shader *vs, const struct vk_graphics_pipeline_state *state)
+ {
++   for (unsigned i = 0; i < ARRAY_SIZE(vs->info.vs.rt_formats); i++)
++      colors[i].pixelFormat = (MTLPixelFormat)vs->info.vs.rt_formats[i];
+    for (unsigned i = 0; i < vs->info.vs.color_attachment_count; i++) {
+-      MTL4RenderPipelineColorAttachmentDescriptor *rt = colors[i];
+-      rt.pixelFormat = (MTLPixelFormat)vs->info.vs.rt_formats[i];
+-      if (!state->cb || i >= state->cb->attachment_count) continue;
++      /* Blend state follows the attachment, the slot follows the shader output. */
++      const uint8_t slot = state->cal ? state->cal->color_map[i] : i;
++      if (slot == MESA_VK_ATTACHMENT_UNUSED ||
++          !state->cb || i >= state->cb->attachment_count) continue;
++      MTL4RenderPipelineColorAttachmentDescriptor *rt = colors[slot];
+       const struct vk_color_blend_attachment_state *a = &state->cb->attachments[i];
+       const bool blend = a->blend_enable && state->rp &&
+          i < state->rp->color_attachment_count &&
+@@ -3519,7 +3523,7 @@ msc_set_color_attachments(MTL4RenderPipelineColorAttachmentDescriptorArray *colo
+          (a->write_mask & 4 ? MTLColorWriteMaskBlue : 0) |
+          (a->write_mask & 8 ? MTLColorWriteMaskAlpha : 0);
+       if (!(state->cb->color_write_enables & BITFIELD_BIT(i)) ||
+-          (vs->info.vs.unused_rt_mask & BITFIELD_BIT(i))) rt.writeMask = MTLColorWriteMaskNone;
++          (vs->info.vs.unused_rt_mask & BITFIELD_BIT(slot))) rt.writeMask = MTLColorWriteMaskNone;
+    }
+ }
+ 

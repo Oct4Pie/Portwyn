@@ -1,0 +1,1156 @@
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0023
+Upstream: https://github.com/FEX-Emu/FEX/pull/3927 and pull/3692 (merged); no
+lazy variant
+
+Every ARM64EC call wrote FPCR.AH and NEP twice, even when neither
+side used floating point. Set both bits before the first operation that needs
+them and before loops that do, and record it in AHReady. Clear them on exit
+unless the callee is a leaf without affected instructions.
+
+Limit: SetThreadContext on a thread stopped inside such a leaf can lose AH
+until the next exit. ARM64EC only; WoW64 is unchanged.
+
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -636,7 +636,23 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
+ 
+ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
+ #ifndef VIXL_SIMULATOR
+-  if (EmitterCTX->HostFeatures.SupportsAFP) {
++  if (EmitterCTX->HostFeatures.LazyAH) {
++    // Writing FPCR stalls the pipeline, so only do it when FIZ differs from MXCSR.DAZ. NZCV is live here.
++    // The JIT sets AH itself.
++    if (Options.SetFIZ) {
++      // Reentry after SpillStaticRegs, which cleared AH.
++      strb(ARMEmitter::WReg::zr, STATE.R(), offsetof(FEXCore::Core::CPUState, AHReady));
++      ARMEmitter::ForwardLabel Unchanged;
++      ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
++      mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
++      ubfx(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 6, 1);
++      eor(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, TmpReg);
++      (void)tbz(TmpReg2, 0, &Unchanged);
++      eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, 1U << 0); // FIZ
++      msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
++      (void)Bind(&Unchanged);
++    }
++  } else if (EmitterCTX->HostFeatures.SupportsAFP) {
+     // Enable AFP features when filling JIT state.
+     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+ 
+@@ -680,7 +696,19 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
+ 
+ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options) {
+ #ifndef VIXL_SIMULATOR
+-  if (EmitterCTX->HostFeatures.SupportsAFP) {
++  if (EmitterCTX->HostFeatures.LazyAH && !Options.FPCR) {
++    // Left as it is.
++  } else if (EmitterCTX->HostFeatures.LazyAH) {
++    // Host code needs both clear: compilers build sign masks with fneg, which AH changes.
++    ARMEmitter::ForwardLabel Clear, Unchanged;
++    mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
++    (void)tbnz(TmpReg, 1, &Clear);
++    (void)tbz(TmpReg, 0, &Unchanged);
++    (void)Bind(&Clear);
++    and_(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, ~uint64_t {0b111}); // NEP, AH, FIZ
++    msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
++    (void)Bind(&Unchanged);
++  } else if (EmitterCTX->HostFeatures.SupportsAFP) {
+     // Disable AFP features when spilling registers.
+     //
+     // Disable FPCR.NEP and FPCR.AH and FPCR.FIZ
+@@ -823,7 +851,7 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
+     msr(ARMEmitter::SystemRegister::NZCV, TmpReg);
+   }
+ 
+-  FillSpecialRegs(TmpReg, TmpReg2, {.SetFIZ = true, .SetPredRegs = Options.FPRs});
++  FillSpecialRegs(TmpReg, TmpReg2, {.SetFIZ = Options.FPCR || !EmitterCTX->HostFeatures.LazyAH, .SetPredRegs = Options.FPRs});
+ 
+   if (Options.FPRs) {
+     if (EmitterCTX->HostFeatures.SupportsAVX() && EmitterCTX->HostFeatures.SupportsSVE256()) {
+@@ -1022,7 +1050,7 @@ void Arm64Emitter::PopDynamicRegs() {
+   PopGeneralRegisters(GeneralRegistersNotPreserved);
+ }
+ 
+-size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, bool FPRs) {
++size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, bool FPRs, bool FPCR) {
+   const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256();
+   const auto FPRRegSize = CanUseSVE256 ? 32 : 16;
+ 
+@@ -1061,6 +1089,7 @@ size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, boo
+                             .GPRSpillMask = PreserveSRAMask,
+                             .FPRSpillMask = PreserveSRAFPRMask,
+                             .FPRs = FPRs,
++                            .FPCR = FPCR,
+                           });
+ 
+   sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, SPOffset);
+@@ -1077,7 +1106,7 @@ size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, boo
+   return SPOffset;
+ }
+ 
+-void Arm64Emitter::FillForPreserveAllABICall(bool FPRs) {
++void Arm64Emitter::FillForPreserveAllABICall(bool FPRs, bool FPCR) {
+   const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256();
+ 
+   std::span<const ARMEmitter::Register> DynamicGPRs {};
+@@ -1112,6 +1141,7 @@ void Arm64Emitter::FillForPreserveAllABICall(bool FPRs) {
+     .GPRFillMask = PreserveSRAMask,
+     .FPRFillMask = PreserveSRAFPRMask,
+     .FPRs = FPRs,
++    .FPCR = FPCR,
+   });
+ 
+   // Pop the vector registers.
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -154,6 +154,7 @@ protected:
+     uint32_t FPRSpillMask {~0U};
+     bool FPRs {true};
+     bool NZCV {true};
++    bool FPCR {true};
+   };
+ 
+   struct FillStaticRegOptions final {
+@@ -163,6 +164,7 @@ protected:
+     uint32_t FPRFillMask {~0U};
+     bool FPRs {true};
+     bool NZCV {true};
++    bool FPCR {true};
+   };
+ 
+   void SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options);
+@@ -210,26 +212,28 @@ protected:
+   // Callee Saved:
+   // - X9-X15, X19-X29, X31
+   // - Low 128-bits of v8-v31
+-  size_t SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, bool FPRs = true);
+-  void FillForPreserveAllABICall(bool FPRs = true);
++  size_t SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, bool FPRs = true, bool FPCR = true);
++  void FillForPreserveAllABICall(bool FPRs = true, bool FPCR = true);
+ 
+-  size_t SpillForABICall(bool SupportsPreserveAllABI, ARMEmitter::Register TmpReg, bool FPRs = true) {
++  // FPCR can stay as it is for integer-only callees.
++  size_t SpillForABICall(bool SupportsPreserveAllABI, ARMEmitter::Register TmpReg, bool FPRs = true, bool FPCR = true) {
+     if (SupportsPreserveAllABI) {
+-      return SpillForPreserveAllABICall(TmpReg, FPRs);
++      return SpillForPreserveAllABICall(TmpReg, FPRs, FPCR);
+     } else {
+       SpillStaticRegs(TmpReg, {
+                                 .FPRs = FPRs,
++                                .FPCR = FPCR,
+                               });
+       return PushDynamicRegs(TmpReg);
+     }
+   }
+ 
+-  void FillForABICall(bool SupportsPreserveAllABI, bool FPRs = true) {
++  void FillForABICall(bool SupportsPreserveAllABI, bool FPRs = true, bool FPCR = true) {
+     if (SupportsPreserveAllABI) {
+-      FillForPreserveAllABICall(FPRs);
++      FillForPreserveAllABICall(FPRs, FPCR);
+     } else {
+       PopDynamicRegs();
+-      FillStaticRegs({.FPRs = FPRs});
++      FillStaticRegs({.FPRs = FPRs, .FPCR = FPCR});
+     }
+   }
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -2372,12 +2372,14 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+   constexpr static auto VABI1 = ARMEmitter::VReg::v0;
+   constexpr static auto VABI2 = ARMEmitter::VReg::v1;
+ 
++  const bool FPCR = FallbackUsesFPCR(ABI);
++
+   auto FillF80x2Result = [&]() {
+     if (!TMP_ABIARGS) {
+       mov(VTMP1.Q(), VABI1.Q());
+       mov(VTMP2.Q(), VABI2.Q());
+     }
+-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
++    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
+   };
+ 
+   auto FillF64x2Result = [&]() {
+@@ -2385,49 +2387,49 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+       fmov(VTMP1.D(), VABI1.D());
+       fmov(VTMP2.D(), VABI2.D());
+     }
+-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
++    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
+   };
+ 
+   auto FillF80Result = [&]() {
+     if (VTMP1 != VABI1) {
+       mov(VTMP1.Q(), VABI1.Q());
+     }
+-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
++    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
+   };
+ 
+   auto FillF64Result = [&]() {
+     if (!TMP_ABIARGS) {
+       fmov(VTMP1.D(), VABI1.D());
+     }
+-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
++    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
+   };
+ 
+   auto FillF32Result = [&]() {
+     if (!TMP_ABIARGS) {
+       fmov(VTMP1.S(), VABI1.S());
+     }
+-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
++    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
+   };
+ 
+   auto FillI64Result = [&]() {
+     if (!TMP_ABIARGS) {
+       mov(TMP1, ARMEmitter::XReg::x0);
+     }
+-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
++    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
+   };
+ 
+   auto FillI32Result = [&]() {
+     if (!TMP_ABIARGS) {
+       mov(TMP1.W(), ARMEmitter::WReg::w0);
+     }
+-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
++    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
+   };
+ 
+   auto FillI16Result = [&]() {
+     if (!TMP_ABIARGS) {
+       mov(TMP1, ARMEmitter::XReg::x0);
+     }
+-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
++    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
+   };
+ 
+   switch (ABI) {
+@@ -2465,7 +2467,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+     // vtmp1 (v0/v16): source
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+     if (!TMP_ABIARGS) {
+@@ -2486,7 +2488,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+     // vtmp1 (v0/v16): source
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+     if (!TMP_ABIARGS) {
+@@ -2507,7 +2509,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+     // vtmp1 (v0/v16): vector source
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     if (!TMP_ABIARGS) {
+       fmov(VABI1.D(), VTMP1.D());
+@@ -2528,7 +2530,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // x30: return
+     // vtmp1 (v0/v16): vector source 1
+     // vtmp2 (v1/v17): vector source 2
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     if (!TMP_ABIARGS) {
+       fmov(VABI1.D(), VTMP1.D());
+@@ -2549,7 +2551,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+     // vtmp1 (v0/v16): source
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+     if (!TMP_ABIARGS) {
+@@ -2570,7 +2572,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+     // vtmp1 (v0/v16): source
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+     if (!TMP_ABIARGS) {
+@@ -2591,7 +2593,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+     // vtmp1 (v0/v16): source
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+     if (!TMP_ABIARGS) {
+@@ -2613,7 +2615,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // x30: return
+     // vtmp1 (v0/v16): vector source 1
+     // vtmp2 (v1/v17): vector source 2
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+     if (!TMP_ABIARGS) {
+@@ -2635,7 +2637,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+     // vtmp1 (v0/v16): vector source 1
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+     mov(ARMEmitter::XReg::x1, STATE);
+@@ -2657,7 +2659,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // x30: return
+     // vtmp1 (v0/v16): vector source 1
+     // vtmp2 (v1/v17): vector source 2
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+     if (!TMP_ABIARGS) {
+@@ -2681,7 +2683,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // vtmp1 (v0/v16): vector source 1
+     // vtmp2 (v1/v16): vector source 2
+ 
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+     mov(ARMEmitter::XReg::x1, STATE);
+@@ -2704,7 +2706,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // vtmp1 (v0/v16): vector source 1
+     // vtmp2 (v1/v16): vector source 2
+ 
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     mov(ARMEmitter::XReg::x0, STATE);
+     if (!TMP_ABIARGS) {
+@@ -2729,7 +2731,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // tmp2 (x1/x11): source 2
+     // tmp3 (x2/x12): source 3
+ 
+-    const size_t OriginalSPOffset = SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP4, true);
++    const size_t OriginalSPOffset = SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP4, true, FPCR);
+ 
+     // Load the Fallback handler pointer from the stack.
+     ldr(FallbackPointerReg, ARMEmitter::XReg::rsp, OriginalSPOffset);
+@@ -2757,7 +2759,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // vtmp1 (v0/v16): vector source 1
+     // vtmp2 (v1/v17): vector source 2
+     // tmp1 (x0/x10): source 1
+-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
++    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
+ 
+     if (!TMP_ABIARGS) {
+       mov(VABI1.Q(), VTMP1.Q());
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -35,6 +35,11 @@ namespace FEXCore::CPU {
+ 
+ class Dispatcher final : public Arm64Emitter {
+ public:
++  // The other handlers are integer softfloat code.
++  static bool FallbackUsesFPCR(FallbackABI ABI) {
++    return ABI == FABI_F64_F64_PTR || ABI == FABI_F64_F64_F64_PTR || ABI == FABI_F64x2_F64_PTR;
++  }
++
+   static fextl::unique_ptr<Dispatcher> Create(FEXCore::Context::ContextImpl* CTX);
+ 
+   Dispatcher(FEXCore::Context::ContextImpl* ctx);
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -830,6 +830,212 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
+ }
+ 
+ 
++// Operations whose result depends on FPCR.
++static bool UsesFPCR(IR::IROps Op) {
++  switch (Op) {
++  case IR::OP_FLOAT_TOGPR_S:
++  case IR::OP_FLOAT_TOGPR_ZS:
++  case IR::OP_FCMP:
++  case IR::OP_VFADDSCALARINSERT:
++  case IR::OP_VFSUBSCALARINSERT:
++  case IR::OP_VFMULSCALARINSERT:
++  case IR::OP_VFDIVSCALARINSERT:
++  case IR::OP_VFMINSCALARINSERT:
++  case IR::OP_VFMAXSCALARINSERT:
++  case IR::OP_VFSQRTSCALARINSERT:
++  case IR::OP_VFRSQRTSCALARINSERT:
++  case IR::OP_VFRECPSCALARINSERT:
++  case IR::OP_VFTOFSCALARINSERT:
++  case IR::OP_VSTOFVECTORINSERT:
++  case IR::OP_VSTOFGPRINSERT:
++  case IR::OP_VFTOISCALARINSERT:
++  case IR::OP_VFCMPSCALARINSERT:
++  case IR::OP_VFMLASCALARINSERT:
++  case IR::OP_VFMLSSCALARINSERT:
++  case IR::OP_VFNMLASCALARINSERT:
++  case IR::OP_VFNMLSSCALARINSERT:
++  case IR::OP_VFCOPYSIGN:
++  case IR::OP_VFABS:
++  case IR::OP_VFNEG:
++  case IR::OP_VFRECP:
++  case IR::OP_VFRECPPRECISION:
++  case IR::OP_VFSQRT:
++  case IR::OP_VFRSQRT:
++  case IR::OP_VFRSQRTPRECISION:
++  case IR::OP_VFADD:
++  case IR::OP_VFADDP:
++  case IR::OP_VFADDV:
++  case IR::OP_VFSUB:
++  case IR::OP_VFMUL:
++  case IR::OP_VFDIV:
++  case IR::OP_VFMIN:
++  case IR::OP_VFMAX:
++  case IR::OP_VFCMPEQ:
++  case IR::OP_VFCMPNEQ:
++  case IR::OP_VFCMPLT:
++  case IR::OP_VFCMPGT:
++  case IR::OP_VFCMPLE:
++  case IR::OP_VFCMPORD:
++  case IR::OP_VFCMPUNO:
++  case IR::OP_VFCADD:
++  case IR::OP_VFMLA:
++  case IR::OP_VFMLS:
++  case IR::OP_VFNMLA:
++  case IR::OP_VFNMLS:
++  case IR::OP_FLOAT_FROMGPR_S:
++  case IR::OP_FLOAT_FTOF:
++  case IR::OP_VECTOR_STOF:
++  case IR::OP_VECTOR_FTOS:
++  case IR::OP_VECTOR_FTOZS:
++  case IR::OP_VECTOR_FTOF:
++  case IR::OP_VFCVTL2:
++  case IR::OP_VFCVTN2:
++  case IR::OP_VBFCVTN:
++  case IR::OP_VBFCVTN2:
++  case IR::OP_VECTOR_FTOI:
++  case IR::OP_VECTOR_FTOISIZED:
++  case IR::OP_VECTOR_F64TOI32:
++  case IR::OP_F64ATAN:
++  case IR::OP_F64FPREM:
++  case IR::OP_F64FPREM1:
++  case IR::OP_F64SCALE:
++  case IR::OP_F64F2XM1:
++  case IR::OP_F64FYL2X:
++  case IR::OP_F64FYL2XP1:
++  case IR::OP_F64TAN:
++  case IR::OP_F64SIN:
++  case IR::OP_F64COS:
++  case IR::OP_F64SINCOS:
++  // Restores what PushRoundingMode saved, so both have to see AH and NEP set.
++  case IR::OP_PUSHROUNDINGMODE:
++  case IR::OP_POPROUNDINGMODE: return true;
++  default: return false;
++  }
++}
++
++// Operations that may call out of the JIT, which clears AH and NEP. EmitJITCode checks this against the code it emitted.
++static bool ClearsAFP(IR::IROp_Header* IROp) {
++  switch (IROp->Op) {
++  case IR::OP_CALLBACKRETURN:
++  case IR::OP_SYSCALL:
++  case IR::OP_THUNK:
++  case IR::OP_THREADREMOVECODEENTRY:
++  case IR::OP_CPUID:
++  case IR::OP_XGETBV:
++  case IR::OP_PRINT:
++  case IR::OP_PRINTMSG:
++  case IR::OP_PROCESSORID:
++  case IR::OP_RDRAND:
++  case IR::OP_MONOBACKPATCHERWRITE:
++  case IR::OP_F64ATAN:
++  case IR::OP_F64FPREM:
++  case IR::OP_F64FPREM1:
++  case IR::OP_F64SCALE:
++  case IR::OP_F64F2XM1:
++  case IR::OP_F64FYL2X:
++  case IR::OP_F64FYL2XP1:
++  case IR::OP_F64TAN:
++  case IR::OP_F64SIN:
++  case IR::OP_F64COS:
++  case IR::OP_F64SINCOS: return true;
++  default: return false;
++  }
++}
++
++// These call out through a stub that leaves FPCR alone, see Dispatcher::GenerateABICall.
++static bool KeepsFPCR(IR::IROp_Header* IROp) {
++  FallbackInfo Info;
++  return InterpreterOps::GetFallbackHandler(IROp, &Info) && !Dispatcher::FallbackUsesFPCR(Info.ABI);
++}
++
++void Arm64JITCore::FindAFPReadyBlocks() {
++  const auto BlockCount = IR->GetHeader()->BlockCount;
++  AFPReadyOnEntry.assign(BlockCount, false);
++  SetAFPOnExit.assign(BlockCount, false);
++  if (!TrackAFP) {
++    return;
++  }
++
++  enum class Effect : uint8_t { None, Sets, Clears };
++  struct BlockInfo {
++    Effect Exit {};
++    bool EntryPoint {};
++    bool HasPredecessor {};
++    uint32_t Position {};
++    uint32_t Targets[2] {~0U, ~0U};
++  };
++  fextl::vector<BlockInfo> Blocks(BlockCount);
++  bool AnySets {};
++  // By position: how many of the blocks up to here set them.
++  fextl::vector<uint32_t> SetsBefore {0};
++
++  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
++    const auto BlockIROp = BlockHeader->CW<IR::IROp_CodeBlock>();
++    auto& Block = Blocks[BlockIROp->ID];
++    Block.EntryPoint = BlockIROp->EntryPoint;
++    const auto ID = [this](IR::OrderedNodeWrapper Node) { return IR->GetOp<IR::IROp_CodeBlock>(Node)->ID; };
++    for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      if (ClearsAFP(IROp)) {
++        Block.Exit = Effect::Clears;
++      } else if (UsesFPCR(IROp->Op)) {
++        Block.Exit = Effect::Sets;
++        AnySets = true;
++      } else if (IROp->Op == IR::OP_JUMP) {
++        Block.Targets[0] = ID(IROp->C<IR::IROp_Jump>()->TargetBlock);
++      } else if (IROp->Op == IR::OP_CONDJUMP) {
++        Block.Targets[0] = ID(IROp->C<IR::IROp_CondJump>()->TrueBlock);
++        Block.Targets[1] = ID(IROp->C<IR::IROp_CondJump>()->FalseBlock);
++      }
++    }
++    Block.Position = SetsBefore.size() - 1;
++    SetsBefore.push_back(SetsBefore.back() + (Block.Exit == Effect::Sets));
++  }
++  if (!AnySets) {
++    return;
++  }
++
++  // Per block: the last position that jumps back to it.
++  fextl::vector<uint32_t> LoopEnd(BlockCount, 0);
++  for (const auto& Block : Blocks) {
++    for (const auto Target : Block.Targets) {
++      if (Target != ~0U) {
++        Blocks[Target].HasPredecessor = true;
++        if (Blocks[Target].Position <= Block.Position) {
++          LoopEnd[Target] = std::max(LoopEnd[Target], Block.Position + 1);
++        }
++      }
++    }
++  }
++  for (uint32_t i = 0; i < BlockCount; ++i) {
++    for (const auto Target : Blocks[i].Targets) {
++      if (Target != ~0U && Blocks[Target].Position > Blocks[i].Position && LoopEnd[Target] &&
++          SetsBefore[LoopEnd[Target]] != SetsBefore[Blocks[Target].Position]) {
++        SetAFPOnExit[i] = true;
++        Blocks[i].Exit = Effect::Sets;
++      }
++    }
++  }
++  for (uint32_t i = 0; i < BlockCount; ++i) {
++    AFPReadyOnEntry[i] = Blocks[i].HasPredecessor && !Blocks[i].EntryPoint;
++  }
++
++  // Assume the most and take back what a predecessor doesn't provide, until nothing changes.
++  for (bool Changed = true; Changed;) {
++    Changed = false;
++    for (uint32_t i = 0; i < BlockCount; ++i) {
++      if (Blocks[i].Exit == Effect::Sets || (Blocks[i].Exit == Effect::None && AFPReadyOnEntry[i])) {
++        continue;
++      }
++      for (const auto Target : Blocks[i].Targets) {
++        if (Target != ~0U && AFPReadyOnEntry[Target]) {
++          AFPReadyOnEntry[Target] = false;
++          Changed = true;
++        }
++      }
++    }
++  }
++}
++
+ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(size_t Size) {
+   CodeBuffer::CodeBufferAllocation AllocatedInfo {};
+   LOGMAN_THROW_A_FMT(CurrentCodeBuffer->LookupCache.get() == ThreadState->LookupCache->Shared, "INVARIANT VIOLATED: SharedLookupCache "
+@@ -866,6 +1072,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   this->DebugData = DebugData;
+   this->IR = IR;
+   RequiresFarARM64Jumps = false;
++  TrackAFP = CTX->HostFeatures.LazyAH;
+   SSANodeMultiplier = 24;
+ 
+   // Prepare restart via long jump in case branch encoding fails.
+@@ -880,6 +1087,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     TempCodeBufferAllocator.UnclaimBuffer();
+     SSANodeMultiplier *= 2;
+     break;
++  case RestartOptions::Control::DisableAFPTracking: TrackAFP = false; break;
+   default: LOGMAN_MSG_A_FMT("Unhandled Arm64 restart condition!");
+   }
+ 
+@@ -887,6 +1095,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   JumpTargets.clear();
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
++  AFPStubs.clear();
++  FindAFPReadyBlocks();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+@@ -993,7 +1203,19 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+       BindOrRestart(Target);
+     }
+ 
++    bool AHReady = !CTX->HostFeatures.LazyAH || AFPReadyOnEntry[BlockIROp->ID];
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      const bool Leaves = IROp->Op == IR::OP_JUMP || IROp->Op == IR::OP_CONDJUMP;
++      if (!AHReady && (UsesFPCR(IROp->Op) || (Leaves && SetAFPOnExit[BlockIROp->ID]))) {
++        // Reading FPCR waits for older instructions, so check a copy of the bit.
++        auto& Stub = AFPStubs.emplace_back();
++        ldrb(TMP1, STATE_PTR(CpuStateFrame, State.AHReady));
++        cbz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &Stub.Label);
++        (void)Bind(&Stub.Return);
++        AHReady = true;
++      }
++      const auto OpBegin = GetCursorAddress<const uint32_t*>();
++
+       switch (IROp->Op) {
+ #define REGISTER_OP(op, x) \
+   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break
+@@ -1004,6 +1226,19 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+       default: Op_Unhandled(IROp, CodeNode); break;
+       }
++
++      if (CTX->HostFeatures.LazyAH) {
++        // Calls out of the JIT return with AH and NEP clear.
++        const bool Called = std::any_of(OpBegin, GetCursorAddress<const uint32_t*>(), [](uint32_t Inst) { return (Inst & 0xffff'fc1f) == 0xd63f'0000; });
++        if (Called && !KeepsFPCR(IROp)) {
++          AHReady = false;
++          if (TrackAFP && !ClearsAFP(IROp) && IROp->Op != IR::OP_EXITFUNCTION) [[unlikely]] {
++            FEXCore::UncheckedLongJump::LongJump(ThreadState->RestartJump, FEXCore::ToUnderlying(RestartOptions::Control::DisableAFPTracking));
++          }
++        } else if (ClearsAFP(IROp)) {
++          AHReady = false;
++        }
++      }
+     }
+ 
+     DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
+@@ -1019,6 +1254,15 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   }
+   PendingTargetLabel = nullptr;
+ 
++  for (auto& Stub : AFPStubs) {
++    BindOrRestart(&Stub.Label);
++    mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
++    orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 0b110); // NEP, AH
++    msr(ARMEmitter::SystemRegister::FPCR, TMP1);
++    strb(TMP1, STATE_PTR(CpuStateFrame, State.AHReady));
++    b_OrRestart(&Stub.Return);
++  }
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -75,6 +75,7 @@ private:
+       Incoming = 0,
+       EnableFarARM64Jumps = 1,
+       NeedsLargerJITSpace = 2,
++      DisableAFPTracking = 3,
+     };
+   };
+ 
+@@ -82,6 +83,7 @@ private:
+   // In the rare case when those assumptions are broken, FEX needs to safely restart the JIT.
+   RestartOptions RestartControl {};
+   bool RequiresFarARM64Jumps {};
++  bool TrackAFP {};
+   // Default to 6 instructions per SSA node.
+   uint32_t SSANodeMultiplier {24};
+ 
+@@ -101,6 +103,18 @@ private:
+ 
+   fextl::map<IR::NodeID, ARMEmitter::BiDirectionalLabel> CallReturnTargets;
+ 
++  struct AFPStub {
++    ARMEmitter::ForwardLabel Label;
++    ARMEmitter::BackwardLabel Return;
++  };
++  fextl::vector<AFPStub> AFPStubs;
++
++  // Per block: FPCR.AH and NEP are already set on every way in.
++  fextl::vector<bool> AFPReadyOnEntry;
++  // Per block: set them before leaving, as a loop that needs them follows.
++  fextl::vector<bool> SetAFPOnExit;
++  void FindAFPReadyBlocks();
++
+   struct PendingJumpThunk {
+     uint64_t CallerAddress;
+     uint64_t GuestRIP;
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -220,7 +220,9 @@ struct alignas(64) CPUState {
+   uint16_t FCW {0x37F};
+   uint8_t AbridgedFTW {};
+ 
+-  uint8_t _pad2[5];
++  // Nonzero only while FPCR.AH is set, see HostFeatures::LazyAH.
++  uint8_t AHReady {};
++  uint8_t _pad2[4];
+   uint64_t FIP {};
+ 
+   // Debug registers 0-3 are addresses.
+diff --git a/FEXCore/include/FEXCore/Core/HostFeatures.h b/FEXCore/include/FEXCore/Core/HostFeatures.h
+--- a/FEXCore/include/FEXCore/Core/HostFeatures.h
++++ b/FEXCore/include/FEXCore/Core/HostFeatures.h
+@@ -121,9 +121,11 @@ struct HostFeatures {
+   uint32_t SupportsAFP                 : 1 {}; // [32]
+   uint32_t SupportsFloatExceptions     : 1 {}; // [33]
+   uint32_t SupportsBF16                : 1 {}; // [34]
++  // Set FPCR.AH before the first FP operation of a block instead of on every JIT entry, and never set FPCR.NEP.
++  uint32_t LazyAH                      : 1 {}; // [35]
+   // Flag if this is InstCountCI
+   uint32_t IsInstCountCI : 1 {};  // [38]
+-  uint32_t pad           : 28 {}; // [63:35]
++  uint32_t pad           : 27 {}; // [63:35]
+ 
+   // This affects codegen, but it isn't machine state
+   ProcessFeaturesHash ProcessFeatures {};
+diff --git a/Source/Windows/ARM64EC/CMakeLists.txt b/Source/Windows/ARM64EC/CMakeLists.txt
+--- a/Source/Windows/ARM64EC/CMakeLists.txt
++++ b/Source/Windows/ARM64EC/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ add_library(arm64ecfex SHARED
+   Module.cpp
+   Module.S
++  NativeLeaf.cpp
+   libarm64ecfex.def
+   $<TARGET_OBJECTS:FEXCore_object>)
+ 
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -1,3 +1,4 @@
++.set CPU_STATE_AH_READY, 1203 // Checked in Module.cpp
+ .text
+ .balign 16
+ 
+@@ -55,10 +56,35 @@ BeginSimulation:
+   // Expects the target code address in x9
+ .global ExitFunctionEC
+ ExitFunctionEC:
+-  // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour.
++  ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
++  ldr x16, [x17, #0x30] // ChpeV2CpuAreaInfo->EmulatorData[0] - CpuStateFrame
++  cbz x16, 2f
++  ldrb w23, [x16, #CPU_STATE_AH_READY]
++  cbz w23, 2f
++
++  // The JIT set FPCR.AH. Leave it for functions NativeLeaf.cpp found to be unaffected, as writing FPCR stalls the pipeline.
++  eor x23, x9, x9, lsr #12
++  ubfx x23, x23, #4, #12
++  adrp x17, NativeLeafTable
++  add x17, x17, #:lo12:NativeLeafTable
++  ldr x17, [x17, x23, lsl #3]
++  cbnz x17, 1f
++  and x23, x23, #63
++  adrp x17, NativeLeafPending
++  add x17, x17, #:lo12:NativeLeafPending
++  str x9, [x17, x23, lsl #3]
++  mov x17, #0
++1:
++  sub x17, x17, x9
++  cmp x17, #1
++  b.eq 2f
++
++  // Other native code won't expect its behaviour.
++  strb wzr, [x16, #CPU_STATE_AH_READY]
+   mrs x17, fpcr
+-  and x17, x17, #~6 // NEP + AH
++  and x17, x17, #~6 // NEP, AH
+   msr fpcr, x17
++2:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -31,6 +31,8 @@ $end_info$
+ #include "Windows/Common/Allocator.h"
+ #include "Windows/Common/EnvironmentVariablesHandling.h"
+ #include "Windows/Common/FEXUnixLib.h"
++#include "NativeLeaf.h"
++
+ #include "Common/CallRetStack.h"
+ #include "Common/JITGuardPage.h"
+ #include "Common/Config.h"
+@@ -64,6 +66,8 @@ $end_info$
+ #include <winnt.h>
+ #include <wine/debug.h>
+ 
++static_assert(offsetof(FEXCore::Core::CpuStateFrame, State.AHReady) == 1203, "Update CPU_STATE_AH_READY in Module.S");
++
+ namespace Exception {
+ class ECSyscallHandler;
+ }
+@@ -627,7 +631,18 @@ static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, C
+   }
+ }
+ 
++// Native code runs next, or the JIT is reentered at a new block. ExitFunctionEC relies on AHReady being set whenever FPCR.AH is.
++static void ClearAH(FEXCore::Core::InternalThreadState* Thread, ARM64_NT_CONTEXT& Context) {
++  Thread->CurrentFrame->State.AHReady = 0;
++  Context.Fpcr &= ~6U;
++  uint64_t FPCR;
++  __asm volatile("mrs %[fpcr], fpcr" : [fpcr] "=r"(FPCR));
++  __asm volatile("msr fpcr, %[fpcr]" ::[fpcr] "r"(FPCR & ~uint64_t {6}));
++}
++
+ static void ReconstructThreadState(FEXCore::Core::InternalThreadState* Thread, ARM64_NT_CONTEXT& Context) {
++  ClearAH(Thread, Context);
++
+   const auto& Config = SignalDelegator->GetConfig();
+   auto& State = Thread->CurrentFrame->State;
+ 
+@@ -759,6 +774,8 @@ static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, co
+   LogMan::Msg::DFmt("Reconstructing context");
+   if (!IsDispatcherAddress(HostContext.Pc)) {
+     ReconstructThreadState(Thread, HostContext);
++  } else {
++    ClearAH(Thread, HostContext);
+   }
+   auto GuestContext = StoreStateToPackedECContext(Thread, HostContext.Fpcr, HostContext.Fpsr);
+   LogMan::Msg::DFmt("pc: {:X} rip: {:X}", HostContext.Pc, GuestContext.Pc);
+@@ -830,6 +847,7 @@ public:
+ 
+   void PreCompile() override {
+     ProcessPendingCrossProcessEmulatorWork();
++    FEX::Windows::NativeLeaf::ProcessPending();
+   }
+ };
+ } // namespace Exception
+@@ -1077,6 +1095,7 @@ NTSTATUS ProcessInit() {
+     auto HostFeatures =
+       FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec, FEX::Windows::UnixLib::GetPID());
+     HostFeatures.ProcessFeatures.HardwareTSO = FEX::Windows::TSOHandlerConfig::EnableHardwareTSO();
++    HostFeatures.LazyAH = HostFeatures.SupportsAFP;
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+   }
+ 
+@@ -1307,6 +1326,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+ 
+   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
+     LogMan::Msg::DFmt("Passing through exception");
++    Exception::ClearAH(Thread, *NativeContext);
+     return false;
+   }
+ 
+@@ -1462,6 +1482,7 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
+     ThreadCreationMutex.lock();
+   } else {
+     if (!Status) {
++      FEX::Windows::NativeLeaf::Invalidate(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
+     }
+     ThreadCreationMutex.unlock();
+@@ -1477,6 +1498,7 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After,
+     ThreadCreationMutex.lock();
+   } else {
+     if (!Status) {
++      FEX::Windows::NativeLeaf::Invalidate(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+     }
+     ThreadCreationMutex.unlock();
+@@ -1514,6 +1536,8 @@ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
+       HandleImageUnmap(Start, Size);
+     }
+   } else {
++    // The size of an untracked section isn't known here, so assume a large one.
++    FEX::Windows::NativeLeaf::Invalidate(reinterpret_cast<uint64_t>(Address), 256 * 1024 * 1024);
+     ThreadCreationMutex.unlock();
+   }
+ }
+@@ -1524,6 +1548,7 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+   }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
++  FEX::Windows::NativeLeaf::Invalidate(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+@@ -1533,6 +1558,7 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
+   }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
++  FEX::Windows::NativeLeaf::Invalidate(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+@@ -1542,6 +1568,7 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
+   }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
++  FEX::Windows::NativeLeaf::Invalidate(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+@@ -1594,6 +1621,7 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+ 
+   if (After && Status == STATUS_SUCCESS) {
+     std::scoped_lock Lock(ThreadCreationMutex);
++    FEX::Windows::NativeLeaf::Invalidate(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+     InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+   }
+ }
+diff --git a/Source/Windows/ARM64EC/NativeLeaf.cpp b/Source/Windows/ARM64EC/NativeLeaf.cpp
+new file mode 100644
+--- /dev/null
++++ b/Source/Windows/ARM64EC/NativeLeaf.cpp
+@@ -0,0 +1,207 @@
++// SPDX-License-Identifier: MIT
++#include "NativeLeaf.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <mutex>
++#include <windef.h>
++#include <winternl.h>
++
++extern "C" {
++NTSYSAPI NTSTATUS NTAPI NtReadVirtualMemory(HANDLE, const void*, void*, SIZE_T, SIZE_T*);
++NTSYSAPI BOOLEAN NTAPI RtlIsEcCode(ULONG_PTR);
++
++// Read by ExitFunctionEC, indexed by TargetHash. 0: unknown, Target | 1: safe, Target | 2: not safe.
++std::atomic<uint64_t> NativeLeafTable[4096];
++std::atomic<uint64_t> NativeLeafPending[64];
++}
++
++namespace FEX::Windows::NativeLeaf {
++namespace {
++std::mutex Mutex;
++uint64_t LowestTarget = UINT64_MAX;
++uint64_t HighestTarget = 0;
++
++// Must match ExitFunctionEC.
++size_t TargetHash(uint64_t Target) {
++  return ((Target ^ (Target >> 12)) >> 4) & (std::size(NativeLeafTable) - 1);
++}
++
++constexpr bool Matches(uint32_t Inst, uint32_t Mask, uint32_t Value) {
++  return (Inst & Mask) == Value;
++}
++
++int64_t SignExtend(uint32_t Value, unsigned Bits) {
++  return static_cast<int64_t>(static_cast<uint64_t>(Value) << (64 - Bits)) >> (64 - Bits);
++}
++
++// Vector instructions that only move bits or do integer arithmetic. Anything not listed counts as floating point.
++bool IsIntegerVector(uint32_t Inst) {
++  const uint32_t Opcode5 = (Inst >> 11) & 0x1f;
++  return (Matches(Inst, 0x9f200400, 0x0e200400) && Opcode5 < 0x18) ||                    // Three same
++         Matches(Inst, 0x9fe08400, 0x0e000400) ||                                        // DUP, INS, UMOV, SMOV
++         Matches(Inst, 0xbf208c00, 0x0e000800) || Matches(Inst, 0xbfe08400, 0x2e000000) || // ZIP, UZP, TRN, EXT
++         Matches(Inst, 0xbfe08c00, 0x0e000000) ||                                        // TBL, TBX
++         Matches(Inst, 0x9ff80c00, 0x0f000400) ||                                        // MOVI, MVNI, ORR, BIC, FMOV immediate
++         (Matches(Inst, 0x9f800400, 0x0f000400) && (Inst & 0x00780000) && Opcode5 < 0x1c) || // Shift by immediate
++         (Matches(Inst, 0x9f3e0c00, 0x0e200800) && ((Inst >> 12) & 0x1f) < 0x0c) ||      // CMEQ zero, REV, CNT, NOT
++         (Matches(Inst, 0x9f3e0c00, 0x0e300800) && ((Inst >> 12) & 0x1f) != 0x0c && ((Inst >> 12) & 0x1f) != 0x0f) || // Across lanes
++         Matches(Inst, 0xfffffc00, 0x1e260000) || Matches(Inst, 0xfffffc00, 0x1e270000) || // FMOV W and S
++         Matches(Inst, 0xfffffc00, 0x9e660000) || Matches(Inst, 0xfffffc00, 0x9e670000);   // FMOV X and D
++}
++
++// Scalar arithmetic whose numbers AH doesn't change. A new NaN gets the sign x86 gives it. Excludes FABS, FNEG, FMIN and FMAX.
++bool IsPlainScalar(uint32_t Inst) {
++  if (Matches(Inst, 0xff000000, 0x1f000000)) { // FMADD, FMSUB, FNMADD, FNMSUB
++    return true;
++  }
++  if (!Matches(Inst, 0x7f200000, 0x1e200000) || Matches(Inst, 0x00c00000, 0x00800000)) { // The latter moves to an upper half
++    return false;
++  }
++  const uint32_t Opcode = (Inst >> 15) & 0x3f;
++  return (Inst & 0xfc00) == 0 ||                                                             // Conversions from and to integers, FMOV
++         (Matches(Inst, 0x7c00, 0x4000) && Opcode != 1 && Opcode != 2 && Opcode < 0x10) ||   // FMOV, FSQRT, FCVT, FRINT
++         Matches(Inst, 0xfc00, 0x2000) || Matches(Inst, 0x1c00, 0x1000) ||                   // FCMP, FMOV immediate
++         Matches(Inst, 0x0c00, 0x0400) || Matches(Inst, 0x0c00, 0x0c00) ||                   // FCCMP, FCSEL
++         (Matches(Inst, 0x0c00, 0x0800) && (Inst >> 12 & 0xf) < 4);                          // FMUL, FDIV, FADD, FSUB
++}
++
++bool IsSafeSystem(uint32_t Inst) {
++  return Matches(Inst, 0xfffff01f, 0xd503201f) || // Hints
++         Matches(Inst, 0xfffff01f, 0xd503301f) || // Barriers
++         Matches(Inst, 0xffffffe0, 0xd53b00e0) || // MRS DCZID_EL0
++         Matches(Inst, 0xffffffe0, 0xd50b7420);   // DC ZVA
++}
++
++class Scanner {
++public:
++  // Follows direct branches and calls from Address. Fails on indirect ones, system calls and floating point.
++  bool Scan(uint64_t Address) {
++    Push(Address);
++    while (PendingCount) {
++      if (!ScanFrom(Pending[--PendingCount])) {
++        return false;
++      }
++    }
++    return !Failed;
++  }
++
++  bool Read(uint64_t Address, uint32_t* Inst) {
++    const uint64_t Page = Address & ~uint64_t {0xfff};
++    if (Page != CachedPage) {
++      SIZE_T Size {};
++      CachedPage = 0;
++      if (NtReadVirtualMemory(reinterpret_cast<HANDLE>(~uintptr_t {0}), reinterpret_cast<void*>(Page), Code, sizeof(Code), &Size) || Size != sizeof(Code)) {
++        return false;
++      }
++      CachedPage = Page;
++    }
++    *Inst = Code[(Address & 0xfff) / 4];
++    return true;
++  }
++
++private:
++  bool ScanFrom(uint64_t Address) {
++    for (;; Address += 4) {
++      if (std::find(Visited, Visited + VisitedCount, Address) != Visited + VisitedCount) {
++        return true;
++      }
++      uint32_t Inst;
++      if (VisitedCount == std::size(Visited) || !RtlIsEcCode(Address) || !Read(Address, &Inst)) {
++        return false;
++      }
++      Visited[VisitedCount++] = Address;
++
++      if (Matches(Inst, 0x18000000, 0x00000000)) { // Reserved, SME, SVE
++        return false;
++      } else if (Matches(Inst, 0xfffffc1f, 0xd65f0000)) { // RET
++        return true;
++      } else if (Matches(Inst, 0xfc000000, 0x14000000)) { // B
++        Address += SignExtend(Inst & 0x3ffffff, 26) * 4 - 4;
++      } else if (Matches(Inst, 0xfc000000, 0x94000000)) { // BL
++        Push(Address + SignExtend(Inst & 0x3ffffff, 26) * 4);
++      } else if (Matches(Inst, 0xff000010, 0x54000000) || Matches(Inst, 0x7e000000, 0x34000000)) { // B.cond, CBZ, CBNZ
++        Push(Address + SignExtend((Inst >> 5) & 0x7ffff, 19) * 4);
++      } else if (Matches(Inst, 0x7e000000, 0x36000000)) { // TBZ, TBNZ
++        Push(Address + SignExtend((Inst >> 5) & 0x3fff, 14) * 4);
++      } else if (Matches(Inst, 0x1c000000, 0x14000000)) { // Other branches, exceptions and system
++        if (!IsSafeSystem(Inst)) {
++          return false;
++        }
++      } else if (Matches(Inst, 0x0e000000, 0x0e000000)) { // Floating point and vector
++        // NEP keeps the upper part of a scalar result, which only code that mixes in vectors can notice.
++        if (IsPlainScalar(Inst)) {
++          HasScalar = true;
++        } else if (IsIntegerVector(Inst)) {
++          HasVector = true;
++        } else {
++          return false;
++        }
++        if (HasScalar && HasVector) {
++          return false;
++        }
++      }
++    }
++  }
++
++  void Push(uint64_t Address) {
++    if (PendingCount == std::size(Pending)) {
++      Failed = true;
++      return;
++    }
++    Pending[PendingCount++] = Address;
++  }
++
++  uint64_t Visited[512];
++  size_t VisitedCount {};
++  uint64_t Pending[128];
++  size_t PendingCount {};
++  bool Failed {};
++  bool HasScalar {};
++  bool HasVector {};
++  uint64_t CachedPage {};
++  uint32_t Code[1024];
++};
++
++bool IsSafe(uint64_t Target) {
++  Scanner Scan;
++  uint32_t Prefix;
++  // A return address follows 'blr x16', and arbitrary code follows that. Functions have their entry thunk's offset there instead.
++  if (!RtlIsEcCode(Target) || !Scan.Read(Target - 4, &Prefix) || (Prefix & 3) != 1) {
++    return false;
++  }
++  return Scan.Scan(Target);
++}
++} // namespace
++
++void ProcessPending() {
++  for (auto& Slot : NativeLeafPending) {
++    if (!Slot.load(std::memory_order_relaxed)) {
++      continue;
++    }
++    std::scoped_lock Lock(Mutex);
++    const auto Target = Slot.exchange(0);
++    if (!Target) {
++      continue;
++    }
++    LowestTarget = std::min(LowestTarget, Target);
++    HighestTarget = std::max(HighestTarget, Target);
++    NativeLeafTable[TargetHash(Target)].store(Target | (IsSafe(Target) ? 1 : 2));
++  }
++}
++
++void Invalidate(uint64_t Address, uint64_t Size) {
++  // A function can span a few pages past its entry.
++  constexpr uint64_t Slack = 1024 * 1024;
++  std::scoped_lock Lock(Mutex);
++  if (!HighestTarget || Address > HighestTarget + Slack || Address + Size + Slack < LowestTarget) {
++    return;
++  }
++  for (auto& Entry : NativeLeafTable) {
++    Entry.store(0);
++  }
++  LowestTarget = UINT64_MAX;
++  HighestTarget = 0;
++}
++} // namespace FEX::Windows::NativeLeaf
+diff --git a/Source/Windows/ARM64EC/NativeLeaf.h b/Source/Windows/ARM64EC/NativeLeaf.h
+new file mode 100644
+--- /dev/null
++++ b/Source/Windows/ARM64EC/NativeLeaf.h
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstdint>
++
++// Finds native functions that give the same result whether FPCR.AH is set or not, so calls to them needn't write FPCR.
++namespace FEX::Windows::NativeLeaf {
++// Classifies the targets ExitFunctionEC recorded. Called outside of the JIT.
++void ProcessPending();
++// Forgets every target if the range may contain one.
++void Invalidate(uint64_t Address, uint64_t Size);
++} // namespace FEX::Windows::NativeLeaf

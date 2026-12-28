@@ -1,0 +1,31 @@
+Subject: win32u: Fail the video memory query without VK_EXT_memory_budget
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0040
+Upstream: no fix found on WineHQ master
+
+Venus does not offer the extension, so the budget was 0. On failure WineD3D
+reports its own figures.
+
+diff --git a/dlls/win32u/d3dkmt.c b/dlls/win32u/d3dkmt.c
+index 15b172b..f1a827a 100644
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -806,6 +806,7 @@ NTSTATUS WINAPI NtGdiDdDDIQueryVideoMemoryInfo( D3DKMT_QUERYVIDEOMEMORYINFO *des
+     if ((physical_device = adapter->physical_device))
+     {
+         struct vulkan_instance *instance = physical_device->instance;
++        UINT64 total = 0;
+ 
+         memset( &budget, 0, sizeof(budget) );
+         budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+@@ -823,7 +824,10 @@ NTSTATUS WINAPI NtGdiDdDDIQueryVideoMemoryInfo( D3DKMT_QUERYVIDEOMEMORYINFO *des
+                 desc->Budget += budget.heapBudget[i];
+                 desc->CurrentUsage += min( budget.heapBudget[i], budget.heapUsage[i] );
+             }
++            total += budget.heapBudget[i];
+         }
++        /* The driver doesn't support VK_EXT_memory_budget. */
++        if (!total) return STATUS_NOT_SUPPORTED;
+ 
+         desc->AvailableForReservation = desc->Budget / 2;
+         return STATUS_SUCCESS;

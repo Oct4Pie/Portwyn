@@ -1,0 +1,12 @@
+#version 450
+/* Writes {0, 1, 1} for each invocation to the selected buffer. */
+layout(local_size_x = 64) in;
+layout(set = 2, binding = 0) buffer Output { uint data[]; } outputs[16];
+layout(push_constant) uniform Push { uint unused0, unused1, selector; } push;
+void main()
+{
+   uint base = gl_LocalInvocationIndex * 3;
+   outputs[push.selector].data[base] = 0;
+   outputs[push.selector].data[base + 1] = 1;
+   outputs[push.selector].data[base + 2] = 1;
+}

@@ -1,0 +1,28 @@
+From: Portwyn contributors
+Subject: [PATCH] kk: Bypass cached MSL objects for MSC integer-target admission
+
+Hash the mask of integer colour attachments into the graphics state hash,
+so pipelines with integer targets do not reuse MSL objects cached before
+the converter admitted them.
+
+Tracks-upstream: none (the MSC backend is local)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index dabcc52..b166177 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -463,6 +463,14 @@ kk_hash_graphics_state(struct vk_physical_device *device,
+             const uint32_t sample_admission = 2;
+             _mesa_blake3_update(&blake3_ctx, &sample_admission, sizeof(sample_admission));
+          }
++         uint32_t integer_targets = 0;
++         for (unsigned i = 0; state->rp && i < state->rp->color_attachment_count && i < 32; i++)
++            if (vk_format_is_int(state->rp->color_attachment_formats[i]))
++               integer_targets |= BITFIELD_BIT(i);
++         if (integer_targets) {
++            const uint32_t output_admission[2] = {3, integer_targets};
++            _mesa_blake3_update(&blake3_ctx, output_admission, sizeof(output_admission));
++         }
+       }
+ 
+       _mesa_blake3_update(&blake3_ctx, &state->mv->view_mask,

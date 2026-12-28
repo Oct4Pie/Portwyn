@@ -1,0 +1,25 @@
+Read the right arguments in indexed indirect tessellation draws (upstream MoltenVK #2817).
+
+The vertex stage started at the stage-in region instead of the dispatch
+arguments after it.
+
+From: Denis Korobov (2026-09-03)
+Upstream: https://github.com/KhronosGroup/MoltenVK/pull/2817, merged 2026-09-05 as
+e7734fe191449a9715532d7765b66e025cec7011. One line of its commit
+b7bf70b9acd7913e4c3bf97d82453d113d57228d; the larger indirect vertex count is
+left out. Our UTM pin predates it.
+Apache-2.0.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index 3ffa885..416e1c9 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -1403,7 +1403,7 @@ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKI
+                 state.bindBuffer(mtlTessCtlEncoder, vtxIndexBuff->_mtlBuffer, vtxIndexBuff->_offset, 1);
+                 state.bindBuffer(mtlTessCtlEncoder, _mtlIndirectBuffer,       mtlIndBuffOfst,        2);
+                 [mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: mtlIndBuff
+-													 indirectBufferOffset: mtlTempIndBuffOfst
++													 indirectBufferOffset: mtlTempIndBuffOfst + sizeof(MTLStageInRegionIndirectArguments)
+                                                     threadsPerThreadgroup: MTLSizeMake(vtxThreadExecWidth, 1, 1)];
+ 				mtlIndBuffOfst += sizeof(MTLDrawIndexedPrimitivesIndirectArguments);
+             } else if (drawIdx == 0 && vtxAdjmts.needsAdjustment()) {

@@ -1,0 +1,69 @@
+#!/bin/sh
+# Resolves the one trusted key for a guest image build. A release caller must
+# supply its signing secret and matching public key explicitly. Local builds
+# get a recoverable development pair outside the repository.
+set -eu
+
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
+. "$project_dir/scripts/lib/cargo-cache-env"
+
+if test "${1:-}" = --public-only && test "${PORTWYN_RELEASE_BUILD:-0}" = 1; then
+    public_key=${PORTWYN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH:?missing release runtime-manifest public key}
+    key_id=${PORTWYN_RUNTIME_MANIFEST_KEY_ID:-release}
+    test -r "$public_key" || { echo 'release runtime-manifest public key is unreadable' >&2; exit 2; }
+    development_public="$project_dir/build/keys/runtime-manifest-development.pub"
+    if test -r "$development_public" &&
+        test "$(tr -d '[:space:]' < "$public_key")" = "$(tr -d '[:space:]' < "$development_public")"; then
+        echo 'release builds cannot use the development runtime-manifest key' >&2
+        exit 2
+    fi
+    printf '%s|%s|%s\n' 'public-only' "$public_key" "$key_id"
+    exit 0
+fi
+
+if test -n "${PORTWYN_RUNTIME_MANIFEST_SIGNING_KEY:-}"; then
+    public_key=${PORTWYN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH:-}
+    key_id=${PORTWYN_RUNTIME_MANIFEST_KEY_ID:-release}
+    test -n "$public_key" || {
+        printf '%s\n' 'release manifest signing requires PORTWYN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH' >&2
+        exit 2
+    }
+    test -r "$public_key" || {
+        printf '%s\n' "release manifest public key is unreadable: $public_key" >&2
+        exit 2
+    }
+    test -n "$key_id" || {
+        printf '%s\n' 'runtime-manifest key ID cannot be empty' >&2
+        exit 2
+    }
+    configured_public=$(tr -d '[:space:]' < "$public_key")
+    derived_public=$(cargo run --quiet --manifest-path "$project_dir/Cargo.toml" \
+        -p portwyn-core --bin portwyn-manifest-tool -- public-key)
+    test "$configured_public" = "$derived_public" || {
+        printf '%s\n' 'release runtime-manifest public key does not match PORTWYN_RUNTIME_MANIFEST_SIGNING_KEY' >&2
+        exit 2
+    }
+    development_public="$project_dir/build/keys/runtime-manifest-development.pub"
+    if test "${PORTWYN_RELEASE_BUILD:-0}" = 1 && test -r "$development_public" &&
+        test "$configured_public" = "$(tr -d '[:space:]' < "$development_public")"; then
+        printf '%s\n' 'release builds cannot use the development runtime-manifest key' >&2
+        exit 2
+    fi
+    # The secret stays in the caller's environment. The output's first field
+    # is only a marker consumed by the builder, never a secret value.
+    printf '%s|%s|%s\n' 'environment' "$public_key" "$key_id"
+    exit 0
+fi
+
+if test "${PORTWYN_RELEASE_BUILD:-0}" = 1; then
+    printf '%s\n' 'release builds require PORTWYN_RUNTIME_MANIFEST_SIGNING_KEY and its public key' >&2
+    exit 2
+fi
+
+key_dir="$project_dir/build/keys"
+secret="$key_dir/runtime-manifest-development.key"
+public="$key_dir/runtime-manifest-development.pub"
+cargo run --quiet --manifest-path "$project_dir/Cargo.toml" \
+    -p portwyn-core --bin portwyn-manifest-tool -- \
+    generate-development-key --secret "$secret" --public "$public"
+printf '%s|%s|%s\n' "$secret" "$public" development

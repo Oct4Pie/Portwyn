@@ -1,0 +1,69 @@
+Subject: kk: lower float and clustered reductions for the converter
+
+Metal can reuse the result of a float reduction inside a later branch, where
+fewer threads take part. The Metal text path lowers float reductions and scans
+for this. DXIL also has no clustered reductions, and nir_to_dxil dropped the
+cluster size and reduced the whole subgroup. Both are lowered before
+conversion. Integer reductions stay native.
+
+Fixes the arithmetic and clustered groups of dEQP-VK.subgroups.
+
+The converter path is Portwyn's; upstream has no equivalent.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0308.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -2932,6 +2932,43 @@ msc_selects_pointer(nir_shader *nir)
+    return false;
+ }
+ 
++/* Metal's compiler can reuse a float reduction inside a later branch, see
++ * msl_nir_lower_subgroups.c. DXIL has no clustered reductions. */
++static bool
++msc_lower_reduction_filter(const nir_intrinsic_instr *intr, const void *data)
++{
++   const nir_lower_subgroups_options *options = data;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_reduce: {
++      const unsigned cluster = nir_intrinsic_cluster_size(intr);
++      if (cluster && cluster < options->subgroup_size)
++         return true;
++      break;
++   }
++   case nir_intrinsic_inclusive_scan:
++   case nir_intrinsic_exclusive_scan:
++      break;
++   default:
++      return false;
++   }
++   const nir_op op = nir_intrinsic_reduction_op(intr);
++   return nir_alu_type_get_base_type(nir_op_infos[op].input_types[0]) == nir_type_float;
++}
++
++static void
++msc_lower_reductions(nir_shader *nir)
++{
++   const nir_lower_subgroups_options options = {
++      .filter = msc_lower_reduction_filter,
++      .filter_data = &options,
++      .subgroup_size = 32,
++      .ballot_bit_size = 32,
++      .ballot_components = 4,
++      .lower_reduce = true,
++   };
++   NIR_PASS(_, nir, nir_lower_subgroups, &options);
++}
++
+ static bool
+ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info *info,
+                 const struct vk_graphics_pipeline_state *state,
+@@ -3062,6 +3099,7 @@ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info
+       repair_push = false;
+ #endif
+    if (repair_push && !msc_prepare_push_constants(nir, info)) goto done;
++   msc_lower_reductions(nir);
+    dxil_spirv_nir_passes(nir, &conf, &metadata);
+    if (msc_tess_front) {
+       msc_tess_nir = nir;

@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""Curator-only shader package format and publication, paired with portwyn-core.
+
+Packages are uncompressed, bounded byte streams, not tar/zip files. Paths are
+allowlisted; every member and the exact manifest/index bytes are authenticated.
+The private signing key is read only by OpenSSL at the developer key path.
+"""
+import argparse
+import base64
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import contextlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+ROOT = Path(__file__).resolve().parents[2]
+KEY = Path.home() / "Library/Application Support/PortwynDeveloper/shader-signing.key"
+PUBLIC = ROOT / "config/shader-signing.pub"
+KEY_ID = "portwyn-shaders-1"
+MAGIC = b"PWYSHDR1"
+MAX_PACKAGE = 256 * 1024**2  # whole packages older apps accept
+MAX_CURATED = 16 * 1024**3  # curator packages, published as pieces
+MAX_RECORDING = 1024**3
+MAX_MANIFEST = 1024**2
+SERVICE = "https://api.portwyn.app"
+BUCKET = "portwyn-telemetry-raw"
+# Developer tests against a local service (wrangler dev): a loopback
+# PORTWYN_SHADER_SERVICE, PORTWYN_SHADER_R2_PERSIST (the dev server's
+# --persist-to directory, so R2 writes stay local) and
+# PORTWYN_SHADER_ADMIN_TOKEN_FILE. A non-loopback service value is refused.
+_local = os.environ.get("PORTWYN_SHADER_SERVICE")
+if _local is not None:
+    if not re.fullmatch(r"http://(127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}", _local):
+        raise SystemExit("PORTWYN_SHADER_SERVICE must be a loopback http://host:port")
+    SERVICE = _local
+R2_LOCAL = os.environ.get("PORTWYN_SHADER_R2_PERSIST")
+if (_local is None) != (R2_LOCAL is None):
+    raise SystemExit("set PORTWYN_SHADER_SERVICE and PORTWYN_SHADER_R2_PERSIST together")
+PROTO = "=http" if _local else "=https"
+# OpenSSL 3 or later (Ed25519 -rawin); the system LibreSSL lacks it.
+OPENSSL = os.environ.get("PORTWYN_OPENSSL", "/opt/homebrew/bin/openssl")
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for chunk in iter(lambda: source.read(1024**2), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def strict_json(data):
+    def pairs(items):
+        result = {}
+        for k, v in items:
+            if k in result:
+                raise ValueError("duplicate JSON key")
+            result[k] = v
+        return result
+    return json.loads(data, object_pairs_hook=pairs)
+
+
+def fields(value, names):
+    if not isinstance(value, dict) or set(value) != set(names.split()):
+        raise ValueError("unexpected document fields")
+
+
+def valid_key(key):
+    fields(key, "steam_app_id build_id route codegen_identity converter_sha256 translator_revision venus_revision transport_revision device_profile_sha256 runtime_sha256")
+    if type(key["steam_app_id"]) is not int or not 0 < key["steam_app_id"] <= 0xffffffff or key["steam_app_id"] == 480:
+        raise ValueError("invalid title")
+    if not isinstance(key["build_id"],str) or not re.fullmatch(r"[0-9]{1,24}", key["build_id"]) or not isinstance(key["route"],str) or key["route"] not in {"dxvk-kosmickrisp", "vkd3d-proton-kosmickrisp", "venus-kosmickrisp"}:
+        raise ValueError("unsupported build/route")
+    for name in ("codegen_identity", "converter_sha256", "translator_revision", "venus_revision", "transport_revision", "device_profile_sha256", "runtime_sha256"):
+        if not isinstance(key[name],str) or not re.fullmatch(r"[a-f0-9]{40}" if name.endswith("revision") else r"[a-f0-9]{64}", key[name]):
+            raise ValueError("invalid component identity")
+
+
+def valid_path(name):
+    return isinstance(name,str) and bool(re.fullmatch(r"recordings/[0-9a-f]{64}/(?:profile\.json|complete\.json|recording\.foz)|air/mesa_shader_cache/[0-9a-f]{2}/[0-9a-f]{62}", name))
+
+
+def sign(payload, key=KEY):
+    if key.stat().st_mode & 0o077 or key.is_symlink():
+        raise ValueError("signing key must be a regular private 0600 file")
+    with tempfile.TemporaryDirectory(prefix="portwyn-shader-sign-") as temp:
+        source = Path(temp) / "payload"
+        source.write_bytes(payload)
+        signature = subprocess.check_output([OPENSSL, "pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", str(source)])
+    return canonical(dict(schema_version=1, key_id=KEY_ID, payload=base64.b64encode(payload).decode(), signature=base64.b64encode(signature).decode()))
+
+
+def verify_document(data, public=PUBLIC):
+    if len(data) > MAX_MANIFEST * 2:
+        raise ValueError("document too large")
+    signed = strict_json(data)
+    fields(signed, "schema_version key_id payload signature")
+    if type(signed["schema_version"]) is not int or signed["schema_version"] != 1 or signed["key_id"] != KEY_ID:
+        raise ValueError("wrong signing identity")
+    payload = base64.b64decode(signed["payload"], validate=True)
+    signature = base64.b64decode(signed["signature"], validate=True)
+    raw_key = base64.b64decode(public.read_text().strip(), validate=True)
+    if len(payload) > MAX_MANIFEST or len(signature) != 64 or len(raw_key) != 32:
+        raise ValueError("invalid signed document")
+    with tempfile.TemporaryDirectory(prefix="portwyn-shader-verify-") as temp:
+        t = Path(temp)
+        (t / "public.der").write_bytes(bytes.fromhex("302a300506032b6570032100") + raw_key)
+        (t / "payload").write_bytes(payload)
+        (t / "signature").write_bytes(signature)
+        result = subprocess.run([OPENSSL,"pkeyutl","-verify","-rawin","-pubin","-keyform","DER","-inkey",str(t/"public.der"),"-in",str(t/"payload"),"-sigfile",str(t/"signature")],capture_output=True)
+        if result.returncode:
+            raise ValueError("shader signature rejected")
+    return strict_json(payload)
+
+
+SHARE_RULES = ROOT / "config/share-privacy-rules.json"
+
+
+COMMON_WORDS = {
+    "binding", "buffer", "camera", "color", "colour", "default", "device", "diffuse", "driver",
+    "engine", "float2", "float3", "float4", "format", "global", "layout", "length", "lighting",
+    "linear", "master", "matrix", "nearest", "normal", "offset", "origin", "output", "player",
+    "public", "render", "result", "sampler", "shader", "shadow", "source", "steamuser", "stride",
+    "struct", "system", "target", "texture", "uniform", "vertex", "window",
+}
+
+
+def names_account(text, name):
+    """As shader_hygiene.rs: the account as a home folder in any path form, or
+    a name of six or more characters that isn't a common identifier as a word."""
+    text, name = text.lower(), name.lower()
+    if not name:
+        return False
+    escaped = re.escape(name)
+    if re.search(r"(?<=[/\\:])(?:users|home)[/\\]+" + escaped + r"(?![a-z0-9_.@-])", text):
+        return True
+    return len(name) >= 6 and name not in COMMON_WORDS and bool(re.search(r"(?<![a-z0-9_])" + escaped + r"(?![a-z0-9_])", text))
+
+
+def scan(paths):
+    # The app's upload check (shader_hygiene.rs): the same rules over the
+    # UTF-8 and both UTF-16 views, plus the account name. Fail, never waive.
+    rules = [re.compile(pattern) for pattern in json.loads(SHARE_RULES.read_text()).values()]
+    personal = os.environ.get("USER", "")
+    personal = personal if personal != "portwyn" else ""
+    files = [item for path in map(Path, paths)
+             for item in ([path] if not path.is_dir() else sorted(path.rglob("*")))
+             if item.is_file() and not item.is_symlink()]
+    for path in files:
+        data = path.read_bytes()
+        views = [data.decode("utf-8", "replace")]
+        views += [data[offset:len(data) - (len(data) - offset) % 2].decode(codec, "replace")
+                  for offset in (0, 1) for codec in ("utf-16-le", "utf-16-be")]
+        if any(rule.search(view) for rule in rules for view in views) or (
+                personal and any(names_account(view, personal) for view in views)):
+            raise ValueError("privacy check rejected shader data")
+
+
+def verify(package, expected=None, public=PUBLIC, hygiene=True):
+    package = Path(package)
+    if package.is_symlink() or not package.is_file() or not 12 < package.stat().st_size <= MAX_CURATED:
+        raise ValueError("invalid package file")
+    with package.open("rb") as source:
+        header = source.read(12)
+        if header[:8] != MAGIC:
+            raise ValueError("unsupported package format")
+        length, = struct.unpack("<I", header[8:])
+        if length > MAX_MANIFEST * 2:
+            raise ValueError("manifest too large")
+        manifest = verify_document(source.read(length), public)
+        fields(manifest, "schema_version document_type key pipeline_count files")
+        if type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1 or manifest["document_type"] != "shader-package":
+            raise ValueError("wrong package manifest")
+        if type(manifest['pipeline_count']) is not int or not 0<manifest['pipeline_count']<=1000000:
+            raise ValueError('invalid pipeline count')
+        valid_key(manifest["key"])
+        if expected is not None and manifest["key"] != expected:
+            raise ValueError("package key mismatch")
+        if not isinstance(manifest['files'],list) or not 0 < len(manifest["files"]) <= 65536:
+            raise ValueError("member count")
+        seen, offsets = set(), []
+        for member in manifest["files"]:
+            fields(member, "path size sha256")
+            name, size = member["path"], member["size"]
+            if not valid_path(name) or name in seen or type(size) is not int or not 0 < size <= MAX_RECORDING or not isinstance(member['sha256'],str) or not re.fullmatch(r"[a-f0-9]{64}",member["sha256"]):
+                raise ValueError("unsafe package member")
+            seen.add(name); offsets.append(source.tell())
+            h = hashlib.sha256(); remaining = size
+            while remaining:
+                chunk = source.read(min(65536, remaining))
+                if not chunk:
+                    raise ValueError("truncated package")
+                h.update(chunk); remaining -= len(chunk)
+            if h.hexdigest() != member["sha256"]:
+                raise ValueError("member hash mismatch")
+        if source.read(1):
+            raise ValueError("trailing package bytes")
+    if hygiene:
+        # Scan decoded members, not a base64 envelope or an unknown extension.
+        with tempfile.TemporaryDirectory(prefix="portwyn-shader-scan-") as temp, package.open("rb") as source:
+            for n, (member, offset) in enumerate(zip(manifest["files"], offsets)):
+                source.seek(offset)
+                target=Path(temp)/str(n)
+                with target.open("wb") as out:
+                    remaining=member["size"]
+                    while remaining:
+                        chunk=source.read(min(65536,remaining));out.write(chunk);remaining-=len(chunk)
+            scan([Path(temp)])
+    return manifest, offsets
+
+
+def pipeline_count(path):
+    helper=runpy.run_path(str(ROOT/'guest/runtime/portwyn-shader-cache'))
+    helper['validate_recording'](path,bound=True)
+    total=0
+    with path.open('rb') as source:
+        source.read(16)
+        while header:=source.read(56):
+            total+=int(header[:24],16) in (6,7)
+            source.seek(struct.unpack_from('<I',header,40)[0],1)
+    return total
+
+@contextlib.contextmanager
+def merge_recordings(sources):
+    """Merge raw private captures only when their enabled devices agree.
+
+    Identical resource keys are copied once; conflicting bytes fail closed.
+    This is file framing only. Actual parser/replay stays inside the guest.
+    """
+    with tempfile.TemporaryDirectory(prefix='portwyn-shader-merge-') as temporary:
+        target=Path(temporary);primary=sources[0]
+        def device(path):
+            value=strict_json((path/'profile.json').read_bytes())
+            return {k:v for k,v in value.items() if k not in ('session','process')}
+        expected=device(primary);keys={};size=16;entries=0;applications=0
+        for folder in sources:
+            if device(folder)!=expected:raise ValueError('cannot merge different enabled device profiles')
+            pipeline_count(folder/'recording.foz')
+        shutil.copyfile(primary/'profile.json',target/'profile.json')
+        with (target/'recording.foz').open('wb') as out:
+            out.write(b'\x81FOSSILIZEDB\0\0\0\x06')
+            for folder in sources:
+                with (folder/'recording.foz').open('rb') as source:
+                    source.read(16)
+                    while header:=source.read(56):
+                        stored=struct.unpack_from('<I',header,40)[0]
+                        if stored>128*1024**2:raise ValueError('recording member too large')
+                        payload=source.read(stored);entry=header+payload;identity=hashlib.sha256(entry).digest();key=header[:40].lower()
+                        if key in keys:
+                            if keys[key]!=identity:raise ValueError('conflicting shader resource key')
+                            continue
+                        # One application entry: the primary's. The guest
+                        # replayer requires exactly one per device recording.
+                        if int(key[:24],16)==0 and applications:continue
+                        applications+=int(key[:24],16)==0
+                        size+=len(entry)
+                        if size>MAX_RECORDING:raise ValueError('merged recording too large')
+                        keys[key]=identity;out.write(entry);entries+=1
+        receipt=strict_json((primary/'complete.json').read_bytes())
+        if receipt.get('closed') is not True:raise ValueError('capture is not closed')
+        receipt.update(database_bytes=size,database_entries=entries,coverage='curator-merged-replay-required')
+        (target/'complete.json').write_bytes(canonical(receipt))
+        yield target
+
+def extract(package, target, public=PUBLIC):
+    """Write a verified package's members under target at their member paths."""
+    manifest,offsets=verify(package,public=public)
+    with Path(package).open('rb') as source:
+        for member,offset in zip(manifest['files'],offsets):
+            out=target/member['path'];out.parent.mkdir(parents=True,exist_ok=True)
+            source.seek(offset)
+            with out.open('xb') as sink:
+                remaining=member['size']
+                while remaining:
+                    chunk=source.read(min(65536,remaining));sink.write(chunk);remaining-=len(chunk)
+    return manifest
+
+
+def build(key, recordings, air, output, pipelines=None, previous=None, signing_key=KEY, public=PUBLIC):
+    if previous is not None:
+        # A rebuild keeps everything the published package already covers:
+        # its recording joins the merge and its prepared AIR stays unless
+        # the new replay produced the same entry.
+        if pipelines is not None:raise ValueError('pipeline count is derived when merging a previous package')
+        with tempfile.TemporaryDirectory(prefix='portwyn-shader-previous-') as temporary:
+            temporary=Path(temporary)
+            old=extract(previous,temporary/'old',public)
+            if old['key']!=key:raise ValueError('previous package has another key')
+            combined=temporary/'air'
+            shutil.copytree(temporary/'old/air',combined) if (temporary/'old/air').is_dir() else combined.mkdir()
+            for source in sorted(Path(air).glob('mesa_shader_cache/*/*')):
+                name='air/'+source.relative_to(air).as_posix()
+                if source.is_file() and not source.is_symlink() and valid_path(name):
+                    target=combined/source.relative_to(air);target.parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copyfile(source,target)
+            sources=[temporary/'old/recordings'/key['device_profile_sha256']]+(recordings if isinstance(recordings,list) else [recordings])
+            return build(key,sources,combined,output,None,None,signing_key,public)
+    if isinstance(recordings,list):
+        if len(recordings)>32:raise ValueError('too many capture inputs')
+        with merge_recordings(recordings) as merged:return build(key,merged,air,output,pipelines,None,signing_key,public)
+    valid_key(key)
+    actual=pipeline_count(recordings/'recording.foz')
+    if not actual or (pipelines is not None and pipelines!=actual):raise ValueError('pipeline count differs from recording')
+    files = []
+    profile = key["device_profile_sha256"]
+    for name in ("profile.json", "complete.json", "recording.foz"):
+        source = recordings/name
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("closed recording set required")
+        files.append((f"recordings/{profile}/{name}",source))
+    if digest(recordings/"profile.json") != profile:
+        raise ValueError("device profile hash mismatch")
+    for source in sorted(air.glob("mesa_shader_cache/*/*")):
+        if source.is_file() and not source.is_symlink():
+            name="air/"+source.relative_to(air).as_posix()
+            if valid_path(name):files.append((name,source))
+    if len(files) == 3:
+        raise ValueError("package needs prepared AIR, not only recordings")
+    scan([p for _,p in files])
+    members=[dict(path=n,size=p.stat().st_size,sha256=digest(p)) for n,p in files]
+    manifest=dict(schema_version=1,document_type="shader-package",key=key,pipeline_count=actual,files=members)
+    signed=sign(canonical(manifest),signing_key)
+    if len(signed)>MAX_MANIFEST*2 or 12+len(signed)+sum(m["size"] for m in members)>MAX_CURATED:
+        raise ValueError("package exceeds bounds")
+    output.parent.mkdir(parents=True,exist_ok=True)
+    if output.exists():raise ValueError("output exists")
+    with output.open("xb") as out:
+        out.write(MAGIC+struct.pack("<I",len(signed))+signed)
+        for _,path in files:
+            with path.open("rb") as src:shutil.copyfileobj(src,out,65536)
+    verify(output,key,public)
+    return manifest
+
+
+def get(path, token=None):
+    # Match the shipped app's TLS path; Python's default client is rejected by
+    # the service edge on some developer hosts. Never follow redirects.
+    with tempfile.TemporaryDirectory(prefix="portwyn-shader-index-") as temp:
+        target=Path(temp)/"document"
+        command=["/usr/bin/curl","--disable","--silent","--proto",PROTO,"--max-redirs","0","--connect-timeout","5","--max-time","30","--max-filesize",str(MAX_MANIFEST*2),"--output",str(target),"--write-out","%{http_code}"]
+        if token:command+=['--header','@-']
+        result=subprocess.run(command+[SERVICE+path],input=(('Authorization: Bearer '+token+'\n') if token else '').encode(),capture_output=True,check=True)
+        status=int(result.stdout)
+        if status!=200:raise urllib.error.HTTPError(SERVICE+path,status,"service download rejected",None,None)
+        data=target.read_bytes()
+        if len(data)>MAX_MANIFEST*2:raise ValueError("service document too large")
+        return data
+
+
+def wrangler(*args):
+    if R2_LOCAL:
+        args=[a for a in args if a!="--remote"]+["--local","--persist-to",R2_LOCAL]
+    subprocess.run([str(ROOT/"services/telemetry/node_modules/.bin/wrangler"),*args],cwd=ROOT/"services/telemetry",check=True)
+
+
+def publish(package, gpu_family=None, force=False):
+    """Publish for older apps (whole package, when it fits) and as pieces."""
+    from tools.graphics import shader_pieces
+    manifest,_=verify(package)
+    family=gpu_family or shader_pieces.gpu_family()
+    def put(name,path,content_type):
+        wrangler("r2","object","put",f"{BUCKET}/{name}","--file",str(Path(path).resolve()),"--content-type",content_type,"--remote")
+    result=dict(pieces=shader_pieces.publish(package,family=family,force=force,packages=sys.modules[__name__],put=put))
+    if package.stat().st_size<=MAX_PACKAGE:
+        entry=dict(key=manifest["key"],size=package.stat().st_size,sha256=digest(package),pipeline_count=manifest["pipeline_count"])
+        try:index=verify_document(get("/v1/shaders/index"))
+        except urllib.error.HTTPError as error:
+            if error.code != 404:raise
+            index=dict(schema_version=1,document_type="shader-index",packages=[])
+        fields(index,"schema_version document_type packages")
+        old=next((p for p in index["packages"] if p["key"]==entry["key"]),None)
+        if old and old["pipeline_count"]>entry["pipeline_count"] and not force:
+            raise ValueError("the published package covers more pipelines; rebuild with --previous")
+        index["packages"]=[p for p in index["packages"] if 'runtime_sha256' in p['key'] and p["key"]!=entry["key"]]+[entry]
+        if len(index["packages"])>2000:raise ValueError("index full")
+        # Publish immutable content first, then the signed index. Never serve uploads.
+        put(f"shader-packages/packages/{entry['sha256']}",package,"application/octet-stream")
+        with tempfile.TemporaryDirectory(prefix="portwyn-shader-index-") as temp:
+            path=Path(temp)/"index.json";path.write_bytes(sign(canonical(index)))
+            put("shader-packages/index.json",path,"application/json")
+        result['whole']=entry
+    print(json.dumps(result))
+
+
+def import_upload(source,output,sender=None,tags=None):
+    """An unsigned quarantine stream can only become private curator inputs."""
+    if source.is_symlink() or not 12<source.stat().st_size<=64*1024**2:raise ValueError('invalid upload bounds')
+    with source.open('rb') as stream:
+        header=stream.read(12)
+        if header[:8]!=b'PWYSUPL1':raise ValueError('invalid upload format')
+        length,=struct.unpack('<I',header[8:])
+        if length>16384:raise ValueError('upload metadata too large')
+        metadata=strict_json(stream.read(length));fields(metadata,'schema_version steam_app_id build_id route profile_sha256 files')
+        if (type(metadata['schema_version']) is not int or metadata['schema_version']!=1 or type(metadata['steam_app_id']) is not int or not 0<metadata['steam_app_id']<=0xffffffff or metadata['steam_app_id']==480 or not isinstance(metadata['build_id'],str) or not re.fullmatch('[0-9]{1,24}',metadata['build_id']) or not isinstance(metadata['route'],str) or metadata['route'] not in {'dxvk-kosmickrisp','vkd3d-proton-kosmickrisp','venus-kosmickrisp'} or not isinstance(metadata['files'],list) or len(metadata['files'])!=3 or not isinstance(metadata['profile_sha256'],str) or not re.fullmatch('[a-f0-9]{64}',metadata['profile_sha256'])):raise ValueError('invalid upload identity')
+        output.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+        if output.exists():raise ValueError('import output exists')
+        with tempfile.TemporaryDirectory(prefix='portwyn-shader-import-',dir=output.parent) as temporary:
+            stage=Path(temporary)
+            for member,name in zip(metadata['files'],('profile.json','complete.json','recording.foz')):
+                fields(member,'path size sha256')
+                if member['path']!=name or type(member['size']) is not int or not 0<member['size']<=64*1024**2:raise ValueError('unsafe upload member')
+                h=hashlib.sha256();remaining=member['size']
+                with (stage/name).open('xb') as out:
+                    while remaining:
+                        data=stream.read(min(65536,remaining))
+                        if not data:raise ValueError('truncated upload')
+                        out.write(data);h.update(data);remaining-=len(data)
+                if h.hexdigest()!=member['sha256']:raise ValueError('upload member hash mismatch')
+            if stream.read(1):raise ValueError('upload trailing bytes')
+            if digest(stage/'profile.json')!=metadata['profile_sha256']:raise ValueError('upload profile differs')
+            profile=strict_json((stage/'profile.json').read_bytes());receipt=strict_json((stage/'complete.json').read_bytes())
+            if (not isinstance(profile,dict) or not isinstance(receipt,dict) or profile.get('origin')!='portwyn-vkCreateDevice-capture-v2' or profile.get('synthetic') is not False or receipt.get('origin')!='portwyn-fossilize-device-capture-v1' or receipt.get('closed') is not True):raise ValueError('upload lacks an exact captured device')
+            helper=runpy.run_path(str(ROOT/'guest/runtime/portwyn-shader-cache'))
+            helper['validate_recording'](stage/'recording.foz',bound=True)
+            scan([stage])
+            output.mkdir(mode=0o700)
+            for name in ('profile.json','complete.json','recording.foz'):shutil.copyfile(stage/name,output/name);(output/name).chmod(0o600)
+            (output/'quarantine.json').write_bytes(canonical(dict(metadata,untrusted=True,needs_guest_rebuild=True,source=sender,**(tags or {}))))
+    return metadata
+
+
+def expire_uploads(output, today=None):
+    """Remove only imported untrusted recordings, never masters or trusted seeds."""
+    today = today or datetime.datetime.now(datetime.timezone.utc).date()
+    cutoff = (today - datetime.timedelta(days=30)).isoformat()
+    if output.is_symlink():
+        raise ValueError('quarantine must not be a symlink')
+    if not output.exists():
+        return cutoff
+    for folder in output.iterdir():
+        if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', folder.name):
+            continue
+        path = folder / 'quarantine.json'
+        if folder.is_symlink() or not folder.is_dir() or path.is_symlink() or not path.is_file():
+            continue
+        meta = strict_json(path.read_bytes())
+        if not isinstance(meta, dict) or meta.get('untrusted') is not True or meta.get('needs_guest_rebuild') is not True:
+            continue
+        # Older imports sometimes lack an upload date. Use the original
+        # metadata write date so those sender codes also expire.
+        uploaded = meta.get('uploaded')
+        if not isinstance(uploaded, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', uploaded):
+            uploaded = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc).date().isoformat()
+        if uploaded > cutoff:
+            continue
+        for name in ('profile.json', 'complete.json', 'recording.foz'):
+            (folder / name).unlink(missing_ok=True)
+        path.unlink()
+        if not any(folder.iterdir()):
+            folder.rmdir()
+    return cutoff
+
+
+def import_uploads(output):
+    # Expire even when credentials or the remote listing are unavailable.
+    cutoff = expire_uploads(output)
+    secret=Path(os.environ['PORTWYN_SHADER_ADMIN_TOKEN_FILE']) if R2_LOCAL else Path.home()/'Library/Application Support/PortwynDeveloper/telemetry-admin-token'
+    if secret.stat().st_mode&0o077 or secret.is_symlink():raise ValueError('admin token must be a private regular file')
+    token=secret.read_text().strip()
+    if not 32<=len(token)<=512 or any(ord(c)<32 for c in token):raise ValueError('invalid admin token')
+    cursor=None;count=0
+    while True:
+        listing=strict_json(get('/v1/admin/shaders/uploads'+(('?cursor='+urllib.parse.quote(cursor,safe='')) if cursor else ''),token))
+        for item in listing['uploads']:
+            key=item['key']
+            if not re.fullmatch(r'shader-uploads/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9a-f-]{36}',key) or not 12<item['size']<=64*1024**2:continue
+            if key.split('/')[1] <= cutoff:continue
+            target=output/key.rsplit('/',1)[1]
+            if target.exists():continue
+            with tempfile.TemporaryDirectory(prefix='portwyn-quarantine-') as temporary:
+                source=Path(temporary)/'recording.upload'
+                wrangler('r2','object','get',BUCKET+'/'+key,'--file',str(source),'--remote')
+                sender=item.get('source') if isinstance(item.get('source'),str) and re.fullmatch(r'[0-9a-f]{16}',item.get('source')) else None
+                # The app tags uploads with its route's shader runtime identity;
+                # tools/graphics/shader_curator.py keeps only those matching its app.
+                runtime=item.get('shader_runtime') if isinstance(item.get('shader_runtime'),str) and re.fullmatch(r'[0-9a-f]{64}',item.get('shader_runtime')) else None
+                network=item.get('network') if isinstance(item.get('network'),str) and re.fullmatch(r'[0-9a-f]{16}',item.get('network')) else None
+                tags=dict(uploaded=key.split('/')[1],shader_runtime=runtime,network=network)
+                try:metadata=import_upload(source,target,sender,tags)
+                except ValueError as error:print(json.dumps(dict(upload=key,rejected=str(error))));continue
+                print(json.dumps(dict(upload=key,steam_app_id=metadata['steam_app_id'],build_id=metadata['build_id'],state='quarantined; rebuild in guest before publication')));count+=1
+        cursor=listing.get('cursor')
+        if not cursor:break
+    return count
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    commands=parser.add_subparsers(dest="command",required=True)
+    b=commands.add_parser("build");b.add_argument("appid",type=int);b.add_argument("--key",type=Path,required=True);b.add_argument("--recordings",type=Path,nargs='+',required=True);b.add_argument("--air",type=Path,required=True);b.add_argument("--output",type=Path,required=True);b.add_argument("--pipelines",type=int);b.add_argument("--previous",type=Path,help="published package for the same key whose coverage the rebuild keeps")
+    p=commands.add_parser("verify");p.add_argument("package",type=Path)
+    p=commands.add_parser("publish");p.add_argument("package",type=Path);p.add_argument("--gpu-family");p.add_argument("--force",action="store_true",help="replace a package that covers more pipelines")
+    p=commands.add_parser('install');p.add_argument('package',type=Path);p.add_argument('--application-support-root',type=Path,required=True);p.add_argument('--app',type=Path,required=True)
+    p=commands.add_parser('import-uploads');p.add_argument('--output',type=Path,required=True)
+    p=commands.add_parser('prepare');p.add_argument('games',type=int,nargs='+');p.add_argument('--source-state',type=Path,required=True);p.add_argument('--app',type=Path,required=True);p.add_argument('--runtime-package',type=Path,required=True);p.add_argument('--components',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--seconds',type=int,default=180);p.add_argument('--resume',action='store_true')
+    p=commands.add_parser('replay',help='compile a recording on a disposable clone (no game start)');p.add_argument('appid',type=int);p.add_argument('--recording',type=Path,required=True);p.add_argument('--source-state',type=Path,required=True);p.add_argument('--app',type=Path,required=True);p.add_argument('--runtime-package',type=Path,required=True);p.add_argument('--components',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
+    p=commands.add_parser('curate',help='grow a master recording from agreed uploads and trusted captures');p.add_argument('--master',type=Path,required=True);p.add_argument('--uploads',type=Path,nargs='*',default=[]);p.add_argument('--trusted',type=Path,nargs='*',default=[]);p.add_argument('--seed',type=Path,help='package whose recording starts the master (the same or an older build)');p.add_argument('--min-sources',type=int);p.add_argument('--appid',type=int,required=True);p.add_argument('--build');p.add_argument('--route')
+    commands.add_parser("requests");commands.add_parser("status")
+    args=parser.parse_args()
+    if args.command=="build":
+        key=strict_json(args.key.read_bytes())
+        if key["steam_app_id"]!=args.appid:raise ValueError("title differs from key")
+        build(key,args.recordings,args.air,args.output,args.pipelines,args.previous)
+        print(json.dumps(dict(package=str(args.output),bytes=args.output.stat().st_size,sha256=digest(args.output))))
+    elif args.command=="verify":print(json.dumps(verify(args.package)[0]))
+    elif args.command=="publish":publish(args.package,args.gpu_family,args.force)
+    elif args.command=='install':
+        verify(args.package)
+        subprocess.run([str((args.app/'Contents/MacOS/Portwyn').resolve()),'--install-shader-package',str(args.package.resolve()),str(args.application_support_root.resolve())],check=True)
+    elif args.command=='import-uploads':import_uploads(args.output.absolute())
+    elif args.command=='replay':
+        from tools.graphics.shader_prepare import replay
+        print(json.dumps(replay(args.appid,args.recording,args.source_state,args.app,args.runtime_package,args.components,args.output)))
+    elif args.command=='curate':
+        from tools.graphics import shader_curate
+        if args.min_sources is None:args.min_sources=shader_curate.MIN_SOURCES
+        if args.min_sources<1:raise ValueError('min-sources must be at least 1')
+        if args.seed:
+            seeded=shader_curate.seed(args.master,args.seed)
+            if seeded['steam_app_id']!=args.appid:raise ValueError('seed package is for another game')
+        uploads=[]
+        for folder in args.uploads:
+            meta=strict_json((folder/'quarantine.json').read_bytes())
+            if meta.get('steam_app_id')!=args.appid or (args.build and meta.get('build_id')!=args.build) or (args.route and meta.get('route')!=args.route):continue
+            uploads.append((folder,meta.get('network'),meta.get('uploaded')))
+        print(json.dumps(shader_curate.curate(args.master,uploads,args.trusted,args.min_sources)))
+    elif args.command=='prepare':
+        from tools.graphics.shader_prepare import prepare
+        prepare(args.games,args.source_state,args.app,args.runtime_package,args.components,args.output,args.seconds,args.resume)
+    else:
+        path="/v1/requests" if args.command=="requests" else "/v1/shaders/index"
+        print(get(path).decode())
+
+
+if __name__=="__main__":
+    try:main()
+    except (ValueError,OSError,subprocess.CalledProcessError) as error:
+        print(f"Shader operation failed: {type(error).__name__}: {error}",file=sys.stderr);raise SystemExit(1)

@@ -1,0 +1,1387 @@
+Subject: venus: report a lost device when the renderer is gone
+
+A killed renderer answers nothing. Its fences are retired as signaled, so a
+wait succeeded, and the next ring write or reply wait aborted the program.
+
+Once the ring has the fatal bit, drop what is written to it and end the waits
+on it. Submits, waits, acquires, status queries and calls that need a reply
+return VK_ERROR_DEVICE_LOST. Recording succeeds: vkEndCommandBuffer can't
+return a lost device. Objects, devices and rings can be destroyed. A lost
+device found by a semaphore or query wait is returned too, instead of
+aborting.
+
+A refused submit or present signals nothing. Fence and semaphore waits look
+for the loss once a second, acquires on every retry.
+
+Calls that return no VkResult write safe values without a reply, in the
+protocol headers: no size, no memory type, no supported feature, count 0,
+address 0, alignment 1 and granularity 1x1. vkGetDeviceQueue keeps the
+handle Venus made. These values are not cached. The protocol headers are
+generated, so a protocol update must repeat this.
+
+A renderer that is alive but stuck still aborts after the watchdog.
+
+Pairs with virglrenderer 0080, which sets the bit for a killed worker.
+
+Base: Mesa 26.2.4 7b5c29eef7a7508d368153b5cc187ac9f73e5f7b after 0043.
+Upstream: main still aborts on the fatal bit.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46450 (closed)
+returned a lost device from waits.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/42501 (open, NAK)
+returns errors instead of aborting; the reviewer wants the abort kept for a
+crashed renderer.
+
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_acceleration_structure.h b/src/virtio/venus-protocol/vn_protocol_driver_acceleration_structure.h
+index 1cd92354f91b..01d45ce31b18 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_acceleration_structure.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_acceleration_structure.h
+@@ -983,6 +983,8 @@ static inline void vn_call_vkGetDeviceAccelerationStructureCompatibilityKHR(stru
+     if (dec) {
+         vn_decode_vkGetDeviceAccelerationStructureCompatibilityKHR_reply(dec, device, pVersionInfo, pCompatibility);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        *pCompatibility = VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
+     }
+ }
+ 
+@@ -1026,7 +1028,7 @@ static inline VkDeviceAddress vn_call_vkGetAccelerationStructureDeviceAddressKHR
+         vn_ring_free_command_reply(vn_ring, &submit);
+         return ret;
+     } else {
+-        return VK_ERROR_OUT_OF_HOST_MEMORY;
++        return 0;
+     }
+ }
+ 
+@@ -1046,6 +1048,8 @@ static inline void vn_call_vkGetAccelerationStructureBuildSizesKHR(struct vn_rin
+     if (dec) {
+         vn_decode_vkGetAccelerationStructureBuildSizesKHR_reply(dec, device, buildType, pBuildInfo, pMaxPrimitiveCounts, pSizeInfo);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pSizeInfo);
+     }
+ }
+ 
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_buffer.h b/src/virtio/venus-protocol/vn_protocol_driver_buffer.h
+index 41daccf2433e..96f5ee011c5d 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_buffer.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_buffer.h
+@@ -1383,6 +1383,8 @@ static inline void vn_call_vkGetBufferMemoryRequirements(struct vn_ring *vn_ring
+     if (dec) {
+         vn_decode_vkGetBufferMemoryRequirements_reply(dec, device, buffer, pMemoryRequirements);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        *pMemoryRequirements = (VkMemoryRequirements){ .alignment = 1 };
+     }
+ }
+ 
+@@ -1474,6 +1476,8 @@ static inline void vn_call_vkGetBufferMemoryRequirements2(struct vn_ring *vn_rin
+     if (dec) {
+         vn_decode_vkGetBufferMemoryRequirements2_reply(dec, device, pInfo, pMemoryRequirements);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pMemoryRequirements);
+     }
+ }
+ 
+@@ -1493,6 +1497,8 @@ static inline void vn_call_vkGetDeviceBufferMemoryRequirements(struct vn_ring *v
+     if (dec) {
+         vn_decode_vkGetDeviceBufferMemoryRequirements_reply(dec, device, pInfo, pMemoryRequirements);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pMemoryRequirements);
+     }
+ }
+ 
+@@ -1514,7 +1520,7 @@ static inline uint64_t vn_call_vkGetBufferOpaqueCaptureAddress(struct vn_ring *v
+         vn_ring_free_command_reply(vn_ring, &submit);
+         return ret;
+     } else {
+-        return VK_ERROR_OUT_OF_HOST_MEMORY;
++        return 0;
+     }
+ }
+ 
+@@ -1536,7 +1542,7 @@ static inline VkDeviceAddress vn_call_vkGetBufferDeviceAddress(struct vn_ring *v
+         vn_ring_free_command_reply(vn_ring, &submit);
+         return ret;
+     } else {
+-        return VK_ERROR_OUT_OF_HOST_MEMORY;
++        return 0;
+     }
+ }
+ 
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_descriptor_set_layout.h b/src/virtio/venus-protocol/vn_protocol_driver_descriptor_set_layout.h
+index 7d7346fa6e6e..29f563935761 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_descriptor_set_layout.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_descriptor_set_layout.h
+@@ -804,6 +804,8 @@ static inline void vn_call_vkGetDescriptorSetLayoutSupport(struct vn_ring *vn_ri
+     if (dec) {
+         vn_decode_vkGetDescriptorSetLayoutSupport_reply(dec, device, pCreateInfo, pSupport);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pSupport);
+     }
+ }
+ 
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_device.h b/src/virtio/venus-protocol/vn_protocol_driver_device.h
+index 63100583e893..921b257782ae 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_device.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_device.h
+@@ -39937,6 +39937,8 @@ static inline void vn_call_vkGetPhysicalDeviceProperties(struct vn_ring *vn_ring
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceProperties_reply(dec, physicalDevice, pProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        memset(pProperties, 0, sizeof(*pProperties));
+     }
+ }
+ 
+@@ -39956,6 +39958,8 @@ static inline void vn_call_vkGetPhysicalDeviceQueueFamilyProperties(struct vn_ri
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceQueueFamilyProperties_reply(dec, physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        *pQueueFamilyPropertyCount = 0;
+     }
+ }
+ 
+@@ -39975,6 +39979,8 @@ static inline void vn_call_vkGetPhysicalDeviceMemoryProperties(struct vn_ring *v
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceMemoryProperties_reply(dec, physicalDevice, pMemoryProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        memset(pMemoryProperties, 0, sizeof(*pMemoryProperties));
+     }
+ }
+ 
+@@ -39994,6 +40000,8 @@ static inline void vn_call_vkGetPhysicalDeviceFeatures(struct vn_ring *vn_ring,
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceFeatures_reply(dec, physicalDevice, pFeatures);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        memset(pFeatures, 0, sizeof(*pFeatures));
+     }
+ }
+ 
+@@ -40013,6 +40021,8 @@ static inline void vn_call_vkGetPhysicalDeviceFormatProperties(struct vn_ring *v
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceFormatProperties_reply(dec, physicalDevice, format, pFormatProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        memset(pFormatProperties, 0, sizeof(*pFormatProperties));
+     }
+ }
+ 
+@@ -40167,6 +40177,8 @@ static inline void vn_call_vkGetPhysicalDeviceSparseImageFormatProperties(struct
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceSparseImageFormatProperties_reply(dec, physicalDevice, format, type, samples, usage, tiling, pPropertyCount, pProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        *pPropertyCount = 0;
+     }
+ }
+ 
+@@ -40186,6 +40198,8 @@ static inline void vn_call_vkGetPhysicalDeviceFeatures2(struct vn_ring *vn_ring,
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceFeatures2_reply(dec, physicalDevice, pFeatures);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pFeatures);
+     }
+ }
+ 
+@@ -40205,6 +40219,8 @@ static inline void vn_call_vkGetPhysicalDeviceProperties2(struct vn_ring *vn_rin
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceProperties2_reply(dec, physicalDevice, pProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pProperties);
+     }
+ }
+ 
+@@ -40224,6 +40240,8 @@ static inline void vn_call_vkGetPhysicalDeviceFormatProperties2(struct vn_ring *
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceFormatProperties2_reply(dec, physicalDevice, format, pFormatProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pFormatProperties);
+     }
+ }
+ 
+@@ -40265,6 +40283,8 @@ static inline void vn_call_vkGetPhysicalDeviceQueueFamilyProperties2(struct vn_r
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceQueueFamilyProperties2_reply(dec, physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        *pQueueFamilyPropertyCount = 0;
+     }
+ }
+ 
+@@ -40284,6 +40304,8 @@ static inline void vn_call_vkGetPhysicalDeviceMemoryProperties2(struct vn_ring *
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceMemoryProperties2_reply(dec, physicalDevice, pMemoryProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pMemoryProperties);
+     }
+ }
+ 
+@@ -40303,6 +40325,8 @@ static inline void vn_call_vkGetPhysicalDeviceSparseImageFormatProperties2(struc
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceSparseImageFormatProperties2_reply(dec, physicalDevice, pFormatInfo, pPropertyCount, pProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        *pPropertyCount = 0;
+     }
+ }
+ 
+@@ -40322,6 +40346,8 @@ static inline void vn_call_vkGetPhysicalDeviceExternalBufferProperties(struct vn
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceExternalBufferProperties_reply(dec, physicalDevice, pExternalBufferInfo, pExternalBufferProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pExternalBufferProperties);
+     }
+ }
+ 
+@@ -40341,6 +40367,8 @@ static inline void vn_call_vkGetPhysicalDeviceExternalSemaphoreProperties(struct
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceExternalSemaphoreProperties_reply(dec, physicalDevice, pExternalSemaphoreInfo, pExternalSemaphoreProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pExternalSemaphoreProperties);
+     }
+ }
+ 
+@@ -40360,6 +40388,8 @@ static inline void vn_call_vkGetPhysicalDeviceExternalFenceProperties(struct vn_
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceExternalFenceProperties_reply(dec, physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pExternalFenceProperties);
+     }
+ }
+ 
+@@ -40401,6 +40431,8 @@ static inline void vn_call_vkGetDeviceGroupPeerMemoryFeatures(struct vn_ring *vn
+     if (dec) {
+         vn_decode_vkGetDeviceGroupPeerMemoryFeatures_reply(dec, device, heapIndex, localDeviceIndex, remoteDeviceIndex, pPeerMemoryFeatures);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        memset(pPeerMemoryFeatures, 0, sizeof(*pPeerMemoryFeatures));
+     }
+ }
+ 
+@@ -40420,6 +40452,8 @@ static inline void vn_call_vkGetPhysicalDeviceMultisamplePropertiesEXT(struct vn
+     if (dec) {
+         vn_decode_vkGetPhysicalDeviceMultisamplePropertiesEXT_reply(dec, physicalDevice, samples, pMultisampleProperties);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pMultisampleProperties);
+     }
+ }
+ 
+@@ -40570,7 +40604,7 @@ static inline VkDeviceSize vn_call_vkGetPhysicalDeviceDescriptorSizeEXT(struct v
+         vn_ring_free_command_reply(vn_ring, &submit);
+         return ret;
+     } else {
+-        return VK_ERROR_OUT_OF_HOST_MEMORY;
++        return 0;
+     }
+ }
+ 
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_device_memory.h b/src/virtio/venus-protocol/vn_protocol_driver_device_memory.h
+index c06064fbd36e..31c1551ae049 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_device_memory.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_device_memory.h
+@@ -1680,6 +1680,8 @@ static inline void vn_call_vkGetDeviceMemoryCommitment(struct vn_ring *vn_ring,
+     if (dec) {
+         vn_decode_vkGetDeviceMemoryCommitment_reply(dec, device, memory, pCommittedMemoryInBytes);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        memset(pCommittedMemoryInBytes, 0, sizeof(*pCommittedMemoryInBytes));
+     }
+ }
+ 
+@@ -1701,7 +1703,7 @@ static inline uint64_t vn_call_vkGetDeviceMemoryOpaqueCaptureAddress(struct vn_r
+         vn_ring_free_command_reply(vn_ring, &submit);
+         return ret;
+     } else {
+-        return VK_ERROR_OUT_OF_HOST_MEMORY;
++        return 0;
+     }
+ }
+ 
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_image.h b/src/virtio/venus-protocol/vn_protocol_driver_image.h
+index 734e3e17b794..8ed6863f73ed 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_image.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_image.h
+@@ -2917,6 +2917,8 @@ static inline void vn_call_vkGetImageMemoryRequirements(struct vn_ring *vn_ring,
+     if (dec) {
+         vn_decode_vkGetImageMemoryRequirements_reply(dec, device, image, pMemoryRequirements);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        *pMemoryRequirements = (VkMemoryRequirements){ .alignment = 1 };
+     }
+ }
+ 
+@@ -2958,6 +2960,8 @@ static inline void vn_call_vkGetImageSparseMemoryRequirements(struct vn_ring *vn
+     if (dec) {
+         vn_decode_vkGetImageSparseMemoryRequirements_reply(dec, device, image, pSparseMemoryRequirementCount, pSparseMemoryRequirements);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        *pSparseMemoryRequirementCount = 0;
+     }
+ }
+ 
+@@ -3005,6 +3009,8 @@ static inline void vn_call_vkGetImageSubresourceLayout(struct vn_ring *vn_ring,
+     if (dec) {
+         vn_decode_vkGetImageSubresourceLayout_reply(dec, device, image, pSubresource, pLayout);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        memset(pLayout, 0, sizeof(*pLayout));
+     }
+ }
+ 
+@@ -3046,6 +3052,8 @@ static inline void vn_call_vkGetImageMemoryRequirements2(struct vn_ring *vn_ring
+     if (dec) {
+         vn_decode_vkGetImageMemoryRequirements2_reply(dec, device, pInfo, pMemoryRequirements);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pMemoryRequirements);
+     }
+ }
+ 
+@@ -3065,6 +3073,8 @@ static inline void vn_call_vkGetImageSparseMemoryRequirements2(struct vn_ring *v
+     if (dec) {
+         vn_decode_vkGetImageSparseMemoryRequirements2_reply(dec, device, pInfo, pSparseMemoryRequirementCount, pSparseMemoryRequirements);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        *pSparseMemoryRequirementCount = 0;
+     }
+ }
+ 
+@@ -3084,6 +3094,8 @@ static inline void vn_call_vkGetDeviceImageMemoryRequirements(struct vn_ring *vn
+     if (dec) {
+         vn_decode_vkGetDeviceImageMemoryRequirements_reply(dec, device, pInfo, pMemoryRequirements);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pMemoryRequirements);
+     }
+ }
+ 
+@@ -3103,6 +3115,8 @@ static inline void vn_call_vkGetDeviceImageSparseMemoryRequirements(struct vn_ri
+     if (dec) {
+         vn_decode_vkGetDeviceImageSparseMemoryRequirements_reply(dec, device, pInfo, pSparseMemoryRequirementCount, pSparseMemoryRequirements);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        *pSparseMemoryRequirementCount = 0;
+     }
+ }
+ 
+@@ -3144,6 +3158,8 @@ static inline void vn_call_vkGetImageSubresourceLayout2(struct vn_ring *vn_ring,
+     if (dec) {
+         vn_decode_vkGetImageSubresourceLayout2_reply(dec, device, image, pSubresource, pLayout);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pLayout);
+     }
+ }
+ 
+@@ -3163,6 +3179,8 @@ static inline void vn_call_vkGetDeviceImageSubresourceLayout(struct vn_ring *vn_
+     if (dec) {
+         vn_decode_vkGetDeviceImageSubresourceLayout_reply(dec, device, pInfo, pLayout);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        vn_ring_no_reply(pLayout);
+     }
+ }
+ 
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_pipeline.h b/src/virtio/venus-protocol/vn_protocol_driver_pipeline.h
+index df2cde31a599..64fa4761e313 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_pipeline.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_pipeline.h
+@@ -4528,7 +4528,7 @@ static inline VkDeviceSize vn_call_vkGetRayTracingShaderGroupStackSizeKHR(struct
+         vn_ring_free_command_reply(vn_ring, &submit);
+         return ret;
+     } else {
+-        return VK_ERROR_OUT_OF_HOST_MEMORY;
++        return 0;
+     }
+ }
+ 
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_private_data_slot.h b/src/virtio/venus-protocol/vn_protocol_driver_private_data_slot.h
+index 6f8b3ed23d5c..5435d01fd968 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_private_data_slot.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_private_data_slot.h
+@@ -456,6 +456,8 @@ static inline void vn_call_vkGetPrivateData(struct vn_ring *vn_ring, VkDevice de
+     if (dec) {
+         vn_decode_vkGetPrivateData_reply(dec, device, objectType, objectHandle, privateDataSlot, pData);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        memset(pData, 0, sizeof(*pData));
+     }
+ }
+ 
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_render_pass.h b/src/virtio/venus-protocol/vn_protocol_driver_render_pass.h
+index be4b91a457d5..8abe2be0bfd3 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_render_pass.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_render_pass.h
+@@ -1850,6 +1850,8 @@ static inline void vn_call_vkGetRenderAreaGranularity(struct vn_ring *vn_ring, V
+     if (dec) {
+         vn_decode_vkGetRenderAreaGranularity_reply(dec, device, renderPass, pGranularity);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        *pGranularity = (VkExtent2D){ 1, 1 };
+     }
+ }
+ 
+@@ -1869,6 +1871,8 @@ static inline void vn_call_vkGetRenderingAreaGranularity(struct vn_ring *vn_ring
+     if (dec) {
+         vn_decode_vkGetRenderingAreaGranularity_reply(dec, device, pRenderingAreaInfo, pGranularity);
+         vn_ring_free_command_reply(vn_ring, &submit);
++    } else {
++        *pGranularity = (VkExtent2D){ 1, 1 };
+     }
+ }
+ 
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_transport.h b/src/virtio/venus-protocol/vn_protocol_driver_transport.h
+index 56c6d9252948..28d078fd87ec 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_transport.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_transport.h
+@@ -1385,7 +1385,7 @@ static inline uint32_t vn_call_vkGetDeferredOperationMaxConcurrencyKHR(struct vn
+         vn_ring_free_command_reply(vn_ring, &submit);
+         return ret;
+     } else {
+-        return VK_ERROR_OUT_OF_HOST_MEMORY;
++        return 0;
+     }
+ }
+ 
+diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
+index 6b3eb967c3a3..4e7867a8a475 100644
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -289,6 +289,12 @@ vn_buffer_init(struct vn_device *dev,
+       },
+       &buf->requirements.memory);
+ 
++   if (!buf->requirements.memory.memoryRequirements.size) {
++      vn_async_vkDestroyBuffer(dev->primary_ring, dev_handle, buf_handle,
++                               NULL);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++
+    /* If cacheable, store mem requirements from the synchronous call */
+    if (entry) {
+       vn_buffer_reqs_cache_entry_init(cache, entry,
+@@ -473,10 +479,10 @@ vn_BindBufferMemory2(VkDevice device,
+       const VkBindMemoryStatus *status =
+          vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+       if (status)
+-         *status->pResult = result;
++         *status->pResult = vn_result(dev->instance, result);
+    }
+ 
+-   return result;
++   return vn_result(dev->instance, result);
+ }
+ 
+ /* buffer view commands */
+@@ -557,7 +563,8 @@ vn_GetDeviceBufferMemoryRequirements(
+       vn_call_vkGetDeviceBufferMemoryRequirements(dev->primary_ring, device,
+                                                   pInfo, &reqs.memory);
+ 
+-      vn_buffer_reqs_cache_entry_init(cache, entry, &reqs.memory);
++      if (reqs.memory.memoryRequirements.size)
++         vn_buffer_reqs_cache_entry_init(cache, entry, &reqs.memory);
+       vn_copy_cached_memory_requirements(&reqs, pMemoryRequirements);
+    } else {
+       vn_call_vkGetDeviceBufferMemoryRequirements(dev->primary_ring, device,
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index 7960fef1e9fe..f710e3b3763b 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1124,8 +1124,10 @@ vn_cmd_submit(struct vn_command_buffer *cmd)
+    if (vn_cs_encoder_needs_roundtrip(&cmd->cs))
+       vn_ring_roundtrip(dev->primary_ring);
+ 
+-   if (vn_ring_submit_command_simple(dev->primary_ring, &cmd->cs) !=
+-       VK_SUCCESS) {
++   /* vkEndCommandBuffer cannot report a lost device. The submit does. */
++   const VkResult result =
++      vn_ring_submit_command_simple(dev->primary_ring, &cmd->cs);
++   if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+       cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INVALID;
+       return;
+    }
+@@ -1784,7 +1786,8 @@ vn_cmd_record_query(VkCommandBuffer cmd_handle,
+ 
+    if (unlikely(!query_pool->fb_buf)) {
+       if (vn_query_feedback_buffer_init_once(dev, query_pool) != VK_SUCCESS) {
+-         cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INVALID;
++         if (!vn_ring_is_lost(dev->primary_ring))
++            cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INVALID;
+          return;
+       }
+    }
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+index f6196b4d2c2f..d5aecfc8c9c1 100644
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -113,6 +113,18 @@ vn_log_result(struct vn_instance *instance,
+    return result;
+ }
+ 
++VkResult
++vn_report_error(struct vn_instance *instance,
++                VkResult error,
++                const char *where)
++{
++   /* A call without a reply fails with this. */
++   if (error == VK_ERROR_OUT_OF_HOST_MEMORY && instance &&
++       instance->ring.ring && vn_ring_is_lost(instance->ring.ring))
++      error = VK_ERROR_DEVICE_LOST;
++   return VN_DEBUG(RESULT) ? vn_log_result(instance, error, where) : error;
++}
++
+ uint32_t
+ vn_extension_get_spec_version(const char *name)
+ {
+@@ -294,10 +306,9 @@ vn_relax(struct vn_relax_state *state)
+ 
+       struct vn_ring *ring = instance->ring.ring;
+       const uint32_t status = vn_ring_load_status(ring);
+-      if (status & VK_RING_STATUS_FATAL_BIT_MESA) {
+-         vn_log(instance, "aborting on ring fatal error at iter %d", *iter);
+-         abort();
+-      }
++      /* The caller returns once it sees the lost ring. */
++      if (status & VK_RING_STATUS_FATAL_BIT_MESA)
++         return;
+ 
+       struct vn_watchdog *watchdog = &instance->ring.watchdog;
+       const bool alive = status & VK_RING_STATUS_ALIVE_BIT_MESA;
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+index 47d645fad535..d55eb0a78569 100644
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -67,7 +67,7 @@
+ #define VN_PERF(category)  (unlikely(vn_env.perf & VN_PERF_##category))
+ 
+ #define vn_error(instance, error)                                            \
+-   (VN_DEBUG(RESULT) ? vn_log_result((instance), (error), __func__) : (error))
++   vn_report_error((instance), (error), __func__)
+ #define vn_result(instance, result)                                          \
+    ((result) >= VK_SUCCESS ? (result) : vn_error((instance), (result)))
+ 
+@@ -327,6 +327,11 @@ void
+ vn_log(struct vn_instance *instance, const char *format, ...)
+    PRINTFLIKE(2, 3);
+ 
++VkResult
++vn_report_error(struct vn_instance *instance,
++                VkResult error,
++                const char *where);
++
+ VkResult
+ vn_log_result(struct vn_instance *instance,
+               VkResult result,
+diff --git a/src/virtio/vulkan/vn_descriptor_heap.c b/src/virtio/vulkan/vn_descriptor_heap.c
+index 0ce0c81e47dd..d77d0028fed3 100644
+--- a/src/virtio/vulkan/vn_descriptor_heap.c
++++ b/src/virtio/vulkan/vn_descriptor_heap.c
+@@ -143,8 +143,9 @@ vn_GetImageOpaqueCaptureDataEXT(VkDevice device,
+                                 VkHostAddressRangeEXT *pDatas)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-   return vn_call_vkGetImageOpaqueCaptureDataEXT(dev->primary_ring, device,
++   const VkResult result = vn_call_vkGetImageOpaqueCaptureDataEXT(dev->primary_ring, device,
+                                                  imageCount, pImages, pDatas);
++   return vn_result(dev->instance, result);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -163,8 +164,9 @@ vn_RegisterCustomBorderColorEXT(
+    }
+ 
+    /* TODO manage indexes to make it async */
+-   return vn_call_vkRegisterCustomBorderColorEXT(
++   const VkResult result = vn_call_vkRegisterCustomBorderColorEXT(
+       dev->primary_ring, device, pBorderColor, requestIndex, pIndex);
++   return vn_result(dev->instance, result);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index a563400c1d0a..1d57540cd861 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -486,9 +486,10 @@ vn_get_timestamp(struct vk_device *device, uint64_t *timestamp)
+       .sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR,
+       .timeDomain = VK_TIME_DOMAIN_DEVICE_KHR,
+    };
+-   return vn_call_vkGetCalibratedTimestampsKHR(dev->primary_ring, dev_handle,
++   const VkResult result = vn_call_vkGetCalibratedTimestampsKHR(dev->primary_ring, dev_handle,
+                                                1, &ts_info, timestamp,
+                                                &device_max_deviation);
++   return vn_result(dev->instance, result);
+ }
+ 
+ static VkResult
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+index 131be94db9b0..d31f6c9bdcaf 100644
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -288,6 +288,12 @@ vn_image_store_reqs_in_cache(struct vn_device *dev,
+ 
+    assert(cache->ht);
+ 
++   /* no reply */
++   for (uint32_t i = 0; i < plane_count; i++) {
++      if (!requirements[i].memory.memoryRequirements.size)
++         return;
++   }
++
+    simple_mtx_lock(&cache->mutex);
+ 
+    /* Check if entry was added before lock */
+@@ -402,6 +408,12 @@ vn_image_init(struct vn_device *dev,
+ 
+    const uint32_t plane_count = vn_image_get_plane_count(create_info);
+    vn_image_init_memory_requirements(img, dev, plane_count);
++   for (uint32_t i = 0; i < plane_count; i++) {
++      if (!img->requirements[i].memory.memoryRequirements.size) {
++         vn_async_vkDestroyImage(dev->primary_ring, device, image, NULL);
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++   }
+ 
+    if (cacheable)
+       vn_image_store_reqs_in_cache(dev, key, plane_count, img->requirements);
+@@ -746,10 +758,10 @@ vn_BindImageMemory2(VkDevice device,
+       const VkBindMemoryStatus *status =
+          vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+       if (status)
+-         *status->pResult = result;
++         *status->pResult = vn_result(dev->instance, result);
+    }
+ 
+-   return result;
++   return vn_result(dev->instance, result);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -761,8 +773,9 @@ vn_GetImageDrmFormatModifierPropertiesEXT(
+    struct vn_device *dev = vn_device_from_handle(device);
+ 
+    /* TODO local cache */
+-   return vn_call_vkGetImageDrmFormatModifierPropertiesEXT(
++   const VkResult result = vn_call_vkGetImageDrmFormatModifierPropertiesEXT(
+       dev->primary_ring, device, image, pProperties);
++   return vn_result(dev->instance, result);
+ }
+ 
+ static VkImageAspectFlags
+diff --git a/src/virtio/vulkan/vn_instance.h b/src/virtio/vulkan/vn_instance.h
+index 7efc1dfa361e..6606a4783dae 100644
+--- a/src/virtio/vulkan/vn_instance.h
++++ b/src/virtio/vulkan/vn_instance.h
+@@ -15,6 +15,7 @@
+ #include "vn_drirc.h"
+ 
+ #include "vn_renderer_util.h"
++#include "vn_ring.h"
+ 
+ /* require and request at least Vulkan 1.1 at both instance and device levels
+  */
+@@ -50,6 +51,7 @@ struct vn_instance {
+       struct list_head tls_rings;
+ 
+       struct vn_watchdog watchdog;
++      bool lost_logged;
+    } ring;
+ 
+    /* Between the driver and the app, VN_MAX_API_VERSION is what we advertise
+@@ -83,6 +85,12 @@ vn_instance_cs_shmem_alloc(struct vn_instance *instance,
+                            size_t size,
+                            size_t *out_offset)
+ {
++   /* Nobody reads the commands of a lost ring. Record over old ones. */
++   if (vn_ring_is_lost(instance->ring.ring)) {
++      mtx_lock(&instance->cs_shmem_pool.mutex);
++      instance->cs_shmem_pool.used = 0;
++      mtx_unlock(&instance->cs_shmem_pool.mutex);
++   }
+    return vn_renderer_shmem_pool_alloc(
+       instance->renderer, &instance->cs_shmem_pool, size, out_offset);
+ }
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index 29ebb3399a8e..857e72737bbb 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1672,6 +1672,11 @@ vn_physical_device_init(struct vn_physical_device *physical_dev)
+ 
+    vn_physical_device_init_memory_properties(physical_dev);
+ 
++   if (vn_ring_is_lost(instance->ring.ring)) {
++      result = VK_ERROR_INITIALIZATION_FAILED;
++      goto fail;
++   }
++
+    result = vn_wsi_init(physical_dev);
+    if (result != VK_SUCCESS)
+       goto fail;
+@@ -2177,6 +2182,9 @@ vn_GetPhysicalDeviceMemoryProperties2(
+       const VkPhysicalDeviceMemoryProperties *props =
+          &physical_dev->memory_properties;
+       for (uint32_t i = 0; i < props->memoryHeapCount; i++) {
++         /* The budget can't be 0. It is when there was no reply. */
++         if (!memory_budget->heapBudget[i])
++            memory_budget->heapBudget[i] = props->memoryHeaps[i].size;
+          memory_budget->heapBudget[i] =
+             MIN2(memory_budget->heapBudget[i], props->memoryHeaps[i].size);
+       }
+@@ -2268,6 +2276,8 @@ vn_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
+    vn_call_vkGetPhysicalDeviceFormatProperties2(ring, physicalDevice, format,
+                                                 pFormatProperties);
+    vn_sanitize_format_properties(format, props, props3);
++   if (vn_ring_is_lost(ring))
++      return;
+ 
+    simple_mtx_lock(&physical_dev->mutex);
+    if (entry && !entry->valid) {
+@@ -3016,8 +3026,9 @@ vn_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+       vn_physical_device_from_handle(physicalDevice);
+    struct vn_ring *ring = physical_dev->instance->ring.ring;
+ 
+-   return vn_call_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
++   const VkResult result = vn_call_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+       ring, physicalDevice, pPropertyCount, pProperties);
++   return vn_result(physical_dev->instance, result);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -3030,8 +3041,9 @@ vn_GetPhysicalDeviceFragmentShadingRatesKHR(
+       vn_physical_device_from_handle(physicalDevice);
+    struct vn_ring *ring = physical_dev->instance->ring.ring;
+ 
+-   return vn_call_vkGetPhysicalDeviceFragmentShadingRatesKHR(
++   const VkResult result = vn_call_vkGetPhysicalDeviceFragmentShadingRatesKHR(
+       ring, physicalDevice, pFragmentShadingRateCount, pFragmentShadingRates);
++   return vn_result(physical_dev->instance, result);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -3090,7 +3102,7 @@ vn_GetPhysicalDeviceDescriptorSizeEXT(VkPhysicalDevice physicalDevice,
+                   ring, physicalDevice, vn_descriptor_heap_types[i]);
+          }
+ 
+-         physical_dev->descriptor_sizes_initialized = true;
++         physical_dev->descriptor_sizes_initialized = !vn_ring_is_lost(ring);
+       }
+       simple_mtx_unlock(&physical_dev->mutex);
+    }
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+index aae58868c137..acc3e396d903 100644
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -2080,9 +2080,10 @@ vn_GetRayTracingCaptureReplayShaderGroupHandlesKHR(VkDevice device,
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+ 
+-   return vn_call_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR(
++   const VkResult result = vn_call_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR(
+       dev->primary_ring, device, pipeline, firstGroup, groupCount, dataSize,
+       pData);
++   return vn_result(dev->instance, result);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -2095,9 +2096,10 @@ vn_GetRayTracingShaderGroupHandlesKHR(VkDevice device,
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+ 
+-   return vn_call_vkGetRayTracingShaderGroupHandlesKHR(
++   const VkResult result = vn_call_vkGetRayTracingShaderGroupHandlesKHR(
+       dev->primary_ring, device, pipeline, firstGroup, groupCount, dataSize,
+       pData);
++   return vn_result(dev->instance, result);
+ }
+ 
+ VKAPI_ATTR VkDeviceSize VKAPI_CALL
+diff --git a/src/virtio/vulkan/vn_query_pool.c b/src/virtio/vulkan/vn_query_pool.c
+index c110cb9e2854..21d6ad791995 100644
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -15,6 +15,8 @@
+ #include "vn_device.h"
+ #include "vn_feedback.h"
+ #include "vn_physical_device.h"
++#include "vn_ring.h"
++#include "vn_sync.h"
+ 
+ /* query pool commands */
+ 
+@@ -310,6 +312,10 @@ vn_query_feedback_wait_ready(struct vn_device *dev,
+       vn_relax_init(dev->instance, VN_RELAX_REASON_QUERY);
+    for (uint32_t i = 0, j = 0; i < query_count; i++, j += step) {
+       while (!avail[j]) {
++         if (vn_ring_is_lost(dev->primary_ring)) {
++            vn_relax_fini(&relax_state);
++            return false;
++         }
+          vn_relax(&relax_state);
+ 
+          /* Wait until warn order is reached. */
+@@ -343,10 +349,6 @@ vn_get_query_pool_feedback(VkDevice device,
+          /* Emit synchronous call to catch renderer device lost */
+          result = vn_get_query_pool_results(device, queryPool, firstQuery,
+                                             queryCount, pData, stride, flags);
+-         if (result == VK_ERROR_DEVICE_LOST) {
+-            vn_log(dev->instance, "aborting on qfb device lost");
+-            abort();
+-         }
+          if (result != VK_SUCCESS)
+             return result;
+ 
+@@ -451,6 +453,10 @@ vn_GetQueryPoolResults(VkDevice device,
+                                          queryCount, pData, stride, flags);
+    }
+ 
++   /* Also ends a loop that polls without the wait bit. */
++   if (result != VK_SUCCESS && vn_device_is_lost(dev))
++      result = VK_ERROR_DEVICE_LOST;
++
+    return vn_result(dev->instance, result);
+ }
+ 
+diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
+index 5b3b144fe9ee..cf0b2d6f7d5b 100644
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -1263,7 +1263,7 @@ vn_queue_submit(struct vn_queue_submission *submit)
+    struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
+    VkResult result;
+ 
+-   if (p_atomic_read(&dev->portwyn_status_lost))
++   if (vn_device_is_lost(dev))
+       return vn_error(dev->instance, VK_ERROR_DEVICE_LOST);
+    if (queue->portwyn_serialize_submits)
+       simple_mtx_lock(&queue->portwyn_submit_mutex);
+diff --git a/src/virtio/vulkan/vn_render_pass.c b/src/virtio/vulkan/vn_render_pass.c
+index b15c2a6e5b47..b68ca23dc1e2 100644
+--- a/src/virtio/vulkan/vn_render_pass.c
++++ b/src/virtio/vulkan/vn_render_pass.c
+@@ -346,6 +346,8 @@ vn_GetRenderAreaGranularity(VkDevice device,
+    }
+ 
+    *pGranularity = pass->granularity;
++   if (vn_ring_is_lost(dev->primary_ring))
++      pass->granularity.width = 0;
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+index f3ec9d8c6d68..45e15a0109f0 100644
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -89,6 +89,9 @@ struct vn_ring {
+    bool merge_copies;
+    uint32_t copy_start;
+    uint32_t copy_count;
++
++   /* set once, with the ring mutex held */
++   bool lost;
+ };
+ 
+ struct vn_ring_submit {
+@@ -143,6 +146,17 @@ vn_ring_load_status(const struct vn_ring *ring)
+    return atomic_load_explicit(ring->shared.status, memory_order_seq_cst);
+ }
+ 
++bool
++vn_ring_is_lost(const struct vn_ring *ring)
++{
++   /* A dead renderer is only marked in the primary ring. */
++   const struct vn_ring *primary = ring->instance->ring.ring;
++   uint32_t status = vn_ring_load_status(ring);
++   if (primary && primary != ring)
++      status |= vn_ring_load_status(primary);
++   return unlikely(status & VK_RING_STATUS_FATAL_BIT_MESA);
++}
++
+ void
+ vn_ring_unset_status_bits(struct vn_ring *ring, uint32_t mask)
+ {
+@@ -210,7 +224,7 @@ vn_ring_get_seqno_status(struct vn_ring *ring, uint32_t seqno)
+    return vn_ring_ge_seqno(ring, vn_ring_load_head(ring), seqno);
+ }
+ 
+-void
++bool
+ vn_ring_wait_seqno(struct vn_ring *ring, uint32_t seqno)
+ {
+    /* A renderer wait incurs several hops and the renderer might poll
+@@ -223,7 +237,11 @@ vn_ring_wait_seqno(struct vn_ring *ring, uint32_t seqno)
+    do {
+       if (vn_ring_get_seqno_status(ring, seqno)) {
+          vn_relax_fini(&relax_state);
+-         return;
++         return true;
++      }
++      if (vn_ring_is_lost(ring)) {
++         vn_relax_fini(&relax_state);
++         return false;
+       }
+       vn_relax(&relax_state);
+    } while (true);
+@@ -239,7 +257,7 @@ vn_ring_wait_submission(struct vn_ring *ring, uint64_t submission)
+       uint64_t completed = vn_dependency_completed_bytes(
+          ring->submitted_bytes, vn_ring_load_head(ring));
+       mtx_unlock(&ring->mutex);
+-      if (completed >= submission)
++      if (completed >= submission || vn_ring_is_lost(ring))
+          break;
+       vn_relax(&relax);
+    }
+@@ -269,14 +287,14 @@ vn_ring_has_space(const struct vn_ring *ring,
+    return false;
+ }
+ 
+-static uint32_t
++static bool
+ vn_ring_wait_space(struct vn_ring *ring, uint32_t size)
+ {
+    assert(size <= ring->buffer_size);
+ 
+    uint32_t head;
+    if (likely(vn_ring_has_space(ring, size, &head)))
+-      return head;
++      return true;
+ 
+    {
+       VN_TRACE_FUNC();
+@@ -286,9 +304,10 @@ vn_ring_wait_space(struct vn_ring *ring, uint32_t size)
+          vn_relax_init(ring->instance, VN_RELAX_REASON_RING_SPACE);
+       do {
+          vn_relax(&relax_state);
+-         if (vn_ring_has_space(ring, size, &head)) {
++         const bool lost = vn_ring_is_lost(ring);
++         if (lost || vn_ring_has_space(ring, size, &head)) {
+             vn_relax_fini(&relax_state);
+-            return head;
++            return !lost;
+          }
+       } while (true);
+    }
+@@ -438,8 +457,14 @@ vn_ring_destroy(struct vn_ring *ring)
+     * ensure renderer side ring destruction has finished before the same shmem
+     * gets reused by other things.
+     */
+-   vn_renderer_submit_simple_sync(ring->instance->renderer, destroy_ring_data,
+-                                  vn_cs_encoder_get_len(&local_enc));
++   if (vn_ring_is_lost(ring)) {
++      vn_renderer_submit_simple(ring->instance->renderer, destroy_ring_data,
++                                vn_cs_encoder_get_len(&local_enc));
++   } else {
++      vn_renderer_submit_simple_sync(ring->instance->renderer,
++                                     destroy_ring_data,
++                                     vn_cs_encoder_get_len(&local_enc));
++   }
+ 
+    mtx_destroy(&ring->roundtrip_mutex);
+ 
+@@ -504,25 +529,37 @@ vn_ring_submit_internal(struct vn_ring *ring,
+ 
+    for (uint32_t i = 0; i < cs->buffer_count; i++) {
+       const struct vn_cs_encoder_buffer *buf = &cs->buffers[i];
+-      cur_seqno = vn_ring_wait_space(ring, buf->committed_size);
++      if (!vn_ring_wait_space(ring, buf->committed_size)) {
++         ring->lost = true;
++         break;
++      }
++      cur_seqno = vn_ring_load_head(ring);
+       vn_ring_write_buffer(ring, buf->base, buf->committed_size);
+    }
+ 
+-   vn_lft_wire(ring->id,ring->cur-vn_cs_encoder_get_len(cs),ring->cur);
+-   vn_ring_store_tail(ring);
+-   const VkRingStatusFlagsMESA status = vn_ring_load_status(ring);
+-   if (status & VK_RING_STATUS_FATAL_BIT_MESA) {
+-      vn_log(NULL, "vn_ring_submit abort on fatal");
+-      abort();
++   uint32_t status = 0;
++   if (!ring->lost) {
++      vn_lft_wire(ring->id,ring->cur-vn_cs_encoder_get_len(cs),ring->cur);
++      vn_ring_store_tail(ring);
++      status = vn_ring_load_status(ring);
++      ring->lost = status & VK_RING_STATUS_FATAL_BIT_MESA;
+    }
+ 
+-   vn_ring_retire_submits(ring, cur_seqno);
++   /* vn_ring_destroy releases what a lost ring still holds */
++   if (!ring->lost)
++      vn_ring_retire_submits(ring, cur_seqno);
+ 
+    submit->seqno = ring->cur;
+    list_addtail(&submit->head, &ring->submits);
+ 
+    *seqno = submit->seqno;
+ 
++   if (ring->lost) {
++      if (!p_atomic_xchg(&ring->instance->ring.lost_logged, true))
++         vn_log(ring->instance, "renderer lost, dropping commands");
++      return false;
++   }
++
+    /* Notify renderer to wake up idle ring if at least VN_RING_IDLE_TIMEOUT_NS
+     * has passed since the last sent notification to avoid excessive wake up
+     * calls (non-trivial since submitted via virtio-gpu kernel).
+@@ -682,6 +719,9 @@ vn_ring_submit_locked_raw(struct vn_ring *ring,
+                           uint32_t *ring_seqno,
+                           bool force_direct)
+ {
++   if (unlikely(ring->lost))
++      return VK_ERROR_DEVICE_LOST;
++
+    const bool direct =
+       force_direct || vn_ring_submission_can_direct(ring, cs);
+    if (!direct && cs->storage_type == VN_CS_ENCODER_STORAGE_POINTER) {
+@@ -711,6 +751,9 @@ vn_ring_submit_locked_raw(struct vn_ring *ring,
+ 
+    vn_ring_submission_cleanup(&submit);
+ 
++   if (unlikely(ring->lost))
++      return VK_ERROR_DEVICE_LOST;
++
+    if (ring_seqno)
+       *ring_seqno = seqno;
+ 
+@@ -897,6 +940,12 @@ vn_ring_submit_command(struct vn_ring *ring,
+ 
+    vn_cs_encoder_commit(&submit->command);
+ 
++   if (vn_ring_is_lost(ring)) {
++      submit->reply_shmem = NULL;
++      submit->ring_seqno_valid = false;
++      return;
++   }
++
+    size_t reply_offset = 0;
+    if (submit->reply_size) {
+       submit->reply_shmem = vn_instance_reply_shmem_alloc(
+@@ -923,11 +972,13 @@ vn_ring_submit_command(struct vn_ring *ring,
+    mtx_unlock(&ring->mutex);
+ 
+    if (submit->reply_size) {
++      submit->ring_seqno_valid =
++         submit->ring_seqno_valid &&
++         vn_ring_wait_seqno(ring, submit->ring_seqno);
+       if (likely(submit->ring_seqno_valid)) {
+          void *reply_ptr = submit->reply_shmem->mmap_ptr + reply_offset;
+          submit->reply =
+             VN_CS_DECODER_INITIALIZER(reply_ptr, submit->reply_size);
+-         vn_ring_wait_seqno(ring, submit->ring_seqno);
+       } else {
+          vn_renderer_shmem_unref(ring->instance->renderer,
+                                  submit->reply_shmem);
+@@ -936,6 +987,59 @@ vn_ring_submit_command(struct vn_ring *ring,
+    }
+ }
+ 
++void
++vn_ring_no_reply(void *out)
++{
++   /* What the protocol decodes. Other structs aren't written with a reply
++    * either.
++    */
++#define CLEAR(stype, type)                                                   \
++   case VK_STRUCTURE_TYPE_##stype:                                           \
++      memset((char *)s + sizeof(*s), 0, sizeof(type) - sizeof(*s));          \
++      break
++   vk_foreach_struct(s, out) {
++      switch ((int)s->sType) {
++         CLEAR(ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
++               VkAccelerationStructureBuildSizesInfoKHR);
++         CLEAR(DESCRIPTOR_SET_LAYOUT_SUPPORT, VkDescriptorSetLayoutSupport);
++         CLEAR(DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT,
++               VkDescriptorSetVariableDescriptorCountLayoutSupport);
++         CLEAR(EXTERNAL_BUFFER_PROPERTIES, VkExternalBufferProperties);
++         CLEAR(EXTERNAL_FENCE_PROPERTIES, VkExternalFenceProperties);
++         CLEAR(EXTERNAL_SEMAPHORE_PROPERTIES, VkExternalSemaphoreProperties);
++         CLEAR(FORMAT_PROPERTIES_2, VkFormatProperties2);
++         CLEAR(FORMAT_PROPERTIES_3, VkFormatProperties3);
++         CLEAR(MEMORY_DEDICATED_REQUIREMENTS, VkMemoryDedicatedRequirements);
++         CLEAR(MULTISAMPLE_PROPERTIES_EXT, VkMultisamplePropertiesEXT);
++         CLEAR(PHYSICAL_DEVICE_FEATURES_2, VkPhysicalDeviceFeatures2);
++         CLEAR(PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
++               VkPhysicalDeviceMemoryBudgetPropertiesEXT);
++         CLEAR(PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
++               VkPhysicalDeviceMemoryProperties2);
++         CLEAR(PHYSICAL_DEVICE_PROPERTIES_2, VkPhysicalDeviceProperties2);
++         CLEAR(SUBPASS_RESOLVE_PERFORMANCE_QUERY_EXT,
++               VkSubpassResolvePerformanceQueryEXT);
++         CLEAR(SUBRESOURCE_HOST_MEMCPY_SIZE, VkSubresourceHostMemcpySize);
++         CLEAR(SUBRESOURCE_LAYOUT_2, VkSubresourceLayout2);
++      case VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2:
++         ((VkMemoryRequirements2 *)s)->memoryRequirements =
++            (VkMemoryRequirements){ .alignment = 1 };
++         break;
++      case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT:
++         ((VkDrmFormatModifierPropertiesListEXT *)s)
++            ->drmFormatModifierCount = 0;
++         break;
++      case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT:
++         ((VkDrmFormatModifierPropertiesList2EXT *)s)
++            ->drmFormatModifierCount = 0;
++         break;
++      default:
++         break;
++      }
++   }
++#undef CLEAR
++}
++
+ void
+ vn_ring_free_command_reply(struct vn_ring *ring,
+                            struct vn_ring_submit_command *submit)
+@@ -947,6 +1051,9 @@ vn_ring_free_command_reply(struct vn_ring *ring,
+ VkResult
+ vn_ring_submit_roundtrip(struct vn_ring *ring, uint64_t *roundtrip_seqno)
+ {
++   if (vn_ring_is_lost(ring))
++      return VK_ERROR_DEVICE_LOST;
++
+    uint32_t local_data[8];
+    struct vn_cs_encoder local_enc =
+       VN_CS_ENCODER_INITIALIZER_LOCAL(local_data, sizeof(local_data));
+diff --git a/src/virtio/vulkan/vn_ring.h b/src/virtio/vulkan/vn_ring.h
+index 060468c96335..4a7d1cdf4a11 100644
+--- a/src/virtio/vulkan/vn_ring.h
++++ b/src/virtio/vulkan/vn_ring.h
+@@ -66,10 +66,15 @@ vn_ring_load_status(const struct vn_ring *ring);
+ void
+ vn_ring_unset_status_bits(struct vn_ring *ring, uint32_t mask);
+ 
++/* The renderer is gone or stopped reading. Submissions are dropped. */
++bool
++vn_ring_is_lost(const struct vn_ring *ring);
++
+ bool
+ vn_ring_get_seqno_status(struct vn_ring *ring, uint32_t seqno);
+ 
+-void
++/* false if the ring was lost first */
++bool
+ vn_ring_wait_seqno(struct vn_ring *ring, uint32_t seqno);
+ 
+ void
+@@ -121,6 +126,12 @@ vn_ring_get_command_reply(struct vn_ring *ring,
+    return submit->reply_shmem ? &submit->reply : NULL;
+ }
+ 
++/* Give a struct that a call without a reply returns safe values: no size, no
++ * supported feature, alignment 1. The chain is kept.
++ */
++void
++vn_ring_no_reply(void *out);
++
+ void
+ vn_ring_free_command_reply(struct vn_ring *ring,
+                            struct vn_ring_submit_command *submit);
+diff --git a/src/virtio/vulkan/vn_sync.c b/src/virtio/vulkan/vn_sync.c
+index 0013d29f6beb..01512e07acb9 100644
+--- a/src/virtio/vulkan/vn_sync.c
++++ b/src/virtio/vulkan/vn_sync.c
+@@ -95,9 +95,48 @@ vn_portwyn_status_fini(struct vn_device *dev)
+    dev->portwyn_status_fence = NULL;
+ }
+ 
++bool
++vn_device_is_lost(struct vn_device *dev)
++{
++   if (p_atomic_read(&dev->portwyn_status_lost))
++      return true;
++   if (!vn_ring_is_lost(dev->primary_ring))
++      return false;
++   p_atomic_set(&dev->portwyn_status_lost, 1);
++   return true;
++}
++
++/* A submit refused after a loss leaves its waiters without a signal. Look for
++ * the loss once a second.
++ */
++static VkResult
++vn_device_wait(struct vn_device *dev, const struct vn_renderer_wait *wait)
++{
++   const uint64_t slice = 1000000000;
++   const uint64_t deadline =
++      wait->timeout > slice ? os_time_get_absolute_timeout(wait->timeout) : 0;
++   struct vn_renderer_wait part = *wait;
++
++   for (;;) {
++      part.timeout = MIN2(part.timeout, slice);
++      const VkResult result = vn_renderer_wait(dev->renderer, &part);
++      if (result != VK_TIMEOUT)
++         return result;
++      if (vn_device_is_lost(dev))
++         return VK_ERROR_DEVICE_LOST;
++
++      const uint64_t now = deadline ? os_time_get_nano() : 0;
++      if (now >= deadline)
++         return VK_TIMEOUT;
++      part.timeout = deadline - now;
++   }
++}
++
+ VkResult
+ vn_portwyn_status_probe(struct vn_device *dev)
+ {
++   if (vn_device_is_lost(dev))
++      return VK_ERROR_DEVICE_LOST;
+    if (!dev->portwyn_status_fence)
+       return VK_SUCCESS;
+    if (p_atomic_read(&dev->portwyn_status_lost))
+@@ -105,7 +144,7 @@ vn_portwyn_status_probe(struct vn_device *dev)
+    /* The bit covers every device of the instance: ask only when it is set. */
+    if (dev->portwyn_status_in_ring &&
+        !(vn_ring_load_status(dev->primary_ring) &
+-         (VN_RING_STATUS_PORTWYN_DEVICE_LOST | VK_RING_STATUS_FATAL_BIT_MESA)))
++         VN_RING_STATUS_PORTWYN_DEVICE_LOST))
+       return VK_SUCCESS;
+    VkResult result = vn_call_vkGetFenceStatus(dev->primary_ring,
+       vn_device_to_handle(dev), vn_fence_to_handle(dev->portwyn_status_fence));
+@@ -209,7 +248,7 @@ vn_GetFenceStatus(VkDevice device, VkFence _fence)
+ {
+    VN_TRACE_FUNC();
+    struct vn_device *dev = vn_device_from_handle(device);
+-   if (p_atomic_read(&dev->portwyn_status_lost))
++   if (vn_device_is_lost(dev))
+       return vn_error(dev->instance, VK_ERROR_DEVICE_LOST);
+    struct vn_fence *fence = vn_fence_from_handle(_fence);
+    struct vn_sync_payload *payload = fence->payload;
+@@ -265,7 +304,7 @@ vn_WaitForFences_lft_impl(VkDevice device,
+ {
+    VN_TRACE_FUNC();
+    struct vn_device *dev = vn_device_from_handle(device);
+-   if (p_atomic_read(&dev->portwyn_status_lost))
++   if (vn_device_is_lost(dev))
+       return vn_error(dev->instance, VK_ERROR_DEVICE_LOST);
+    VkResult result = VK_SUCCESS;
+ 
+@@ -309,7 +348,7 @@ vn_WaitForFences_lft_impl(VkDevice device,
+       .sync_values = sync_vals,
+       .sync_count = sync_count,
+    };
+-   result = vn_renderer_wait(dev->renderer, &wait);
++   result = vn_device_wait(dev, &wait);
+ 
+ out_stack_arr_fini:
+    STACK_ARRAY_FINISH(sync_vals);
+@@ -407,7 +446,7 @@ vn_semaphore_wait_sync_fd(VkDevice dev_handle, VkSemaphore sem_handle)
+          .sync_values = &sync_val,
+          .sync_count = 1,
+       };
+-      VkResult result = vn_renderer_wait(dev->renderer, &wait);
++      VkResult result = vn_device_wait(dev, &wait);
+       if (result != VK_SUCCESS)
+          return false;
+ 
+@@ -585,6 +624,9 @@ vn_get_semaphore_counter_value(VkDevice dev_handle,
+ 
+    assert(payload->type == VN_SYNC_TYPE_DEVICE_ONLY);
+ 
++   if (vn_device_is_lost(dev))
++      return VK_ERROR_DEVICE_LOST;
++
+    if (vn_sync_feedback_pollable(&sem->feedback)) {
+       if (relax_state && vn_relax_warn(relax_state)) {
+          /* Emit a synchronous vkGetSemaphoreCounterValue to catch renderer
+@@ -592,10 +634,6 @@ vn_get_semaphore_counter_value(VkDevice dev_handle,
+           */
+          VkResult result = vn_call_vkGetSemaphoreCounterValue(
+             dev->primary_ring, dev_handle, sem_handle, out_value);
+-         if (result == VK_ERROR_DEVICE_LOST) {
+-            vn_log(dev->instance, "aborting on sfb device lost");
+-            abort();
+-         }
+          if (result != VK_SUCCESS)
+             return result;
+       }
+@@ -650,7 +688,7 @@ vn_GetSemaphoreCounterValue(VkDevice device,
+                             uint64_t *pValue)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-   if (p_atomic_read(&dev->portwyn_status_lost))
++   if (vn_device_is_lost(dev))
+       return vn_error(dev->instance, VK_ERROR_DEVICE_LOST);
+    VK_FROM_HANDLE(vn_semaphore, sem, semaphore);
+    struct vn_sync_payload *payload = sem->payload;
+@@ -797,7 +835,7 @@ vn_WaitSemaphores_lft_impl(VkDevice device,
+    VN_TRACE_FUNC();
+ 
+    VK_FROM_HANDLE(vn_device, dev, device);
+-   if (p_atomic_read(&dev->portwyn_status_lost))
++   if (vn_device_is_lost(dev))
+       return vn_error(dev->instance, VK_ERROR_DEVICE_LOST);
+ 
+    if (!pWaitInfo->semaphoreCount)
+@@ -846,7 +884,7 @@ vn_WaitSemaphores_lft_impl(VkDevice device,
+             .sync_values = sync_vals,
+             .sync_count = sync_count,
+          };
+-         result = vn_renderer_wait(dev->renderer, &wait);
++         result = vn_device_wait(dev, &wait);
+       }
+ 
+       STACK_ARRAY_FINISH(sync_vals);
+@@ -870,7 +908,7 @@ vn_WaitSemaphores_lft_impl(VkDevice device,
+             .sync_values = sem_sync_vals,
+             .sync_count = sem_sync_count,
+          };
+-         result = vn_renderer_wait(dev->renderer, &wait);
++         result = vn_device_wait(dev, &wait);
+          if (result != VK_SUCCESS)
+             break;
+       }
+@@ -1051,7 +1089,9 @@ vn_GetEventStatus(VkDevice device, VkEvent event)
+    struct vn_event *ev = vn_event_from_handle(event);
+    VkResult result;
+ 
+-   if (ev->feedback_slot)
++   if (vn_device_is_lost(dev))
++      result = VK_ERROR_DEVICE_LOST;
++   else if (ev->feedback_slot)
+       result = vn_feedback_get_status(ev->feedback_slot);
+    else
+       result = vn_call_vkGetEventStatus(dev->primary_ring, device, event);
+diff --git a/src/virtio/vulkan/vn_sync.h b/src/virtio/vulkan/vn_sync.h
+index 39d4462e8cbe..0ad86a9234f4 100644
+--- a/src/virtio/vulkan/vn_sync.h
++++ b/src/virtio/vulkan/vn_sync.h
+@@ -13,6 +13,8 @@
+ struct vn_device;
+ VkResult vn_portwyn_status_init(struct vn_device *dev);
+ void vn_portwyn_status_fini(struct vn_device *dev);
++/* The host reported a lost device, or the renderer is gone. */
++bool vn_device_is_lost(struct vn_device *dev);
+ VkResult vn_portwyn_status_probe(struct vn_device *dev);
+ 
+ enum vn_sync_type {
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+index 188555f6825b..8a5147e699c6 100644
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -946,6 +946,11 @@ vn_AcquireNextImage2KHR_lft_impl(VkDevice device,
+ 
+       if (result != VK_TIMEOUT && result != VK_NOT_READY)
+          break;
++      /* The images held by refused presents don't come back. */
++      if (vn_device_is_lost(dev)) {
++         result = VK_ERROR_DEVICE_LOST;
++         break;
++      }
+       if (timeout == 0)
+          break;
+ 

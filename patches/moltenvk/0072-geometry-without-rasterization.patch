@@ -1,0 +1,34 @@
+Keep vertex outputs for geometry shaders that only capture.
+
+With rasterization off, the vertex shader wrote nothing and Direct3D 10 stream
+output captured zeros. Also removes a debug print.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0071.
+Upstream: no report or fix found.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 677196d..f77922e 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -1354,7 +1354,6 @@ void CompilerMSL::build_implicit_builtins()
+ 		set_extended_decoration(var_id, SPIRVCrossDecorationResourceIndexPrimary,
+ 		                       msl_options.xfb_buffer_index);
+ 		xfb_buffer_id = var_id;
+-		printf("xfb_buffer_id = %u\n", var_id);
+ 
+ 		offset = ir.increase_bound_by(3);
+ 		uint32_t atomic_type_id = offset;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 69275c3..6402ac1 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1966,7 +1966,8 @@ bool MVKGraphicsPipeline::addVertexShaderToPipeline(MTLMeshRenderPipelineDescrip
+ 	shaderConfig.options.mslOptions.shader_output_buffer_index = implicit[MVKImplicitBuffer::Output];
+ 	shaderConfig.options.mslOptions.view_mask_buffer_index = implicit[MVKImplicitBuffer::ViewRange];
+ 	shaderConfig.options.mslOptions.capture_output_to_buffer = false;
+-	shaderConfig.options.mslOptions.disable_rasterization = !_isRasterizing;
++	// The geometry shader reads this stage's outputs, with or without rasterization.
++	shaderConfig.options.mslOptions.disable_rasterization = false;
+ 	shaderConfig.options.mslOptions.for_mesh_pipeline = true;
+ 	shaderConfig.options.mslOptions.msl_version = getPhysicalDevice()->getMetalFeatures()->mslVersion;
+ 	shaderConfig.options.shouldFlipVertexY = false;

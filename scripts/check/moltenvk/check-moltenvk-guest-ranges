@@ -1,0 +1,32 @@
+#!/bin/sh
+# Out-of-range arguments must not crash the driver, and valid ones must work.
+#   check-moltenvk-guest-ranges NEW_RESULT_DIR
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/../../.." && pwd)
+source_dir=${PORTWYN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/upstream/moltenvk-utm"}
+runtime_dir=${PORTWYN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+out=${1:?choose a new result directory}
+test ! -e "$out"
+mkdir -p "$out"
+probes=$project_dir/tools/tests/probes/moltenvk
+glslangValidator -V --quiet --target-env vulkan1.1 "$probes/moltenvk_guest_ranges.comp" -o "$out/ranges.spv"
+xcrun clang -std=c11 -Wall -Wextra -Werror -I"$source_dir/External/Vulkan-Headers/include" \
+    "$probes/moltenvk_guest_ranges.c" -L"$runtime_dir" -lMoltenVK -Wl,-rpath,"$runtime_dir" -o "$out/ranges"
+
+. "$project_dir/scripts/lib/metal-validation"
+unset DYLD_LIBRARY_PATH
+export MVK_CONFIG_LOG_LEVEL=1 DYLD_PRINT_LIBRARIES=1
+status=0
+for name in valid query-valid query-host-reset query-results query-commands texel-views \
+    descriptors push-constants set-index vertex-buffer set-after-fill; do
+    if run_both_validation_modes "$out/ranges" "$out/ranges.spv" "$name" >"$out/$name.log" 2>&1; then
+        result=PASS
+    else
+        result=FAIL
+        status=1
+    fi
+    printf '%s %s\n' "$result" "$name"
+    grep -Fq "$runtime_dir/libMoltenVK.dylib" "$out/$name.log" || status=1
+done
+exit "$status"

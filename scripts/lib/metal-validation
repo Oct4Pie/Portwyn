@@ -1,0 +1,12 @@
+# Sourced by the native checks. Metal validation changes timing and
+# synchronization, so a pass with it on says nothing about a run without it.
+
+# Runs the command without Metal validation, then with it. Fails if either does.
+run_both_validation_modes() {
+    validation_status=0
+    printf 'Metal validation: off\n'
+    /usr/bin/env -u MTL_DEBUG_LAYER -u MTL_SHADER_VALIDATION "$@" || validation_status=$?
+    printf 'Metal validation: on\n'
+    MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 "$@" || validation_status=$?
+    return "$validation_status"
+}

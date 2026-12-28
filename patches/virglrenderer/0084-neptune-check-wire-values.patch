@@ -1,0 +1,899 @@
+Subject: neptune: check what D3D11 and DXGI calls take from the wire
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0083.
+Upstream: from utmapp/virglrenderer c0d8007c0f and dd0652b13e by osy
+<osy@turing.llc>, reduced to the calls DXMT has and to checks that leave the
+wire format alone. The texture budget for CreateTexture2D1 and
+CreateTexture3D1 is ours.
+https://github.com/utmapp/virglrenderer/commit/c0d8007c0f
+https://github.com/utmapp/virglrenderer/commit/dd0652b13e
+
+- Refuse initial data and source pointers, which the wire cannot carry. The
+  decoder left them holding bytes of an earlier command.
+- Refuse a shader or private-data blob shorter than the length sent with it.
+- Encode no more of an output array than was allocated for it, and none
+  after a failure.
+
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_id3d11classinstance.h b/src/neptune/neptune-protocol/npt_protocol_host_id3d11classinstance.h
+index d956c06..011ab73 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_id3d11classinstance.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_id3d11classinstance.h
+@@ -282,6 +282,9 @@ struct npt_command_ID3D11ClassInstance_GetInstanceName {
+     void *_self;
+     CHAR * pInstanceName;
+     SIZE_T * pBufferLength;
++    /* Elements allocated for pInstanceName at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_pInstanceName;
+ };
+ 
+ static inline void
+@@ -307,6 +310,7 @@ npt_decode_ID3D11ClassInstance_GetInstanceName_args_temp(struct npt_cs_decoder *
+     } else {
+         args->pInstanceName = NULL;
+     }
++    args->_cap_pInstanceName = args->pInstanceName ? (uint64_t)(*args->pBufferLength) : 0;
+ 
+ }
+ 
+@@ -325,9 +329,10 @@ npt_encode_ID3D11ClassInstance_GetInstanceName_reply(struct npt_cs_encoder *enc,
+         .cmd_return = 0,
+     };
+     npt_cs_encoder_write(enc, sizeof(_reply), &_reply, sizeof(_reply));
++    const uint64_t _n_pInstanceName = MIN2((uint64_t)(*args->pBufferLength), args->_cap_pInstanceName);
+     if (args->pInstanceName) {
+-        npt_encode_array_count(enc, *args->pBufferLength);
+-        npt_encode_CHAR_array(enc, args->pInstanceName, *args->pBufferLength);
++        npt_encode_array_count(enc, _n_pInstanceName);
++        npt_encode_CHAR_array(enc, args->pInstanceName, _n_pInstanceName);
+     } else {
+         npt_encode_array_count(enc, 0);
+     }
+@@ -425,6 +430,9 @@ struct npt_command_ID3D11ClassInstance_GetTypeName {
+     void *_self;
+     CHAR * pTypeName;
+     SIZE_T * pBufferLength;
++    /* Elements allocated for pTypeName at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_pTypeName;
+ };
+ 
+ static inline void
+@@ -450,6 +458,7 @@ npt_decode_ID3D11ClassInstance_GetTypeName_args_temp(struct npt_cs_decoder *dec,
+     } else {
+         args->pTypeName = NULL;
+     }
++    args->_cap_pTypeName = args->pTypeName ? (uint64_t)(*args->pBufferLength) : 0;
+ 
+ }
+ 
+@@ -468,9 +477,10 @@ npt_encode_ID3D11ClassInstance_GetTypeName_reply(struct npt_cs_encoder *enc,
+         .cmd_return = 0,
+     };
+     npt_cs_encoder_write(enc, sizeof(_reply), &_reply, sizeof(_reply));
++    const uint64_t _n_pTypeName = MIN2((uint64_t)(*args->pBufferLength), args->_cap_pTypeName);
+     if (args->pTypeName) {
+-        npt_encode_array_count(enc, *args->pBufferLength);
+-        npt_encode_CHAR_array(enc, args->pTypeName, *args->pBufferLength);
++        npt_encode_array_count(enc, _n_pTypeName);
++        npt_encode_CHAR_array(enc, args->pTypeName, _n_pTypeName);
+     } else {
+         npt_encode_array_count(enc, 0);
+     }
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_id3d11device.h b/src/neptune/neptune-protocol/npt_protocol_host_id3d11device.h
+index 2b17b32..d117ea2 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_id3d11device.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_id3d11device.h
+@@ -1316,8 +1316,10 @@ npt_decode_ID3D11Device_CreateInputLayout_args_temp(struct npt_cs_decoder *dec,
+         args->pInputElementDescs = NULL;
+     }
+     npt_decode_UINT(dec, &args->NumElements);
++    uint64_t _cnt_pShaderBytecodeWithInputSignature = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pShaderBytecodeWithInputSignature = _blob_size;
+         if (_blob_size) {
+             args->pShaderBytecodeWithInputSignature = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pShaderBytecodeWithInputSignature) return;
+@@ -1340,6 +1342,11 @@ npt_decode_ID3D11Device_CreateInputLayout_args_temp(struct npt_cs_decoder *dec,
+         npt_cs_decoder_set_fatal(dec);
+         return;
+     }
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pShaderBytecodeWithInputSignature && _cnt_pShaderBytecodeWithInputSignature < (uint64_t)(args->BytecodeLength)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+@@ -1475,8 +1482,10 @@ npt_decode_ID3D11Device_CreateVertexShader_args_temp(struct npt_cs_decoder *dec,
+                                                      struct npt_command_ID3D11Device_CreateVertexShader *args)
+ {
+     /* Decode input parameters from the wire */
++    uint64_t _cnt_pShaderBytecode = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pShaderBytecode = _blob_size;
+         if (_blob_size) {
+             args->pShaderBytecode = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pShaderBytecode) return;
+@@ -1499,6 +1508,11 @@ npt_decode_ID3D11Device_CreateVertexShader_args_temp(struct npt_cs_decoder *dec,
+         if (!args->ppVertexShader) return;
+         *args->ppVertexShader = NULL;
+     }
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pShaderBytecode && _cnt_pShaderBytecode < (uint64_t)(args->BytecodeLength)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+@@ -1634,8 +1648,10 @@ npt_decode_ID3D11Device_CreateGeometryShader_args_temp(struct npt_cs_decoder *de
+                                                        struct npt_command_ID3D11Device_CreateGeometryShader *args)
+ {
+     /* Decode input parameters from the wire */
++    uint64_t _cnt_pShaderBytecode = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pShaderBytecode = _blob_size;
+         if (_blob_size) {
+             args->pShaderBytecode = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pShaderBytecode) return;
+@@ -1658,6 +1674,11 @@ npt_decode_ID3D11Device_CreateGeometryShader_args_temp(struct npt_cs_decoder *de
+         if (!args->ppGeometryShader) return;
+         *args->ppGeometryShader = NULL;
+     }
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pShaderBytecode && _cnt_pShaderBytecode < (uint64_t)(args->BytecodeLength)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+@@ -1798,8 +1819,10 @@ npt_decode_ID3D11Device_CreateGeometryShaderWithStreamOutput_args_temp(struct np
+                                                                        struct npt_command_ID3D11Device_CreateGeometryShaderWithStreamOutput *args)
+ {
+     /* Decode input parameters from the wire */
++    uint64_t _cnt_pShaderBytecode = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pShaderBytecode = _blob_size;
+         if (_blob_size) {
+             args->pShaderBytecode = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pShaderBytecode) return;
+@@ -1855,6 +1878,11 @@ npt_decode_ID3D11Device_CreateGeometryShaderWithStreamOutput_args_temp(struct np
+         npt_cs_decoder_set_fatal(dec);
+         return;
+     }
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pShaderBytecode && _cnt_pShaderBytecode < (uint64_t)(args->BytecodeLength)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+@@ -1995,8 +2023,10 @@ npt_decode_ID3D11Device_CreatePixelShader_args_temp(struct npt_cs_decoder *dec,
+                                                     struct npt_command_ID3D11Device_CreatePixelShader *args)
+ {
+     /* Decode input parameters from the wire */
++    uint64_t _cnt_pShaderBytecode = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pShaderBytecode = _blob_size;
+         if (_blob_size) {
+             args->pShaderBytecode = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pShaderBytecode) return;
+@@ -2019,6 +2049,11 @@ npt_decode_ID3D11Device_CreatePixelShader_args_temp(struct npt_cs_decoder *dec,
+         if (!args->ppPixelShader) return;
+         *args->ppPixelShader = NULL;
+     }
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pShaderBytecode && _cnt_pShaderBytecode < (uint64_t)(args->BytecodeLength)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+@@ -2154,8 +2189,10 @@ npt_decode_ID3D11Device_CreateHullShader_args_temp(struct npt_cs_decoder *dec,
+                                                    struct npt_command_ID3D11Device_CreateHullShader *args)
+ {
+     /* Decode input parameters from the wire */
++    uint64_t _cnt_pShaderBytecode = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pShaderBytecode = _blob_size;
+         if (_blob_size) {
+             args->pShaderBytecode = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pShaderBytecode) return;
+@@ -2178,6 +2215,11 @@ npt_decode_ID3D11Device_CreateHullShader_args_temp(struct npt_cs_decoder *dec,
+         if (!args->ppHullShader) return;
+         *args->ppHullShader = NULL;
+     }
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pShaderBytecode && _cnt_pShaderBytecode < (uint64_t)(args->BytecodeLength)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+@@ -2313,8 +2355,10 @@ npt_decode_ID3D11Device_CreateDomainShader_args_temp(struct npt_cs_decoder *dec,
+                                                      struct npt_command_ID3D11Device_CreateDomainShader *args)
+ {
+     /* Decode input parameters from the wire */
++    uint64_t _cnt_pShaderBytecode = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pShaderBytecode = _blob_size;
+         if (_blob_size) {
+             args->pShaderBytecode = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pShaderBytecode) return;
+@@ -2337,6 +2381,11 @@ npt_decode_ID3D11Device_CreateDomainShader_args_temp(struct npt_cs_decoder *dec,
+         if (!args->ppDomainShader) return;
+         *args->ppDomainShader = NULL;
+     }
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pShaderBytecode && _cnt_pShaderBytecode < (uint64_t)(args->BytecodeLength)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+@@ -2472,8 +2521,10 @@ npt_decode_ID3D11Device_CreateComputeShader_args_temp(struct npt_cs_decoder *dec
+                                                       struct npt_command_ID3D11Device_CreateComputeShader *args)
+ {
+     /* Decode input parameters from the wire */
++    uint64_t _cnt_pShaderBytecode = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pShaderBytecode = _blob_size;
+         if (_blob_size) {
+             args->pShaderBytecode = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pShaderBytecode) return;
+@@ -2496,6 +2547,11 @@ npt_decode_ID3D11Device_CreateComputeShader_args_temp(struct npt_cs_decoder *dec
+         if (!args->ppComputeShader) return;
+         *args->ppComputeShader = NULL;
+     }
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pShaderBytecode && _cnt_pShaderBytecode < (uint64_t)(args->BytecodeLength)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+@@ -4460,6 +4516,15 @@ struct npt_command_ID3D11Device_CheckCounter {
+     UINT * pUnitsLength;
+     CHAR * szDescription;
+     UINT * pDescriptionLength;
++    /* Elements allocated for szName at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_szName;
++    /* Elements allocated for szUnits at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_szUnits;
++    /* Elements allocated for szDescription at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_szDescription;
+     HRESULT ret;
+ };
+ 
+@@ -4518,6 +4583,7 @@ npt_decode_ID3D11Device_CheckCounter_args_temp(struct npt_cs_decoder *dec,
+     } else {
+         args->szName = NULL;
+     }
++    args->_cap_szName = args->szName ? (uint64_t)((args->pNameLength ? *args->pNameLength : 0)) : 0;
+ 
+     if ((args->pUnitsLength ? *args->pUnitsLength : 0)) {
+         args->szUnits = npt_cs_decoder_alloc_temp_array(dec, sizeof(CHAR), (args->pUnitsLength ? *args->pUnitsLength : 0));
+@@ -4526,6 +4592,7 @@ npt_decode_ID3D11Device_CheckCounter_args_temp(struct npt_cs_decoder *dec,
+     } else {
+         args->szUnits = NULL;
+     }
++    args->_cap_szUnits = args->szUnits ? (uint64_t)((args->pUnitsLength ? *args->pUnitsLength : 0)) : 0;
+ 
+     if ((args->pDescriptionLength ? *args->pDescriptionLength : 0)) {
+         args->szDescription = npt_cs_decoder_alloc_temp_array(dec, sizeof(CHAR), (args->pDescriptionLength ? *args->pDescriptionLength : 0));
+@@ -4534,6 +4601,7 @@ npt_decode_ID3D11Device_CheckCounter_args_temp(struct npt_cs_decoder *dec,
+     } else {
+         args->szDescription = NULL;
+     }
++    args->_cap_szDescription = args->szDescription ? (uint64_t)((args->pDescriptionLength ? *args->pDescriptionLength : 0)) : 0;
+ 
+ }
+ 
+@@ -4556,25 +4624,28 @@ npt_encode_ID3D11Device_CheckCounter_reply(struct npt_cs_encoder *enc,
+         npt_encode_D3D11_COUNTER_TYPE(enc, args->pType);
+     if (npt_encode_simple_pointer(enc, args->pActiveCounters))
+         npt_encode_UINT(enc, args->pActiveCounters);
++    const uint64_t _n_szName = (HRESULT)args->ret < 0 ? 0 : MIN2((uint64_t)((args->pNameLength ? *args->pNameLength : 0)), args->_cap_szName);
+     if (args->szName) {
+-        npt_encode_array_count(enc, (args->pNameLength ? *args->pNameLength : 0));
+-        npt_encode_CHAR_array(enc, args->szName, (args->pNameLength ? *args->pNameLength : 0));
++        npt_encode_array_count(enc, _n_szName);
++        npt_encode_CHAR_array(enc, args->szName, _n_szName);
+     } else {
+         npt_encode_array_count(enc, 0);
+     }
+     if (npt_encode_simple_pointer(enc, args->pNameLength))
+         npt_encode_UINT(enc, args->pNameLength);
++    const uint64_t _n_szUnits = (HRESULT)args->ret < 0 ? 0 : MIN2((uint64_t)((args->pUnitsLength ? *args->pUnitsLength : 0)), args->_cap_szUnits);
+     if (args->szUnits) {
+-        npt_encode_array_count(enc, (args->pUnitsLength ? *args->pUnitsLength : 0));
+-        npt_encode_CHAR_array(enc, args->szUnits, (args->pUnitsLength ? *args->pUnitsLength : 0));
++        npt_encode_array_count(enc, _n_szUnits);
++        npt_encode_CHAR_array(enc, args->szUnits, _n_szUnits);
+     } else {
+         npt_encode_array_count(enc, 0);
+     }
+     if (npt_encode_simple_pointer(enc, args->pUnitsLength))
+         npt_encode_UINT(enc, args->pUnitsLength);
++    const uint64_t _n_szDescription = (HRESULT)args->ret < 0 ? 0 : MIN2((uint64_t)((args->pDescriptionLength ? *args->pDescriptionLength : 0)), args->_cap_szDescription);
+     if (args->szDescription) {
+-        npt_encode_array_count(enc, (args->pDescriptionLength ? *args->pDescriptionLength : 0));
+-        npt_encode_CHAR_array(enc, args->szDescription, (args->pDescriptionLength ? *args->pDescriptionLength : 0));
++        npt_encode_array_count(enc, _n_szDescription);
++        npt_encode_CHAR_array(enc, args->szDescription, _n_szDescription);
+     } else {
+         npt_encode_array_count(enc, 0);
+     }
+@@ -4810,6 +4881,9 @@ struct npt_command_ID3D11Device_GetPrivateData {
+     const GUID * guid;
+     UINT * pDataSize;
+     void * pData;
++    /* Elements allocated for pData at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_pData;
+     HRESULT ret;
+ };
+ 
+@@ -4847,6 +4921,7 @@ npt_decode_ID3D11Device_GetPrivateData_args_temp(struct npt_cs_decoder *dec,
+     } else {
+         args->pData = NULL;
+     }
++    args->_cap_pData = args->pData ? (uint64_t)(*args->pDataSize) : 0;
+ }
+ 
+ static inline void
+@@ -4866,9 +4941,10 @@ npt_encode_ID3D11Device_GetPrivateData_reply(struct npt_cs_encoder *enc,
+     npt_cs_encoder_write(enc, sizeof(_reply), &_reply, sizeof(_reply));
+     if (npt_encode_simple_pointer(enc, args->pDataSize))
+         npt_encode_UINT(enc, args->pDataSize);
++    const uint64_t _n_pData = (HRESULT)args->ret < 0 ? 0 : MIN2((uint64_t)(*args->pDataSize), args->_cap_pData);
+     if (args->pData) {
+-        npt_encode_array_count(enc, *args->pDataSize);
+-        npt_encode_blob_array(enc, args->pData, *args->pDataSize);
++        npt_encode_array_count(enc, _n_pData);
++        npt_encode_blob_array(enc, args->pData, _n_pData);
+     } else {
+         npt_encode_array_count(enc, 0);
+     }
+@@ -4983,8 +5059,10 @@ npt_decode_ID3D11Device_SetPrivateData_args_temp(struct npt_cs_decoder *dec,
+         return;
+     }
+     npt_decode_UINT(dec, &args->DataSize);
++    uint64_t _cnt_pData = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pData = _blob_size;
+         if (_blob_size) {
+             args->pData = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pData) return;
+@@ -4993,6 +5071,11 @@ npt_decode_ID3D11Device_SetPrivateData_args_temp(struct npt_cs_decoder *dec,
+             args->pData = NULL;
+         }
+     }
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pData && _cnt_pData < (uint64_t)(args->DataSize)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+@@ -7305,6 +7388,9 @@ struct npt_command_ID3D11Device2_GetResourceTiling {
+     UINT * pNumSubresourceTilings;
+     UINT FirstSubresourceTilingToGet;
+     D3D11_SUBRESOURCE_TILING * pSubresourceTilingsForNonPackedMips;
++    /* Elements allocated for pSubresourceTilingsForNonPackedMips at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_pSubresourceTilingsForNonPackedMips;
+ };
+ 
+ static inline void
+@@ -7349,6 +7435,7 @@ npt_decode_ID3D11Device2_GetResourceTiling_args_temp(struct npt_cs_decoder *dec,
+     } else {
+         args->pSubresourceTilingsForNonPackedMips = NULL;
+     }
++    args->_cap_pSubresourceTilingsForNonPackedMips = args->pSubresourceTilingsForNonPackedMips ? (uint64_t)((args->pNumSubresourceTilings ? *args->pNumSubresourceTilings : 0)) : 0;
+ }
+ 
+ static inline void
+@@ -7375,9 +7462,10 @@ npt_encode_ID3D11Device2_GetResourceTiling_reply(struct npt_cs_encoder *enc,
+         npt_encode_D3D11_TILE_SHAPE(enc, args->pStandardTileShapeForNonPackedMips);
+     if (npt_encode_simple_pointer(enc, args->pNumSubresourceTilings))
+         npt_encode_UINT(enc, args->pNumSubresourceTilings);
++    const uint64_t _n_pSubresourceTilingsForNonPackedMips = MIN2((uint64_t)((args->pNumSubresourceTilings ? *args->pNumSubresourceTilings : 0)), args->_cap_pSubresourceTilingsForNonPackedMips);
+     if (args->pSubresourceTilingsForNonPackedMips) {
+-        npt_encode_array_count(enc, (args->pNumSubresourceTilings ? *args->pNumSubresourceTilings : 0));
+-        for (uint32_t _i = 0; _i < (uint32_t)((args->pNumSubresourceTilings ? *args->pNumSubresourceTilings : 0)); _i++)
++        npt_encode_array_count(enc, _n_pSubresourceTilingsForNonPackedMips);
++        for (uint32_t _i = 0; _i < (uint32_t)(_n_pSubresourceTilingsForNonPackedMips); _i++)
+             npt_encode_D3D11_SUBRESOURCE_TILING(enc, &args->pSubresourceTilingsForNonPackedMips[_i]);
+     } else {
+         npt_encode_array_count(enc, 0);
+@@ -8987,10 +9075,9 @@ npt_decode_ID3D11Device3_WriteToSubresource_args_temp(struct npt_cs_decoder *dec
+     } else {
+         args->pDstBox = NULL;
+     }
+-    /* ERROR: pSrcData (void) is not serializable */
++    /* pSrcData (void) is not serializable */
++    npt_cs_decoder_set_fatal(dec);
+     return;
+-    npt_decode_UINT(dec, &args->SrcRowPitch);
+-    npt_decode_UINT(dec, &args->SrcDepthPitch);
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicechild.h b/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicechild.h
+index 45063c3..73d32ba 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicechild.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicechild.h
+@@ -161,6 +161,9 @@ struct npt_command_ID3D11DeviceChild_GetPrivateData {
+     const GUID * guid;
+     UINT * pDataSize;
+     void * pData;
++    /* Elements allocated for pData at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_pData;
+     HRESULT ret;
+ };
+ 
+@@ -198,6 +201,7 @@ npt_decode_ID3D11DeviceChild_GetPrivateData_args_temp(struct npt_cs_decoder *dec
+     } else {
+         args->pData = NULL;
+     }
++    args->_cap_pData = args->pData ? (uint64_t)(*args->pDataSize) : 0;
+ }
+ 
+ static inline void
+@@ -217,9 +221,10 @@ npt_encode_ID3D11DeviceChild_GetPrivateData_reply(struct npt_cs_encoder *enc,
+     npt_cs_encoder_write(enc, sizeof(_reply), &_reply, sizeof(_reply));
+     if (npt_encode_simple_pointer(enc, args->pDataSize))
+         npt_encode_UINT(enc, args->pDataSize);
++    const uint64_t _n_pData = (HRESULT)args->ret < 0 ? 0 : MIN2((uint64_t)(*args->pDataSize), args->_cap_pData);
+     if (args->pData) {
+-        npt_encode_array_count(enc, *args->pDataSize);
+-        npt_encode_blob_array(enc, args->pData, *args->pDataSize);
++        npt_encode_array_count(enc, _n_pData);
++        npt_encode_blob_array(enc, args->pData, _n_pData);
+     } else {
+         npt_encode_array_count(enc, 0);
+     }
+@@ -334,8 +339,10 @@ npt_decode_ID3D11DeviceChild_SetPrivateData_args_temp(struct npt_cs_decoder *dec
+         return;
+     }
+     npt_decode_UINT(dec, &args->DataSize);
++    uint64_t _cnt_pData = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pData = _blob_size;
+         if (_blob_size) {
+             args->pData = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pData) return;
+@@ -344,6 +351,11 @@ npt_decode_ID3D11DeviceChild_SetPrivateData_args_temp(struct npt_cs_decoder *dec
+             args->pData = NULL;
+         }
+     }
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pData && _cnt_pData < (uint64_t)(args->DataSize)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicecontext.h b/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicecontext.h
+index cf616fb..e7dd499 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicecontext.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicecontext.h
+@@ -5702,10 +5702,9 @@ npt_decode_ID3D11DeviceContext_UpdateSubresource_args_temp(struct npt_cs_decoder
+     } else {
+         args->pDstBox = NULL;
+     }
+-    /* ERROR: pSrcData (void) is not serializable */
++    /* pSrcData (void) is not serializable */
++    npt_cs_decoder_set_fatal(dec);
+     return;
+-    npt_decode_UINT(dec, &args->SrcRowPitch);
+-    npt_decode_UINT(dec, &args->SrcDepthPitch);
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+@@ -12560,6 +12559,9 @@ struct npt_command_ID3D11DeviceContext_RSGetViewports {
+     void *_self;
+     UINT * pNumViewports;
+     D3D11_VIEWPORT * pViewports;
++    /* Elements allocated for pViewports at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_pViewports;
+ };
+ 
+ static inline void
+@@ -12586,6 +12588,7 @@ npt_decode_ID3D11DeviceContext_RSGetViewports_args_temp(struct npt_cs_decoder *d
+     } else {
+         args->pViewports = NULL;
+     }
++    args->_cap_pViewports = args->pViewports ? (uint64_t)(*args->pNumViewports) : 0;
+ }
+ 
+ static inline void
+@@ -12605,9 +12608,10 @@ npt_encode_ID3D11DeviceContext_RSGetViewports_reply(struct npt_cs_encoder *enc,
+     npt_cs_encoder_write(enc, sizeof(_reply), &_reply, sizeof(_reply));
+     if (npt_encode_simple_pointer(enc, args->pNumViewports))
+         npt_encode_UINT(enc, args->pNumViewports);
++    const uint64_t _n_pViewports = MIN2((uint64_t)(*args->pNumViewports), args->_cap_pViewports);
+     if (args->pViewports) {
+-        npt_encode_array_count(enc, *args->pNumViewports);
+-        for (uint32_t _i = 0; _i < (uint32_t)(*args->pNumViewports); _i++)
++        npt_encode_array_count(enc, _n_pViewports);
++        for (uint32_t _i = 0; _i < (uint32_t)(_n_pViewports); _i++)
+             npt_encode_D3D11_VIEWPORT(enc, &args->pViewports[_i]);
+     } else {
+         npt_encode_array_count(enc, 0);
+@@ -12704,6 +12708,9 @@ struct npt_command_ID3D11DeviceContext_RSGetScissorRects {
+     void *_self;
+     UINT * pNumRects;
+     D3D11_RECT * pRects;
++    /* Elements allocated for pRects at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_pRects;
+ };
+ 
+ static inline void
+@@ -12730,6 +12737,7 @@ npt_decode_ID3D11DeviceContext_RSGetScissorRects_args_temp(struct npt_cs_decoder
+     } else {
+         args->pRects = NULL;
+     }
++    args->_cap_pRects = args->pRects ? (uint64_t)(*args->pNumRects) : 0;
+ }
+ 
+ static inline void
+@@ -12749,9 +12757,10 @@ npt_encode_ID3D11DeviceContext_RSGetScissorRects_reply(struct npt_cs_encoder *en
+     npt_cs_encoder_write(enc, sizeof(_reply), &_reply, sizeof(_reply));
+     if (npt_encode_simple_pointer(enc, args->pNumRects))
+         npt_encode_UINT(enc, args->pNumRects);
++    const uint64_t _n_pRects = MIN2((uint64_t)(*args->pNumRects), args->_cap_pRects);
+     if (args->pRects) {
+-        npt_encode_array_count(enc, *args->pNumRects);
+-        for (uint32_t _i = 0; _i < (uint32_t)(*args->pNumRects); _i++)
++        npt_encode_array_count(enc, _n_pRects);
++        for (uint32_t _i = 0; _i < (uint32_t)(_n_pRects); _i++)
+             npt_encode_D3D11_RECT(enc, &args->pRects[_i]);
+     } else {
+         npt_encode_array_count(enc, 0);
+@@ -15631,11 +15640,9 @@ npt_decode_ID3D11DeviceContext1_UpdateSubresource1_args_temp(struct npt_cs_decod
+     } else {
+         args->pDstBox = NULL;
+     }
+-    /* ERROR: pSrcData (void) is not serializable */
++    /* pSrcData (void) is not serializable */
++    npt_cs_decoder_set_fatal(dec);
+     return;
+-    npt_decode_UINT(dec, &args->SrcRowPitch);
+-    npt_decode_UINT(dec, &args->SrcDepthPitch);
+-    npt_decode_UINT(dec, &args->CopyFlags);
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+@@ -19151,9 +19158,9 @@ npt_decode_ID3D11DeviceContext2_UpdateTiles_args_temp(struct npt_cs_decoder *dec
+         npt_cs_decoder_set_fatal(dec); /* non-optional pointer is NULL */
+         return;
+     }
+-    /* ERROR: pSourceTileData (void) is not serializable */
++    /* pSourceTileData (void) is not serializable */
++    npt_cs_decoder_set_fatal(dec);
+     return;
+-    npt_decode_UINT(dec, &args->Flags);
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_idxgifactory.h b/src/neptune/neptune-protocol/npt_protocol_host_idxgifactory.h
+index 71e532d..dc1078a 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_idxgifactory.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_idxgifactory.h
+@@ -2921,8 +2921,10 @@ npt_decode_IDXGIFactory5_CheckFeatureSupport_args_temp(struct npt_cs_decoder *de
+ {
+     /* Decode input parameters from the wire */
+     npt_decode_DXGI_FEATURE(dec, &args->Feature);
++    uint64_t _cnt_pFeatureSupportData = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pFeatureSupportData = _blob_size;
+         if (_blob_size) {
+             args->pFeatureSupportData = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pFeatureSupportData) return;
+@@ -2932,6 +2934,11 @@ npt_decode_IDXGIFactory5_CheckFeatureSupport_args_temp(struct npt_cs_decoder *de
+         }
+     }
+     npt_decode_UINT(dec, &args->FeatureSupportDataSize);
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pFeatureSupportData && _cnt_pFeatureSupportData < (uint64_t)(args->FeatureSupportDataSize)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_idxgiobject.h b/src/neptune/neptune-protocol/npt_protocol_host_idxgiobject.h
+index fd63126..03b2fca 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_idxgiobject.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_idxgiobject.h
+@@ -44,8 +44,10 @@ npt_decode_IDXGIObject_SetPrivateData_args_temp(struct npt_cs_decoder *dec,
+         return;
+     }
+     npt_decode_UINT(dec, &args->DataSize);
++    uint64_t _cnt_pData = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pData = _blob_size;
+         if (_blob_size) {
+             args->pData = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pData) return;
+@@ -54,6 +56,11 @@ npt_decode_IDXGIObject_SetPrivateData_args_temp(struct npt_cs_decoder *dec,
+             args->pData = NULL;
+         }
+     }
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pData && _cnt_pData < (uint64_t)(args->DataSize)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+@@ -303,6 +310,9 @@ struct npt_command_IDXGIObject_GetPrivateData {
+     const GUID * Name;
+     UINT * pDataSize;
+     void * pData;
++    /* Elements allocated for pData at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_pData;
+     HRESULT ret;
+ };
+ 
+@@ -340,6 +350,7 @@ npt_decode_IDXGIObject_GetPrivateData_args_temp(struct npt_cs_decoder *dec,
+     } else {
+         args->pData = NULL;
+     }
++    args->_cap_pData = args->pData ? (uint64_t)(*args->pDataSize) : 0;
+ }
+ 
+ static inline void
+@@ -359,9 +370,10 @@ npt_encode_IDXGIObject_GetPrivateData_reply(struct npt_cs_encoder *enc,
+     npt_cs_encoder_write(enc, sizeof(_reply), &_reply, sizeof(_reply));
+     if (npt_encode_simple_pointer(enc, args->pDataSize))
+         npt_encode_UINT(enc, args->pDataSize);
++    const uint64_t _n_pData = (HRESULT)args->ret < 0 ? 0 : MIN2((uint64_t)(*args->pDataSize), args->_cap_pData);
+     if (args->pData) {
+-        npt_encode_array_count(enc, *args->pDataSize);
+-        npt_encode_blob_array(enc, args->pData, *args->pDataSize);
++        npt_encode_array_count(enc, _n_pData);
++        npt_encode_blob_array(enc, args->pData, _n_pData);
+     } else {
+         npt_encode_array_count(enc, 0);
+     }
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_idxgioutput.h b/src/neptune/neptune-protocol/npt_protocol_host_idxgioutput.h
+index c538d8b..7ac8502 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_idxgioutput.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_idxgioutput.h
+@@ -150,6 +150,9 @@ struct npt_command_IDXGIOutput_GetDisplayModeList {
+     UINT Flags;
+     UINT * pNumModes;
+     DXGI_MODE_DESC * pDesc;
++    /* Elements allocated for pDesc at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_pDesc;
+     HRESULT ret;
+ };
+ 
+@@ -181,6 +184,7 @@ npt_decode_IDXGIOutput_GetDisplayModeList_args_temp(struct npt_cs_decoder *dec,
+     } else {
+         args->pDesc = NULL;
+     }
++    args->_cap_pDesc = args->pDesc ? (uint64_t)(*args->pNumModes) : 0;
+ }
+ 
+ static inline void
+@@ -204,9 +208,10 @@ npt_encode_IDXGIOutput_GetDisplayModeList_reply(struct npt_cs_encoder *enc,
+      * failure the host may have written the required count but left the
+      * array contents unpopulated, so only encode elements on success. */
+     if ((HRESULT)args->ret >= 0) {
++        const uint64_t _n_pDesc = (HRESULT)args->ret < 0 ? 0 : MIN2((uint64_t)(*args->pNumModes), args->_cap_pDesc);
+         if (args->pDesc) {
+-        npt_encode_array_count(enc, *args->pNumModes);
+-        for (uint32_t _i = 0; _i < (uint32_t)(*args->pNumModes); _i++)
++        npt_encode_array_count(enc, _n_pDesc);
++        for (uint32_t _i = 0; _i < (uint32_t)(_n_pDesc); _i++)
+             npt_encode_DXGI_MODE_DESC(enc, &args->pDesc[_i]);
+     } else {
+         npt_encode_array_count(enc, 0);
+@@ -1552,6 +1557,9 @@ struct npt_command_IDXGIOutput1_GetDisplayModeList1 {
+     UINT Flags;
+     UINT * pNumModes;
+     DXGI_MODE_DESC1 * pDesc;
++    /* Elements allocated for pDesc at decode; the reply never
++     * encodes more, whatever count the callee wrote back. */
++    uint64_t _cap_pDesc;
+     HRESULT ret;
+ };
+ 
+@@ -1583,6 +1591,7 @@ npt_decode_IDXGIOutput1_GetDisplayModeList1_args_temp(struct npt_cs_decoder *dec
+     } else {
+         args->pDesc = NULL;
+     }
++    args->_cap_pDesc = args->pDesc ? (uint64_t)(*args->pNumModes) : 0;
+ }
+ 
+ static inline void
+@@ -1606,9 +1615,10 @@ npt_encode_IDXGIOutput1_GetDisplayModeList1_reply(struct npt_cs_encoder *enc,
+      * failure the host may have written the required count but left the
+      * array contents unpopulated, so only encode elements on success. */
+     if ((HRESULT)args->ret >= 0) {
++        const uint64_t _n_pDesc = (HRESULT)args->ret < 0 ? 0 : MIN2((uint64_t)(*args->pNumModes), args->_cap_pDesc);
+         if (args->pDesc) {
+-        npt_encode_array_count(enc, *args->pNumModes);
+-        for (uint32_t _i = 0; _i < (uint32_t)(*args->pNumModes); _i++)
++        npt_encode_array_count(enc, _n_pDesc);
++        for (uint32_t _i = 0; _i < (uint32_t)(_n_pDesc); _i++)
+             npt_encode_DXGI_MODE_DESC1(enc, &args->pDesc[_i]);
+     } else {
+         npt_encode_array_count(enc, 0);
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_idxgiswapchain.h b/src/neptune/neptune-protocol/npt_protocol_host_idxgiswapchain.h
+index 7c3f0ab..738f971 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_idxgiswapchain.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_idxgiswapchain.h
+@@ -4130,8 +4130,10 @@ npt_decode_IDXGISwapChain4_SetHDRMetaData_args_temp(struct npt_cs_decoder *dec,
+     /* Decode input parameters from the wire */
+     npt_decode_DXGI_HDR_METADATA_TYPE(dec, &args->Type);
+     npt_decode_UINT(dec, &args->Size);
++    uint64_t _cnt_pMetaData = 0;
+     {
+         const uint64_t _blob_size = npt_decode_array_count_unchecked(dec);
++        _cnt_pMetaData = _blob_size;
+         if (_blob_size) {
+             args->pMetaData = npt_cs_decoder_alloc_temp(dec, _blob_size);
+             if (!args->pMetaData) return;
+@@ -4140,6 +4142,11 @@ npt_decode_IDXGISwapChain4_SetHDRMetaData_args_temp(struct npt_cs_decoder *dec,
+             args->pMetaData = NULL;
+         }
+     }
++    /* A blob must carry every byte the callee will read. */
++    if (_cnt_pMetaData && _cnt_pMetaData < (uint64_t)(args->Size)) {
++        npt_cs_decoder_set_fatal(dec);
++        return;
++    }
+     /* Allocate temp storage for output-only parameters */
+ 
+ 
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_structs.h b/src/neptune/neptune-protocol/npt_protocol_host_structs.h
+index 0158b5a..76e4ddf 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_structs.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_structs.h
+@@ -3682,10 +3682,9 @@ npt_encode_D3D11_SUBRESOURCE_DATA(struct npt_cs_encoder *enc, const D3D11_SUBRES
+ static inline void
+ npt_decode_D3D11_SUBRESOURCE_DATA(struct npt_cs_decoder *dec, D3D11_SUBRESOURCE_DATA *val)
+ {
+-    /* ERROR: pSysMem (void) is not serializable */
++    /* pSysMem (void) is not serializable */
++    npt_cs_decoder_set_fatal(dec);
+     return;
+-    npt_decode_UINT(dec, &val->SysMemPitch);
+-    npt_decode_UINT(dec, &val->SysMemSlicePitch);
+ }
+ 
+ /* D3D11_MAPPED_SUBRESOURCE (struct) */
+@@ -3713,10 +3712,9 @@ npt_encode_D3D11_MAPPED_SUBRESOURCE(struct npt_cs_encoder *enc, const D3D11_MAPP
+ static inline void
+ npt_decode_D3D11_MAPPED_SUBRESOURCE(struct npt_cs_decoder *dec, D3D11_MAPPED_SUBRESOURCE *val)
+ {
+-    /* ERROR: pData (void) is not serializable */
++    /* pData (void) is not serializable */
++    npt_cs_decoder_set_fatal(dec);
+     return;
+-    npt_decode_UINT(dec, &val->RowPitch);
+-    npt_decode_UINT(dec, &val->DepthPitch);
+ }
+ 
+ /* D3D11_BUFFER_DESC (struct) */
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index 71e593e..994ec29 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -113,6 +113,7 @@ npt_context_init_dispatch(struct npt_context *ctx)
+    d->idxgiresource1_dispatch_overrides = &npt_idxgiresource1_overrides;
+    d->id3d11device_dispatch_overrides = &npt_id3d11device_overrides;
+    d->id3d11device1_dispatch_overrides = &npt_id3d11device1_overrides;
++   d->id3d11device3_dispatch_overrides = &npt_id3d11device3_overrides;
+    d->id3d11device5_dispatch_overrides = &npt_id3d11device5_overrides;
+    d->id3d11fence_dispatch_overrides = &npt_id3d11fence_overrides;
+    d->id3d12device_dispatch_overrides = &npt_id3d12device_overrides;
+diff --git a/src/neptune/npt_overrides.h b/src/neptune/npt_overrides.h
+index b42ced5..43f626c 100644
+--- a/src/neptune/npt_overrides.h
++++ b/src/neptune/npt_overrides.h
+@@ -18,6 +18,7 @@ extern struct npt_dispatch_idxgiresource_overrides npt_idxgiresource_overrides;
+ extern struct npt_dispatch_idxgiresource1_overrides npt_idxgiresource1_overrides;
+ extern struct npt_dispatch_id3d11device_overrides npt_id3d11device_overrides;
+ extern struct npt_dispatch_id3d11device1_overrides npt_id3d11device1_overrides;
++extern struct npt_dispatch_id3d11device3_overrides npt_id3d11device3_overrides;
+ extern struct npt_dispatch_id3d11device5_overrides npt_id3d11device5_overrides;
+ extern struct npt_dispatch_id3d11fence_overrides npt_id3d11fence_overrides;
+ 
+diff --git a/src/neptune/npt_overrides_shared_handle.c b/src/neptune/npt_overrides_shared_handle.c
+index d0f8b3a..9cea88d 100644
+--- a/src/neptune/npt_overrides_shared_handle.c
++++ b/src/neptune/npt_overrides_shared_handle.c
+@@ -221,6 +221,44 @@ budget_CreateTexture3D(UNUSED struct npt_dispatch_context *ctx,
+    return hr;
+ }
+ 
++static HRESULT
++budget_CreateTexture2D1(UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device3_CreateTexture2D1 *args,
++   PFN_ID3D11Device3_CreateTexture2D1 original)
++{
++   const D3D11_TEXTURE2D_DESC1 *d = args->pDesc1;
++   if (!d || !args->ppTexture2D)
++      return original(args->_self, d, args->pInitialData, args->ppTexture2D);
++   uint64_t bytes = texture_bytes(d->Width, d->Height, d->ArraySize,
++                                  d->SampleDesc.Count, d->Format, d->MipLevels);
++   if (!portwyn_metal_reserve(bytes)) {
++      *args->ppTexture2D = NULL;
++      return NPT_E_OUTOFMEMORY;
++   }
++   HRESULT hr = original(args->_self, d, args->pInitialData, args->ppTexture2D);
++   portwyn_metal_finish(bytes, false);
++   return hr;
++}
++
++static HRESULT
++budget_CreateTexture3D1(UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device3_CreateTexture3D1 *args,
++   PFN_ID3D11Device3_CreateTexture3D1 original)
++{
++   const D3D11_TEXTURE3D_DESC1 *d = args->pDesc1;
++   if (!d || !args->ppTexture3D)
++      return original(args->_self, d, args->pInitialData, args->ppTexture3D);
++   uint64_t bytes = texture_bytes(d->Width, d->Height, d->Depth,
++                                  1, d->Format, d->MipLevels);
++   if (!portwyn_metal_reserve(bytes)) {
++      *args->ppTexture3D = NULL;
++      return NPT_E_OUTOFMEMORY;
++   }
++   HRESULT hr = original(args->_self, d, args->pInitialData, args->ppTexture3D);
++   portwyn_metal_finish(bytes, false);
++   return hr;
++}
++
+ struct npt_dispatch_id3d11device_overrides npt_id3d11device_overrides = {
+    .CreateBuffer = budget_CreateBuffer,
+    .CreateTexture1D = budget_CreateTexture1D,
+@@ -234,6 +272,11 @@ struct npt_dispatch_id3d11device1_overrides npt_id3d11device1_overrides = {
+    .OpenSharedResourceByName = reject_ID3D11Device1_OpenSharedResourceByName,
+ };
+ 
++struct npt_dispatch_id3d11device3_overrides npt_id3d11device3_overrides = {
++   .CreateTexture2D1 = budget_CreateTexture2D1,
++   .CreateTexture3D1 = budget_CreateTexture3D1,
++};
++
+ struct npt_dispatch_id3d11device5_overrides npt_id3d11device5_overrides = {
+    .OpenSharedFence = reject_ID3D11Device5_OpenSharedFence,
+ };

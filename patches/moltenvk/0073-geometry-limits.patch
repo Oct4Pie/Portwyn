@@ -1,0 +1,29 @@
+Report the limits of geometry shaders.
+
+They were all 0, so Zink offered no geometry shaders to OpenGL.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0072.
+Upstream: the limits are 0 in https://github.com/utmapp/MoltenVK too.
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 5572852..63c340e 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3127,11 +3127,12 @@ void MVKPhysicalDevice::initLimits() {
+ 
+     _properties.limits.sparseAddressSpaceSize = 0;
+ 
+-    _properties.limits.maxGeometryShaderInvocations = 0;
+-    _properties.limits.maxGeometryInputComponents = 0;
+-    _properties.limits.maxGeometryOutputComponents = 0;
+-    _properties.limits.maxGeometryOutputVertices = 0;
+-    _properties.limits.maxGeometryTotalOutputComponents = 0;
++    // Geometry shaders run as mesh shaders, one invocation per primitive. A Metal mesh holds 256 vertices.
++    _properties.limits.maxGeometryShaderInvocations = 1;
++    _properties.limits.maxGeometryInputComponents = min(_properties.limits.maxVertexOutputComponents, 128u);
++    _properties.limits.maxGeometryOutputComponents = min(_properties.limits.maxFragmentInputComponents, 128u);
++    _properties.limits.maxGeometryOutputVertices = 256;
++    _properties.limits.maxGeometryTotalOutputComponents = 1024;
+ }
+ 
+ #if MVK_MACOS

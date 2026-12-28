@@ -1,0 +1,67 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+kernel_dir="$project_dir/build/boot/linux-6.18.70-4k"
+boot_dir="$project_dir/build/boot/alpine-3.24.2"
+seed_disk="$project_dir/build/guest/runtime-dev.ext4"
+binary="$project_dir/target/debug/portwyn-vmm"
+entitlements="$project_dir/config/portwyn-vmm.entitlements"
+log=$(mktemp /tmp/portwyn-input-smoke.XXXXXX.log)
+result_dir=$(mktemp -d "$project_dir/build/results/input-smoke.XXXXXX")
+disk="$result_dir/runtime.ext4"
+cleanup() {
+    status=$?
+    if test "$status" -eq 0; then
+        rm -f "$log"
+        rm -rf "$result_dir"
+    else
+        if test -f "$log"; then
+            mv "$log" "$result_dir/run.log"
+        fi
+        printf '%s\n' "input smoke failed; preserving disposable disk: $result_dir" >&2
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+"$project_dir/scripts/build/guest/build-linux-4k"
+"$project_dir/scripts/build/guest/build-bootstrap-guest" >/dev/null
+"$project_dir/scripts/build-runtime-guest"
+cargo build --manifest-path "$project_dir/Cargo.toml" -p portwyn-vmm
+codesign --force --sign - --entitlements "$entitlements" "$binary"
+test -f "$seed_disk" || {
+    printf '%s\n' "runtime development seed is missing: $seed_disk" >&2
+    exit 1
+}
+seed_sha256=$(shasum -a 256 "$seed_disk" | awk '{print $1}')
+cp -c "$seed_disk" "$disk"
+
+command_line='console=ttyAMA0 earlycon=pl011,mmio32,0x0b000000 root=/dev/vda rootfstype=ext4 rw init=/sbin/portwyn-runtime-init portwyn.device_smoke=1'
+"$binary" hvf-boot \
+    --kernel "$kernel_dir/Image" \
+    --initrd "$boot_dir/initramfs-portwyn" \
+    --disk "$disk" \
+    --input \
+    --network \
+    --audio \
+    --cpus 2 --memory-mib 1024 \
+    --command-line "$command_line" \
+    --success-marker PORTWYN_RUNTIME_COMPLETE \
+    --wait-for-poweroff \
+    2>&1 | tee "$log"
+
+grep -q '^PORTWYN_INPUT_OK' "$log"
+grep -q '^PORTWYN_NETWORK_OK' "$log"
+grep -q '^PORTWYN_AUDIO_OK' "$log"
+grep -q '^PORTWYN_AUDIO_SINK_OK bytes=24576 ' "$log"
+grep -q '^PORTWYN_DEVICE_SMOKE_OK' "$log"
+grep -q '^PORTWYN_RUNTIME_ROOT_READONLY' "$log"
+grep -q '^PORTWYN_RUNTIME_COMPLETE' "$log"
+python3 "$project_dir/tools/lib/ext4_image.py" "$disk" --log "$result_dir/fsck.log"
+test "$seed_sha256" = "$(shasum -a 256 "$seed_disk" | awk '{print $1}')" || {
+    printf '%s\n' 'input smoke unexpectedly modified its development seed' >&2
+    exit 1
+}
+printf '%s\n' 'virtio-input, virtio-net, and virtio-snd smoke passed'

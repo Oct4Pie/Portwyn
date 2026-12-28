@@ -1,0 +1,264 @@
+winegstreamer and winedmo memory errors and a flush deadlock.
+Base: ValveSoftware/wine 4c5e47d409a8 after 0024.
+Upstream: no fix found on WineHQ master.
+
+- winegstreamer: a flush waited for a thread that was blocked downstream, and
+  could use a transform or caps that another thread had freed.
+- winedmo: check track numbers and name sizes from the file, stop at a short
+  read, clear freed contexts, free the last packet and close the databases.
+
+diff --git a/dlls/winedmo/unix_demuxer.c b/dlls/winedmo/unix_demuxer.c
+index b5e7243..454d2fa 100644
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -200,7 +200,7 @@ static void parse_stream_names( struct demuxer *demuxer, UINT32 root, UINT64 siz
+             parse_stream_names( demuxer, atom, size, index );
+             break;
+         case CASE(MAKEFOURCC('u','d','t','a'), MAKEFOURCC('n','a','m','e')):
+-            if ((name = calloc( 1, size + 1 )))
++            if (index < demuxer->ctx->nb_streams && size <= 0x10000 && (name = calloc( 1, size + 1 )))
+             {
+                 unix_read_callback( context, (uint8_t *)name, size );
+                 TRACE( "found name %s for stream %u\n", debugstr_a(name), index );
+@@ -334,6 +334,7 @@ NTSTATUS demuxer_destroy( void *arg )
+     for (i = 0; i < demuxer->ctx->nb_streams; i++)
+         av_bsf_free( &demuxer->streams[i].filter );
+     free( demuxer->streams );
++    av_packet_free( &demuxer->last_packet );
+     params->context = demuxer->stream_context;
+     avio_context_free( &demuxer->ctx->pb );
+     avformat_free_context( demuxer->ctx );
+diff --git a/dlls/winedmo/unix_demuxer_mediaconv.c b/dlls/winedmo/unix_demuxer_mediaconv.c
+index 38caa11..ddd3401 100644
+--- a/dlls/winedmo/unix_demuxer_mediaconv.c
++++ b/dlls/winedmo/unix_demuxer_mediaconv.c
+@@ -99,7 +99,7 @@ void mediaconv_demuxer_exit(void)
+ {
+     pthread_mutex_lock( &fozdb_lock );
+ 
+-    if (!fozdb_users--)
++    if (!--fozdb_users)
+     {
+         TRACE( "closing databases\n" );
+         if (read_db) fozdb_release( read_db );
+@@ -204,10 +204,9 @@ int mediaconv_demuxer_open( AVFormatContext **ctx, struct stream_context *contex
+         WARN( "Failed to find decoder for stream %u, codec %#x %s\n", i, par->codec_id, avcodec_get_name(par->codec_id) );
+         avio_context_free( &(*ctx)->pb );
+         avformat_free_context( *ctx );
++        *ctx = NULL;
+     }
+ 
+-    if (!(buffer = calloc( 1, HASH_CHUNK_SIZE ))) return AVERROR(ENOMEM);
+-
+     if ((ret = unix_seek_callback( context, 0, SEEK_SET )) < 0) return ret;
+     if (!murmur3_128( context, stream_hasher_read, HASH_SEED, &stream_hash )) return AVERROR(EINVAL);
+     TRACE( "stream hash %s\n", debugstr_fozdb_hash( &stream_hash ) );
+@@ -235,7 +234,8 @@ int mediaconv_demuxer_open( AVFormatContext **ctx, struct stream_context *contex
+         TRACE( "Transcoded stream %s not found, dumping\n", debugstr_fozdb_hash( &stream_hash ) );
+ 
+         unix_seek_callback( context, 0, SEEK_SET );
+-        while ((ret = unix_read_callback( context, buffer, HASH_CHUNK_SIZE )) > 0)
++        buffer = calloc( 1, HASH_CHUNK_SIZE );
++        while (buffer && (ret = unix_read_callback( context, buffer, HASH_CHUNK_SIZE )) > 0)
+         {
+             if ((ret = dump_chunk_data( buffer, ret, &hashes )) < 0)
+             {
+@@ -247,6 +247,7 @@ int mediaconv_demuxer_open( AVFormatContext **ctx, struct stream_context *contex
+         if ((ret = fozdb_write_entry( dump_db, VIDEO_CONV_FOZ_TAG_STREAM, &stream_hash,
+                                       &hashes, chunk_hasher_read, true )) < 0)
+             ERR("Error writing stream data to fozdb, ret %d.", ret);
++        free( buffer );
+     }
+ 
+     pthread_mutex_unlock( &fozdb_lock );
+@@ -262,6 +263,7 @@ int mediaconv_demuxer_open( AVFormatContext **ctx, struct stream_context *contex
+                                                NULL, mediaconv_demuxer_seek_callback )))
+         {
+             avformat_free_context( *ctx );
++            *ctx = NULL;
+             return AVERROR(ENOMEM);
+         }
+     }
+@@ -277,6 +279,7 @@ int mediaconv_demuxer_open( AVFormatContext **ctx, struct stream_context *contex
+         if ((ret = avio_open( &(*ctx)->pb, blank_path, AVIO_FLAG_READ )) < 0)
+         {
+             avformat_free_context( *ctx );
++            *ctx = NULL;
+             return ret;
+         }
+     }
+diff --git a/dlls/winedmo/unixlib.c b/dlls/winedmo/unixlib.c
+index 9fe3d0e..3c38b0b 100644
+--- a/dlls/winedmo/unixlib.c
++++ b/dlls/winedmo/unixlib.c
+@@ -91,7 +91,8 @@ int unix_read_callback( void *opaque, uint8_t *buffer, int size )
+         int step, buffer_offset = context->position % context->capacity;
+ 
+         if (!context->size && (ret = stream_context_read( context )) < 0) return ret;
+-        if (!(step = min( size, context->size - buffer_offset ))) break;
++        if (buffer_offset >= context->size) break;
++        step = min( size, context->size - buffer_offset );
+         memcpy( buffer, context->buffer + buffer_offset, step );
+         buffer += step;
+         total += step;
+diff --git a/dlls/winegstreamer/main.c b/dlls/winegstreamer/main.c
+index 475ece3..92b30c2 100644
+--- a/dlls/winegstreamer/main.c
++++ b/dlls/winegstreamer/main.c
+@@ -474,11 +474,11 @@ HRESULT wg_transform_create_quartz(const AM_MEDIA_TYPE *input_format, const AM_M
+ 
+     /* through IMFMediaType to normalize representation to MFVIDEOFORMAT / WAVEFORMATEX */
+     if (FAILED(hr = MFCreateMediaTypeFromRepresentation(AM_MEDIA_TYPE_REPRESENTATION, (void *)input_format, &input_type)))
+-        return 0;
++        return hr;
+     if (FAILED(hr = MFCreateMediaTypeFromRepresentation(AM_MEDIA_TYPE_REPRESENTATION, (void *)output_format, &output_type)))
+     {
+         IMFMediaType_Release(input_type);
+-        return 0;
++        return hr;
+     }
+ 
+     hr = wg_transform_create_mf(input_type, output_type, attrs, transform);
+diff --git a/dlls/winegstreamer/quartz_transform.c b/dlls/winegstreamer/quartz_transform.c
+index 63451f5..f1a3d50 100644
+--- a/dlls/winegstreamer/quartz_transform.c
++++ b/dlls/winegstreamer/quartz_transform.c
+@@ -136,7 +136,9 @@ static HRESULT transform_cleanup_stream(struct strmbase_filter *iface)
+         IMemAllocator_Decommit(filter->source.pAllocator);
+ 
+         EnterCriticalSection(&filter->filter.stream_cs);
+-        wg_transform_destroy(filter->transform);
++        if (filter->transform)
++            wg_transform_destroy(filter->transform);
++        filter->transform = 0;
+         wg_sample_queue_destroy(filter->sample_queue);
+         LeaveCriticalSection(&filter->filter.stream_cs);
+         FreeMediaType(&filter->source_mt);
+@@ -353,10 +355,16 @@ static HRESULT WINAPI transform_sink_receive(struct strmbase_sink *pin, IMediaSa
+             filter->source_mt = *mt;
+             CoTaskMemFree(mt);
+ 
+-            wg_transform_destroy(filter->transform);
++            if (filter->transform)
++                wg_transform_destroy(filter->transform);
++            filter->transform = 0;
+             if (FAILED(hr = wg_transform_create_quartz(&filter->sink.pin.mt,
+                     &filter->source_mt, &attrs, &filter->transform)))
++            {
+                 ERR("Failed to recreate transform, hr %#lx.\n", hr);
++                IMediaSample_Release(output_sample);
++                return hr;
++            }
+         }
+     }
+     else if (hr != S_FALSE)
+@@ -364,13 +372,25 @@ static HRESULT WINAPI transform_sink_receive(struct strmbase_sink *pin, IMediaSa
+         ERR("Failed to get media type, hr %#lx.\n", hr);
+     }
+ 
++    if (!filter->transform)
++    {
++        IMediaSample_Release(output_sample);
++        return E_FAIL;
++    }
++
+     hr = wg_sample_create_quartz(sample, &wg_sample);
+     if (FAILED(hr))
++    {
++        IMediaSample_Release(output_sample);
+         return hr;
++    }
+ 
+     hr = wg_transform_push_quartz(filter->transform, wg_sample, filter->sample_queue);
+     if (FAILED(hr))
++    {
++        IMediaSample_Release(output_sample);
+         return hr;
++    }
+ 
+     for (;;)
+     {
+@@ -416,16 +436,25 @@ static HRESULT WINAPI transform_sink_receive(struct strmbase_sink *pin, IMediaSa
+ static HRESULT transform_sink_begin_flush(struct strmbase_sink *pin)
+ {
+     struct transform *filter = impl_from_strmbase_filter(pin->pin.filter);
+-    HRESULT hr;
++    HRESULT hr = S_OK;
+ 
+     TRACE("(%p)\n", pin);
+ 
+-    hr = wg_transform_flush(filter->transform);
++    if (!filter->source.pin.peer)
++        return S_OK;
+ 
+-    wg_sample_queue_flush(filter->sample_queue, true);
++    /* Unblock a Receive() call waiting downstream before taking stream_cs. */
++    IPin_BeginFlush(filter->source.pin.peer);
+ 
+-    if (filter->source.pin.peer)
+-        IPin_BeginFlush(filter->source.pin.peer);
++    /* The transform exists only between init_stream and cleanup_stream. */
++    if (filter->filter.state != State_Stopped)
++    {
++        EnterCriticalSection(&filter->filter.stream_cs);
++        if (filter->transform)
++            hr = wg_transform_flush(filter->transform);
++        wg_sample_queue_flush(filter->sample_queue, true);
++        LeaveCriticalSection(&filter->filter.stream_cs);
++    }
+ 
+     return hr;
+ }
+diff --git a/dlls/winegstreamer/wg_parser.c b/dlls/winegstreamer/wg_parser.c
+index f27bae9..a543d01 100644
+--- a/dlls/winegstreamer/wg_parser.c
++++ b/dlls/winegstreamer/wg_parser.c
+@@ -237,13 +237,28 @@ static NTSTATUS wg_parser_push_data(void *args)
+     return S_OK;
+ }
+ 
++static GstCaps *stream_get_current_caps(struct wg_parser_stream *stream)
++{
++    struct wg_parser *parser = stream->parser;
++    GstCaps *caps;
++
++    pthread_mutex_lock(&parser->mutex);
++    caps = stream->current_caps ? gst_caps_ref(stream->current_caps) : NULL;
++    pthread_mutex_unlock(&parser->mutex);
++    return caps;
++}
++
+ static NTSTATUS wg_parser_stream_get_current_format(void *args)
+ {
+     const struct wg_parser_stream_get_current_format_params *params = args;
+     struct wg_parser_stream *stream = get_stream(params->stream);
++    GstCaps *caps;
+ 
+-    if (stream->current_caps)
+-        wg_format_from_caps(params->format, stream->current_caps);
++    if ((caps = stream_get_current_caps(stream)))
++    {
++        wg_format_from_caps(params->format, caps);
++        gst_caps_unref(caps);
++    }
+     else
+         memset(params->format, 0, sizeof(*params->format));
+ 
+@@ -254,11 +269,15 @@ static NTSTATUS wg_parser_stream_get_codec_format(void *args)
+ {
+     struct wg_parser_stream_get_codec_format_params *params = args;
+     struct wg_parser_stream *stream = get_stream(params->stream);
++    GstCaps *caps;
+ 
+     if (caps_is_compressed(stream->codec_caps))
+         wg_format_from_caps(params->format, stream->codec_caps);
+-    else if (stream->current_caps)
+-        wg_format_from_caps(params->format, stream->current_caps);
++    else if ((caps = stream_get_current_caps(stream)))
++    {
++        wg_format_from_caps(params->format, caps);
++        gst_caps_unref(caps);
++    }
+     else
+         memset(params->format, 0, sizeof(*params->format));
+ 

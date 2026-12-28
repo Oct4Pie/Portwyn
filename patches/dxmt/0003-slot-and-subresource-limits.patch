@@ -1,0 +1,369 @@
+Subject: d3d11: refuse slots and subresources past the limits, warn once per draw fault
+
+Base: utmapp/dxmt bcdcf6da89af6c9fedeb2fc92b4367b23d5d6ed6 after 0002.
+Upstream: none.
+
+Binding calls wrote past the state arrays, and copies past the end of
+the destination buffer. Direct3D ignores both. Warnings that repeat with
+each draw or render pass are logged once.
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 8138a3a8e278..92a3a29803b0 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -358,6 +358,10 @@ public:
+       D3D11_TEXTURE1D_DESC &dst_desc = Dst_.Texture1DDesc;
+       D3D11_TEXTURE1D_DESC &src_desc = Src_.Texture1DDesc;
+ 
++      if (SrcSubresource >= src_desc.MipLevels * src_desc.ArraySize ||
++          DstSubresource >= dst_desc.MipLevels * dst_desc.ArraySize)
++        return;
++
+       Src.Format = src_desc.Format;
+       Src.MipLevel = SrcSubresource % src_desc.MipLevels;
+       Src.ArraySlice = SrcSubresource / src_desc.MipLevels;
+@@ -377,6 +381,10 @@ public:
+       D3D11_TEXTURE2D_DESC1 &dst_desc = Dst_.Texture2DDesc;
+       D3D11_TEXTURE2D_DESC1 &src_desc = Src_.Texture2DDesc;
+ 
++      if (SrcSubresource >= src_desc.MipLevels * src_desc.ArraySize ||
++          DstSubresource >= dst_desc.MipLevels * dst_desc.ArraySize)
++        return;
++
+       Src.Format = src_desc.Format;
+       Src.MipLevel = SrcSubresource % src_desc.MipLevels;
+       Src.ArraySlice = SrcSubresource / src_desc.MipLevels;
+@@ -396,6 +404,9 @@ public:
+       D3D11_TEXTURE3D_DESC1 &dst_desc = Dst_.Texture3DDesc;
+       D3D11_TEXTURE3D_DESC1 &src_desc = Src_.Texture3DDesc;
+ 
++      if (SrcSubresource >= src_desc.MipLevels || DstSubresource >= dst_desc.MipLevels)
++        return;
++
+       Src.Format = src_desc.Format;
+       Src.MipLevel = SrcSubresource;
+       Src.ArraySlice = 0;
+@@ -460,6 +471,17 @@ public:
+         return;
+       if ((DstZ + SrcBox.back - SrcBox.front) > Dst.Depth)
+         return;
++    } else {
++      // One block of the compressed side is one texel of the other
++      const bool src_bc = SrcFormat.Flag & MTL_DXGI_FORMAT_BC;
++      auto extent = [src_bc](uint32_t size) { return src_bc ? (size + 3) / 4 : size * 4; };
++      auto limit = [src_bc](uint32_t size) { return src_bc ? size : (size + 3) & ~3u; };
++      if (DstX + extent(SrcBox.right - SrcBox.left) > limit(Dst.Width))
++        return;
++      if (DstY + extent(SrcBox.bottom - SrcBox.top) > limit(Dst.Height))
++        return;
++      if ((DstZ + SrcBox.back - SrcBox.front) > Dst.Depth)
++        return;
+     }
+ 
+     DstOrigin = {DstX, DstY, DstZ};
+@@ -1478,7 +1500,7 @@ public:
+       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
+ 
+       if (PatchPerObjectInstance * InstanceCount > max_object_threadgroups) {
+-        WARN(
++        WARN_ONCE(
+             "Omitted mesh draw (TS) because of too many object threadgroups (", PatchPerObjectInstance, "x",
+             InstanceCount, ")"
+         );
+@@ -1519,7 +1541,7 @@ public:
+       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
+ 
+       if (PatchPerObjectInstance * InstanceCount > max_object_threadgroups) {
+-        WARN(
++        WARN_ONCE(
+             "Omitted mesh draw (TS) because of too many object threadgroups (", PatchPerObjectInstance, "x",
+             InstanceCount, ")"
+         );
+@@ -1559,7 +1581,7 @@ public:
+       auto warp_count = (VertexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
+ 
+       if (warp_count * InstanceCount > max_object_threadgroups) {
+-        WARN("Omitted mesh draw (GS) because of too many object threadgroups(", warp_count, "x", InstanceCount, ")");
++        WARN_ONCE("Omitted mesh draw (GS) because of too many object threadgroups(", warp_count, "x", InstanceCount, ")");
+         return;
+       }
+ 
+@@ -1595,7 +1617,7 @@ public:
+       auto warp_count = (IndexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
+ 
+       if (warp_count * InstanceCount > max_object_threadgroups) {
+-        WARN("Omitted mesh draw (GS) because of too many object threadgroups(", warp_count, "x", InstanceCount, ")");
++        WARN_ONCE("Omitted mesh draw (GS) because of too many object threadgroups(", warp_count, "x", InstanceCount, ")");
+         return;
+       }
+ 
+@@ -2264,7 +2286,7 @@ public:
+   SOSetTargets(UINT NumBuffers, ID3D11Buffer *const *ppSOTargets, const UINT *pOffsets) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+-    if (!ValidateMultiSOTargets(NumBuffers, ppSOTargets))
++    if (NumBuffers > D3D11_SO_BUFFER_SLOT_COUNT || !ValidateMultiSOTargets(NumBuffers, ppSOTargets))
+       return;
+ 
+     for (unsigned slot = 0; slot < D3D11_SO_BUFFER_SLOT_COUNT; slot++) {
+@@ -2508,7 +2530,7 @@ public:
+   ) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+-    if (StartSlot + NumUAVs > D3D11_1_UAV_SLOT_COUNT)
++    if (!SlotRangeValid(StartSlot, NumUAVs, D3D11_1_UAV_SLOT_COUNT))
+       return;
+     if (!ValidateMultiOutput(0, nullptr, NumUAVs, ppUnorderedAccessViews))
+       return;
+@@ -2846,6 +2868,12 @@ public:
+   ) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
++    if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL && NumRTVs > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT)
++      return;
++    if (NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS &&
++        !SlotRangeValid(UAVStartSlot, NumUAVs, D3D11_1_UAV_SLOT_COUNT))
++      return;
++
+     if (!ValidateMultiOutput(NumRTVs, ppRenderTargetViews, NumUAVs, ppUnorderedAccessViews))
+       return;
+ 
+@@ -2853,7 +2881,7 @@ public:
+ 
+     if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) {
+       if (!ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, pDepthStencilView)) {
+-        WARN("OMSetRenderTargets: invalid render targets");
++        WARN_ONCE("OMSetRenderTargets: invalid render targets");
+         return;
+       }
+       auto &BoundRTVs = state_.OutputMerger.RTVs;
+@@ -3459,6 +3487,11 @@ public:
+     }
+   }
+ 
++  static bool
++  SlotRangeValid(UINT StartSlot, UINT Count, UINT Limit) {
++    return StartSlot <= Limit && Count <= Limit - StartSlot;
++  }
++
+   template <PipelineStage Stage>
+   void
+   SetConstantBuffer(
+@@ -3467,6 +3500,9 @@ public:
+   ) {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
++    if (!SlotRangeValid(StartSlot, NumBuffers, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT))
++      return;
++
+     auto &ShaderStage = state_.ShaderStages[Stage];
+ 
+     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
+@@ -3593,6 +3629,8 @@ public:
+   SetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
++    if (!SlotRangeValid(StartSlot, NumViews, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT))
++      return;
+ 
+     auto &ShaderStage = state_.ShaderStages[Stage];
+     for (unsigned slot = StartSlot; slot < StartSlot + NumViews; slot++) {
+@@ -3647,6 +3685,9 @@ public:
+   SetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
++    if (!SlotRangeValid(StartSlot, NumSamplers, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT))
++      return;
++
+     auto &ShaderStage = state_.ShaderStages[Stage];
+     for (unsigned Slot = StartSlot; Slot < StartSlot + NumSamplers; Slot++) {
+       auto pSampler = static_cast<D3D11SamplerState *>(ppSamplers[Slot - StartSlot]);
+@@ -3740,6 +3781,9 @@ public:
+   ) {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
++    if (!SlotRangeValid(StartSlot, NumBuffers, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT))
++      return;
++
+     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
+     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
+       auto pVertexBuffer = GetResourceCommon(ppVertexBuffers[slot - StartSlot]);
+@@ -3771,7 +3815,7 @@ public:
+           entry.Offset = pOffsets[slot - StartSlot];
+         } else {
+           ERR("SetVertexBuffers: offset is null");
+-          entry.Stride = 0;
++          entry.Offset = 0;
+         }
+         entry.Buffer = pVertexBuffer;
+           EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.Offset,
+@@ -3837,6 +3881,9 @@ public:
+     }
+     if (SrcBox.right <= SrcBox.left)
+       return;
++    if (SrcBox.right > src_desc.ByteWidth || DstX > dst_desc.ByteWidth ||
++        SrcBox.right - SrcBox.left > dst_desc.ByteWidth - DstX)
++      return;
+     if (auto staging_dst = GetStagingResource(pDstResource, DstSubresource)) {
+       if (auto staging_src = GetStagingResource(pSrcResource, SrcSubresource)) {
+         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+diff --git a/src/d3d11/d3d11_input_layout.cpp b/src/d3d11/d3d11_input_layout.cpp
+index 8c03b2b1b08d..fd1712364463 100644
+--- a/src/d3d11/d3d11_input_layout.cpp
++++ b/src/d3d11/d3d11_input_layout.cpp
+@@ -32,6 +32,8 @@ HRESULT ExtractMTLInputLayoutElements(
+   UINT attribute_count = 0;
+   for (UINT j = 0; j < NumElements; j++) {
+     auto &desc = pInputElementDescs[j];
++    if (desc.InputSlot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
++      return E_INVALIDARG;
+ 
+     MTL_DXGI_FORMAT_DESC metal_format;
+     if (FAILED(MTLQueryDXGIFormat(device->GetMTLDevice(), desc.Format, metal_format))) {
+diff --git a/src/d3d11/d3d11_resource_staging.cpp b/src/d3d11/d3d11_resource_staging.cpp
+index 5ba6cb37a508..970e67f318d9 100644
+--- a/src/d3d11/d3d11_resource_staging.cpp
++++ b/src/d3d11/d3d11_resource_staging.cpp
+@@ -77,7 +77,9 @@ public:
+ 
+   Rc<StagingResource>
+   staging(UINT Subresource) final {
+-    return subresources.at(Subresource);
++    if (Subresource >= subresource_count)
++      return nullptr;
++    return subresources[Subresource];
+   }
+   Rc<DynamicBuffer>
+   dynamicBuffer(UINT *, UINT *) final {
+diff --git a/src/dxmt/dxmt_binding_set.hpp b/src/dxmt/dxmt_binding_set.hpp
+index ad9256df18ea..90da2bd90239 100644
+--- a/src/dxmt/dxmt_binding_set.hpp
++++ b/src/dxmt/dxmt_binding_set.hpp
+@@ -48,7 +48,7 @@ public:
+ 
+   constexpr bool
+   test_bound(size_t slot) const noexcept {
+-    return bound.get(slot);
++    return slot < NumElements && bound.get(slot);
+   };
+ 
+   constexpr bool
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 265a1574e9ae..ba246e68abd7 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -818,7 +818,7 @@ ArgumentEncodingContext::resolveRenderPassBarrier() {
+   auto &barrier_state = encoder_current->barrier_state;
+   if (barrier_state.barrierPreRasterAfterFragmentSet & ~intrapass_barrier_control_bits_) {
+     // TODO(barrier): encoder split
+-    WARN("A fragment-vertex barrier is omitted");
++    WARN_ONCE("A fragment-vertex barrier is omitted");
+     barrier_state.barrierSet = 0;
+     barrier_state.barrierPreRasterSet = 0;
+     barrier_state.barrierFragmentAfterPreRasterSet = 0;
+diff --git a/src/util/log/log.hpp b/src/util/log/log.hpp
+index 7e16e2063173..4aed18ba0751 100644
+--- a/src/util/log/log.hpp
++++ b/src/util/log/log.hpp
+@@ -80,6 +80,12 @@ private:
+ 
+ #define ERR(...) Logger::err(str::format(__VA_ARGS__))
+ 
++#define WARN_ONCE(...)                                                         \
++  static bool s_warningShown = false;                                          \
++  if (!std::exchange(s_warningShown, true)) {                                  \
++    Logger::warn(str::format(__VA_ARGS__));                                    \
++  }
++
+ #define ERR_ONCE(...)                                                          \
+   static bool s_errorShown = false;                                            \
+   if (!std::exchange(s_errorShown, true)) {                                    \
+diff --git a/tests/native/d3d11_test.cpp b/tests/native/d3d11_test.cpp
+index b666392f710c..6444915820ab 100644
+--- a/tests/native/d3d11_test.cpp
++++ b/tests/native/d3d11_test.cpp
+@@ -452,6 +452,76 @@ static const Vertex kQuadFull[6] = {
+     {{-1, -1}, {0, 1}, {1, 1, 1, 1}}, {{1, 1}, {1, 0}, {1, 1, 1, 1}},  {{1, -1}, {1, 1}, {1, 1, 1, 1}},
+ };
+ 
++/* Slots and subresources past D3D11's limits are ignored, and leave the
++ * bindings next to them alone. */
++static void
++test_out_of_range(Ctx &c) {
++  const char *T = "out_of_range";
++  D3D11_BUFFER_DESC bd = {256, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
++  Com<ID3D11Buffer> cb;
++  CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &cb));
++  bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
++  Com<ID3D11Buffer> vb;
++  CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &vb));
++  D3D11_SAMPLER_DESC sd = {};
++  sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
++  sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
++  sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
++  Com<ID3D11SamplerState> sampler;
++  CHECK_HR(T, c.device->CreateSamplerState(&sd, &sampler));
++
++  for (UINT start : {13u, 14u, 1000u, 0xffffffffu}) {
++    ID3D11Buffer *cbs[2] = {cb, cb};
++    c.ctx->VSSetConstantBuffers(start, 2, cbs);
++    ID3D11SamplerState *samplers[4] = {sampler, sampler, sampler, sampler};
++    c.ctx->PSSetSamplers(start, 4, samplers);
++    ID3D11Buffer *vbs[2] = {vb, vb};
++    UINT strides[2] = {16, 16}, offsets[2] = {};
++    c.ctx->IASetVertexBuffers(start < 1000 ? 31 : start, 2, vbs, strides, offsets);
++    ID3D11UnorderedAccessView *uavs[2] = {};
++    c.ctx->CSSetUnorderedAccessViews(start < 1000 ? 63 : start, 2, uavs, nullptr);
++    ID3D11ShaderResourceView *srvs[2] = {};
++    c.ctx->PSSetShaderResources(start < 1000 ? 127 : start, 2, srvs);
++  }
++  ID3D11Buffer *got = nullptr;
++  c.ctx->VSGetConstantBuffers(13, 1, &got);
++  CHECK(T, got == nullptr);
++  UINT stride, offset;
++  c.ctx->IAGetVertexBuffers(31, 1, &got, &stride, &offset);
++  CHECK(T, got == nullptr);
++
++  D3D11_INPUT_ELEMENT_DESC element = kLayout[0];
++  element.InputSlot = 32;
++  ID3D11InputLayout *layout = nullptr;
++  CHECK(T, FAILED(c.device->CreateInputLayout(&element, 1, dxbc_vs_pass, sizeof(dxbc_vs_pass), &layout)));
++
++  /* A copy past the end of the destination, and subresources that don't exist. */
++  bd = {256, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
++  std::vector<uint8_t> want(256, 0x3c);
++  D3D11_SUBRESOURCE_DATA init = {want.data(), 0, 0};
++  Com<ID3D11Buffer> staging;
++  CHECK_HR(T, c.device->CreateBuffer(&bd, &init, &staging));
++  D3D11_BOX box = {0, 0, 0, 200, 1, 1};
++  c.ctx->CopySubresourceRegion(staging, 0, 100, 0, 0, vb, 0, &box);
++  D3D11_TEXTURE2D_DESC td = {16, 16, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
++                             D3D11_BIND_SHADER_RESOURCE, 0, 0};
++  Com<ID3D11Texture2D> texture;
++  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &texture));
++  td.Usage = D3D11_USAGE_STAGING;
++  td.BindFlags = 0;
++  td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++  Com<ID3D11Texture2D> readback;
++  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &readback));
++  c.ctx->CopySubresourceRegion(readback, 7, 0, 0, 0, texture, 0, nullptr);
++  c.ctx->CopySubresourceRegion(readback, 0, 0, 0, 0, texture, 9, nullptr);
++  D3D11_MAPPED_SUBRESOURCE m = {};
++  CHECK(T, FAILED(c.ctx->Map(readback, 5, D3D11_MAP_READ, 0, &m)));
++  CHECK_HR(T, c.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m));
++  CHECK(T, memcmp(m.pData, want.data(), want.size()) == 0);
++  c.ctx->Unmap(staging, 0);
++  c.ctx->ClearState();
++}
++
+ /* UpdateSubresource into STAGING resources (legal per MSDN: only IMMUTABLE and
+  * DYNAMIC destinations are excluded): full and boxed writes to a buffer, an
+  * RGBA8 2D texture (padded source pitch, a mip), a BC1 texture (block box) and
+@@ -1482,6 +1552,7 @@ main(int argc, char **argv) {
+   test_buffer_roundtrip(c);
+   test_texture_roundtrip(c);
+   test_staging_update(c);
++  test_out_of_range(c);
+   test_draw_basic(c);
+   test_compat_shapes(c);
+   test_draw_deferred(c);

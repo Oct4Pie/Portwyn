@@ -1,0 +1,15 @@
+#!/bin/sh
+# Installed as /opt/portwyn/steam-shims/taskset, first on Steam's PATH.
+# Valve's steamwebhelper.sh runs `taskset 0x7c steamwebhelper` after setting
+# LIBGL_KOPPER_DISABLE=true. Without kopper, Zink presents through DRI3 and
+# crashes on Venus, so the web views stay black. Steam restores that script
+# on start, so the web helper is corrected here instead: kopper stays on and
+# it may use every guest CPU. Every other taskset call passes through.
+case "${2:-}" in
+    */steamwebhelper)
+        shift
+        unset LIBGL_KOPPER_DISABLE
+        exec "$@"
+        ;;
+esac
+exec /usr/bin/taskset "$@"

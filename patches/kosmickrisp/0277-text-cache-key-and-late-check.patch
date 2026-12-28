@@ -1,0 +1,126 @@
+Subject: kk: add workarounds to the Metal text key
+
+Saved Metal text depends on the workarounds the macOS and GPU need, so hash
+them. Run the loop check, which copies the shader, only after a cache miss. A
+worker stopped for memory is not remembered, and refusals by Metal are kept per
+macOS build.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0276.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -23,6 +23,7 @@
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ #include "util/half_float.h"
+ #include "util/blob.h"
++#include "util/hash_table.h"
+ #include "util/os_time.h"
+ #include <Foundation/Foundation.h>
+ #include <Metal/Metal.h>
+@@ -30,6 +31,7 @@
+ #include <dlfcn.h>
+ #include <pthread.h>
+ #include <sys/stat.h>
++#include <sys/sysctl.h>
+ #include <sys/mman.h>
+ #include <spawn.h>
+ #include <sys/wait.h>
+@@ -3442,7 +3444,6 @@ msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+       }
+       if (!kk_msc_preflight_resources(dev, info, reason)) return false;
+       if (!kk_msc_preflight_sample_shading(dev, info, state, reason)) return false;
+-      if (!msc_preflight_loop_policy(info, state, reason)) return false;
+       KKMSCCache *cache = dev->msc->cache;
+       uint8_t key[32];
+       bool keyed = msc_cache_key(cache, info, state, emulation, key);
+@@ -3468,7 +3469,8 @@ msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+          }
+          msc_cache_log("air", "miss", key);
+       }
+-      ok = msc_compile_isolated(dev, info, state, alloc, out, reason,
++      ok = msc_preflight_loop_policy(info, state, reason) &&
++           msc_compile_isolated(dev, info, state, alloc, out, reason,
+                                 keyed ? key : NULL, &rejection, emulation);
+       if (!ok && keyed && rejection) {
+          struct kk_msc_cache_record record = {
+@@ -3999,7 +4001,6 @@ msc_tess_negative_load(struct kk_device *dev, const uint8_t key[32])
+    static const char *const reasons[] = {
+       "Metal mesh PSO creation failed",
+       "MSC tessellation struct interface unsupported",
+-      "MSC compiler worker exceeded its memory limit",
+    };
+    struct kk_msc_cache_record record;
+    const size_t prefix = sizeof(msc_tess_negative_prefix) - 1;
+@@ -4018,8 +4019,7 @@ static void
+ msc_tess_negative_store(struct kk_device *dev, const uint8_t key[32], const char *reason)
+ {
+    if (strcmp(reason, "Metal mesh PSO creation failed") &&
+-       strcmp(reason, "MSC tessellation struct interface unsupported") &&
+-       strcmp(reason, "MSC compiler worker exceeded its memory limit"))
++       strcmp(reason, "MSC tessellation struct interface unsupported"))
+       return;
+    char payload[160];
+    int size = snprintf(payload, sizeof(payload), "%s%s", msc_tess_negative_prefix, reason);
+@@ -4110,8 +4110,7 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+       *reason = "embedded immutable sampler ABI not qualified";
+       if (infos[i].embedded_sampler_count ||
+           !kk_msc_preflight_resources(dev, &infos[i], reason) ||
+-          !kk_msc_preflight_sample_shading(dev, &infos[i], state, reason) ||
+-          !msc_preflight_loop_policy(&infos[i], state, reason)) {
++          !kk_msc_preflight_sample_shading(dev, &infos[i], state, reason)) {
+          msc_tess_triangles = msc_emulated_raster = false;
+          return false;
+       }
+@@ -4128,7 +4127,12 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+       for (unsigned i = 0; i < count; i++)
+          msc_cache_kind_key(pipeline_key, 0x54455300u + i, stage_keys[i]);
+       msc_cache_kind_key(pipeline_key, 0x54455380u, extras_key);
+-      msc_cache_kind_key(pipeline_key, 0x54455381u, negative_key);
++      /* What Metal refuses can change with macOS. */
++      char build[32] = {0};
++      size_t build_size = sizeof(build) - 1;
++      sysctlbyname("kern.osversion", build, &build_size, NULL, 0);
++      msc_cache_kind_key(pipeline_key,
++                         0x54455381u ^ _mesa_hash_string(build), negative_key);
+       const char *negative = msc_tess_negative_load(dev, negative_key);
+       if (negative) {
+          *reason = negative;
+@@ -4150,7 +4154,12 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+       if (linked[i].nir)
+          nir_shader_gather_info(linked[i].nir, nir_shader_get_entrypoint(linked[i].nir));
+    }
+-   if (!cached) *reason = "NIR clone allocation";
++   if (!cached && ok) {
++      msc_emulated_raster = true;
++      ok = msc_preflight_loop_policy(&infos[0], state, reason);
++      msc_emulated_raster = false;
++      if (ok) *reason = "NIR clone allocation";
++   }
+    pthread_once(&msc_tess_nir_options_once, msc_tess_nir_options_init);
+    if (!cached) msc_tess_out_reset();
+    msc_emulation_override = emulation;
+diff --git a/src/kosmickrisp/vulkan/kk_msc_futures.h b/src/kosmickrisp/vulkan/kk_msc_futures.h
+--- a/src/kosmickrisp/vulkan/kk_msc_futures.h
++++ b/src/kosmickrisp/vulkan/kk_msc_futures.h
+@@ -105,6 +105,7 @@ msc_future_msl_key(struct kk_msc_future_data *data,
+    blob_write_bytes(&b, kk_msc_identity(), 32);
+    blob_write_uint32(&b, recipe->count);
+    blob_write_uint32(&b, recipe->has_state);
++   blob_write_uint64(&b, kk_device_physical(dev)->settings.disabled_workarounds);
+    VkShaderStageFlags stages = 0;
+    for (unsigned i = 0; i < recipe->count; ++i)
+       stages |= mesa_to_vk_shader_stage(infos[i].stage);
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1026,6 +1026,9 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+ 
+    _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
+                        sizeof(instance->driver_build_sha));
++   /* Saved Metal text has the workarounds of this macOS and GPU in it. */
++   _mesa_blake3_update(&blake3_ctx, &pdev->settings.disabled_workarounds,
++                       sizeof(pdev->settings.disabled_workarounds));
+    if (kk_msc_requested()) {
+       const char abi[] = "portwyn-msc-abi1-sm66-validator18-sdk4b3";
+       _mesa_blake3_update(&blake3_ctx, abi, sizeof(abi));

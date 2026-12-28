@@ -1,0 +1,16 @@
+# Cache numbers that are raised by hand. `tools/lib/cache_versions.py` compares
+# them with the code they stand for. KosmicKrisp's number comes from
+# tools/build/kk_codegen_identity.py and needs no entry.
+
+[fex]
+number = 32819
+# FEX's code cache. A patch that changes generated code needs a new number.
+inputs = ["patches/fex-exp11/*.patch"]
+sha256 = "3fd8110c8fe53b20b4f45048af0fa0a7b0d362bb975994743d1a872988554a66"
+source = { file = "patches/fex-exp11/*.patch", pattern = '^\+  static constexpr uint16_t FormatVersion = 0x8000 \| (\d+);', add = 32768 }
+copies = [
+    { file = "scripts/build-runtime-guest", pattern = "fex_revision=%s\\\\n' (\\d+) " },
+    { file = "scripts/build-runtime-guest", pattern = 'write_component fex-disk-cache (\d+) ' },
+    { file = "tools/tests/guest/test_shader_cache_policy.py", pattern = 'format=(\d+)' },
+    { file = "crates/portwyn-app/src/vm_service.rs", pattern = 'version: "(3\d{4})"' },
+]

@@ -1,0 +1,76 @@
+Subject: kk: use Metal text for reordered and advanced blending
+
+Metal has one order of 4-bit channels. The Metal text reorders its outputs for
+the others and blends in the shader, which converted shaders don't do: colors in
+A4R4G4B4, A4B4G4R4 and B4G4R4A4 images had their channels swapped, even without
+blending. Advanced blend operations failed or ended the program.
+
+Pipelines with either now use Metal text.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0373.
+Upstream: main has no shader converter path.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -3810,6 +3810,9 @@ msc_set_color_attachments(MTL4RenderPipelineColorAttachmentDescriptorArray *colo
+    }
+ }
+ 
++static bool msc_blend_supported(const struct vk_graphics_pipeline_state *state,
++                                const char **reason);
++
+ static bool
+ msc_vertex_inputs_supported(struct kk_shader *vs, const struct vk_graphics_pipeline_state *state)
+ {
+@@ -3830,6 +3833,7 @@ kk_msc_graphics_pipeline(struct kk_device *dev, struct kk_shader **shaders,
+                       const char **reason)
+ {
+    struct kk_shader *vs = shaders[0];
++   if (!msc_blend_supported(state, reason)) return false;
+    *reason = "graphics pipeline state unsupported";
+    if (!state->vi || !state->rp || !state->ia || !state->mv ||
+        state->mv->view_mask || (state->cb && state->cb->logic_op_enable) ||
+@@ -4293,6 +4297,31 @@ msc_coverage_supported(uint32_t count, const struct vk_shader_compile_info *info
+       !nir_find_variable_with_location(fs, nir_var_shader_out, FRAG_RESULT_STENCIL);
+ }
+ 
++/* Metal has no advanced blend operations, and it blends and masks a format
++ * stored in another channel order by the stored channels. Metal text does both
++ * in the fragment function. */
++static bool
++msc_blend_supported(const struct vk_graphics_pipeline_state *state, const char **reason)
++{
++   if (!state || !state->cb || !state->rp)
++      return true;
++   const unsigned count = MIN2(state->cb->attachment_count, state->rp->color_attachment_count);
++   for (unsigned i = 0; i < count; i++) {
++      const struct vk_color_blend_attachment_state *att = &state->cb->attachments[i];
++      const VkFormat format = state->rp->color_attachment_formats[i];
++      if (format == VK_FORMAT_UNDEFINED || !att->write_mask)
++         continue;
++      *reason = "MSC advanced blend operation unsupported";
++      if (att->blend_enable && att->color_blend_op >= VK_BLEND_OP_ZERO_EXT)
++         return false;
++      const struct kk_va_format *va_format = kk_get_va_format(vk_format_to_pipe_format(format));
++      *reason = "MSC reordered color attachment unsupported";
++      if (va_format && !va_format->is_native)
++         return false;
++   }
++   return true;
++}
++
+ /* The linker leaves the control shader's position and point size alone, but
+  * the control point must have the same members in both signatures. */
+ static bool
+@@ -4647,7 +4676,8 @@ msc_compile(struct kk_device *dev, uint32_t count,
+       for (unsigned i = 0; i < count && i < MESA_SHADER_STAGES; i++)
+          ralloc_free(linked[i].nir);
+    }
+-   if (!msc_coverage_supported(count, infos, state, reason))
++   if (!msc_coverage_supported(count, infos, state, reason) ||
++       !msc_blend_supported(state, reason))
+       return false;
+    if (emulated && !msc_worker_result && kk_msc_tess_enabled())
+       return msc_compile_tess(dev, count, infos, state, alloc, out, reason,

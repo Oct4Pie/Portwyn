@@ -1,0 +1,114 @@
+Subject: proxy: stop waiting for a worker that never answers a blob
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0073.
+Upstream waits without a limit.
+
+Other programs' graphics commands wait for this reply, so a stuck worker
+stopped them for good. Close the worker after 60 s and
+log replies that take 50 ms or more.
+
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index cfec9d809e5c..1fb5d2f4d67d 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -13,6 +13,7 @@
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "virtgpu_drm.h"
+@@ -448,6 +449,10 @@ add_required_seals_to_fd(int fd)
+ #endif
+ }
+ 
++/* Long enough for a worker that is compiling a level's shaders. */
++#define PROXY_BLOB_TIMEOUT_MS 60000
++#define PROXY_BLOB_SLOW_MS 50
++
+ static int
+ proxy_context_get_blob(struct virgl_context *base,
+                        uint32_t res_id,
+@@ -474,6 +479,22 @@ proxy_context_get_blob(struct virgl_context *base,
+       return -1;
+    }
+ 
++   /* Other contexts' commands wait for this reply too. */
++   struct timespec start, end;
++   clock_gettime(CLOCK_MONOTONIC, &start);
++   if (!proxy_socket_wait_reply(&ctx->socket, PROXY_BLOB_TIMEOUT_MS)) {
++      proxy_log("ctx %d gave no reply for blob %" PRIu64 " in %d s, closing it",
++                ctx->base.ctx_id, blob_id, PROXY_BLOB_TIMEOUT_MS / 1000);
++      shutdown(ctx->socket.fd, SHUT_RDWR);
++      return -1;
++   }
++   clock_gettime(CLOCK_MONOTONIC, &end);
++   const int64_t waited_ms = (int64_t)(end.tv_sec - start.tv_sec) * 1000 +
++                             (end.tv_nsec - start.tv_nsec) / 1000000;
++   if (waited_ms >= PROXY_BLOB_SLOW_MS)
++      proxy_log("ctx %d took %" PRId64 " ms for blob %" PRIu64, ctx->base.ctx_id, waited_ms,
++                blob_id);
++
+    struct render_context_op_create_resource_reply reply;
+    int reply_fd;
+    int reply_fd_count;
+diff --git a/src/proxy/proxy_socket.c b/src/proxy/proxy_socket.c
+index e6b7d0ed96b3..8ceeb599f37c 100644
+--- a/src/proxy/proxy_socket.c
++++ b/src/proxy/proxy_socket.c
+@@ -10,6 +10,7 @@
+ #include <sys/socket.h>
+ #include <sys/types.h>
+ #include <sys/uio.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #define PROXY_SOCKET_MAX_FD_COUNT 8
+@@ -397,6 +398,31 @@ proxy_socket_receive_reply_internal(struct proxy_socket *socket,
+    return true;
+ }
+ 
++static int64_t
++proxy_socket_now_ms(void)
++{
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++bool
++proxy_socket_wait_reply(struct proxy_socket *socket, int timeout_ms)
++{
++   const int64_t deadline = proxy_socket_now_ms() + timeout_ms;
++   struct pollfd poll_fd = {
++      .fd = socket->fd,
++      .events = POLLIN,
++   };
++   int ret;
++   do {
++      const int64_t left = deadline - proxy_socket_now_ms();
++      ret = poll(&poll_fd, 1, left > 0 ? (int)left : 0);
++   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
++
++   return ret > 0;
++}
++
+ bool
+ proxy_socket_receive_reply(struct proxy_socket *socket, void *data, size_t size)
+ {
+diff --git a/src/proxy/proxy_socket.h b/src/proxy/proxy_socket.h
+index 1e313cc89259..280578b97ac5 100644
+--- a/src/proxy/proxy_socket.h
++++ b/src/proxy/proxy_socket.h
+@@ -27,6 +27,10 @@ proxy_socket_fini(struct proxy_socket *socket);
+ bool
+ proxy_socket_is_connected(const struct proxy_socket *socket);
+ 
++/* Wait for a reply to start. Returns false after timeout_ms. */
++bool
++proxy_socket_wait_reply(struct proxy_socket *socket, int timeout_ms);
++
+ bool
+ proxy_socket_receive_reply(struct proxy_socket *socket, void *data, size_t size);
+ 

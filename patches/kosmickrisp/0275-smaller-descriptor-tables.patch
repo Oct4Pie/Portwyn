@@ -1,0 +1,30 @@
+Subject: kk: smaller descriptor tables for Zink and Wine OpenGL
+
+Zink games get 2 M slots and Wine's OpenGL helper 256 K, in place of the
+largest table.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0274.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1303,12 +1303,15 @@ msc_heap_slots(const struct kk_device *dev)
+       return MSC_MAX_SLOTS;
+    const struct vk_app_info *info = &dev->vk.physical->instance->app_info;
+    const char *app = info->app_name, *engine = info->engine_name;
++   /* Wine's OpenGL helper only allocates and exports memory. */
++   if (engine && !strcmp(engine, "Wine WGL"))
++      return 256 * 1024;
++   /* Zink enables every descriptor feature but its sets have a fixed size. */
++   if (engine && !strcmp(engine, "mesa zink"))
++      return app && (!strcmp(app, "labwc") || !strcmp(app, "Xwayland") ||
++                     !strcmp(app, "explorer.exe")) ? 256 * 1024 : 2 * 1024 * 1024;
+    if (!app || !engine)
+       return MSC_MAX_SLOTS;
+-   if (!strcmp(engine, "mesa zink") &&
+-       (!strcmp(app, "labwc") || !strcmp(app, "Xwayland") ||
+-        !strcmp(app, "explorer.exe")))
+-      return 256 * 1024;
+    if (dev->vk.enabled_features.descriptorBindingVariableDescriptorCount)
+       return MSC_MAX_SLOTS;
+    if (!strcmp(engine, "DXVK") ||

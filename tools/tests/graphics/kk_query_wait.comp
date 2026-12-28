@@ -1,0 +1,11 @@
+#version 450
+/* Keeps the GPU busy for a while. */
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint rounds; };
+layout(set = 0, binding = 0) buffer Out { uint value[]; };
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    for (uint i = 0; i < rounds; i++)
+        x = x * 1664525u + (x >> 7) + 1013904223u;
+    value[gl_GlobalInvocationID.x & 1023u] = x;
+}

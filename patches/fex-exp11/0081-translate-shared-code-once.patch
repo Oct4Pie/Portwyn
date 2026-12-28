@@ -1,0 +1,58 @@
+Subject: Translate code that threads reach together once
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0080
+Upstream: idea from https://github.com/FEX-Emu/FEX/pull/6081 (open), other code
+
+Each thread that missed on the same address translated it. Now they wait for
+the first one. The lock is one of 1024, by address, and is only taken when a
+block isn't found.
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 911f141..12511b8 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -20,6 +20,7 @@
+ #include <FEXCore/fextl/unordered_map.h>
+ #include <FEXCore/fextl/vector.h>
+ 
++#include <array>
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+@@ -406,6 +407,9 @@ public:
+ 
+   FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
+ 
++  // Held while the code at an address is translated. Picked by address, and nested in CodeInvalidationMutex.
++  std::array<FEXCore::Utils::WritePriorityMutex::Mutex, 1024> EntryLocks;
++
+   uint32_t StrictSplitLockMutex {};
+ 
+   FEXCore::HostFeatures HostFeatures;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index ff64a64..3b76e0b 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1381,6 +1381,22 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     }
+   }
+ 
++  // Several threads often reach new code together. Let one of them translate it.
++  auto& EntryMutex = EntryLocks[(GuestRIP ^ GuestRIP >> 10 ^ GuestRIP >> 20) % EntryLocks.size()];
++  std::unique_lock EntryLock(EntryMutex, std::try_to_lock);
++  if (!EntryLock) {
++    // Readers wake together, writers one after the other.
++    EntryMutex.lock_shared();
++    EntryMutex.unlock_shared();
++    if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
++      return HostCode;
++    }
++    EntryLock.lock();
++  }
++  if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
++    return HostCode;
++  }
++
+   if (CodeReuseEnabled()) {
+     if (auto Host = TryReuseBlock(Thread, GuestRIP)) {
+       return Host;

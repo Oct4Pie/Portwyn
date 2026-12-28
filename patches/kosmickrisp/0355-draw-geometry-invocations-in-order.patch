@@ -1,0 +1,116 @@
+Subject: kk: draw geometry shader invocations in order
+
+An object group drew one invocation for all of its primitives before the next
+invocation, so overlapping primitives came out in the wrong order. Shaders
+that write each invocation to its own layer keep large groups.
+
+Tessellation with several geometry invocations still has the old order.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0354.
+Upstream: main has no shader converter path.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -4263,12 +4263,13 @@ kk_draw_msc_tess(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    const bool strip = data->prim == MESA_PRIM_LINE_STRIP || data->prim == MESA_PRIM_TRIANGLE_STRIP ||
+                       data->prim == MESA_PRIM_LINE_STRIP_ADJACENCY;
+    /* The converted object stage reads 16 and 32-bit indices, and has no fans or
+-    * triangle strips with adjacency. */
++    * triangle strips with adjacency. It winds a strip from the start of a group. */
+    const bool byte_indices = data->indexed && data->index_buffer_el_size_B == 1;
+    const bool unroll = byte_indices || kk_msc_reads_past_indices(cmd, data) ||
+       (!vs->msc.tess.tessellated &&
+        ((strip && data->indexed && data->restart) || data->prim == MESA_PRIM_TRIANGLE_FAN ||
+-        data->prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY));
++        data->prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY ||
++        (vs->msc.tess.gs_ordered && data->prim == MESA_PRIM_TRIANGLE_STRIP)));
+    /* The indirect setup below applies a draw count or condition, but the unroll
+     * runs before it and would work through the leftover draws. */
+    const char *skip =
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -65,7 +65,7 @@ struct kk_msc_shader {
+    uint32_t emulation;
+    struct kk_msc_recipe *recipe;
+    struct {
+-      bool enabled, tessellated, geometry;
++      bool enabled, tessellated, geometry, gs_ordered;
+       uint8_t output_primitive;
+       uint16_t patches_per_group, input_points, threads_per_patch, mesh_primitives;
+       uint16_t gs_instances, vertex_size;
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4560,6 +4560,8 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+       shaders[i] = container_of(out[i], struct kk_shader, vk);
+    if (ok)
+       ok = msc_tess_pipeline(dev, shaders, count, state, inputs, tcs >= 0, gs >= 0, fs >= 0, reason);
++   if (ok && gs >= 0)
++      shaders[0]->msc.tess.gs_ordered = msc_invocations_need_order(infos[gs].nir);
+    if (ok && keyed && !cached)
+       msc_tess_cache_store(dev, extras_key);
+    if (ok && !msc_building_variant && kk_msc_observed_enabled() &&
+@@ -5507,6 +5509,11 @@ msc_emulation_layout(struct kk_shader *vs, enum mesa_prim mode, uint32_t index_s
+       instance_mode = debug_get_num_option("PORTWYN_KK_MSC_GS_INSTANCE_MODE", 0);
+    l->stride = max_prims * vertices;
+    l->overlap = prims[prim].overlap;
++   /* A group draws one invocation for all its primitives before the next. */
++   if (vs->msc.tess.gs_ordered) {
++      max_prims = 1;
++      l->stride = l->overlap ? 1 : vertices;
++   }
+    l->info.topology = prims[prim].ir;
+    l->info.threads_per_patch = vertices;
+    l->info.max_input_primitives = gs_max;
+diff --git a/src/kosmickrisp/vulkan/kk_msc_geometry.h b/src/kosmickrisp/vulkan/kk_msc_geometry.h
+--- a/src/kosmickrisp/vulkan/kk_msc_geometry.h
++++ b/src/kosmickrisp/vulkan/kk_msc_geometry.h
+@@ -190,3 +190,45 @@ msc_lower_provoking_vertex(nir_shader *nir, uint64_t slots)
+    msc_add_runtime(nir);
+    return true;
+ }
++
++static bool
++msc_is_invocation_id(nir_scalar s)
++{
++   s = nir_scalar_chase_movs(s);
++   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
++      const nir_scalar a = nir_scalar_chase_alu_src(s, 0), b = nir_scalar_chase_alu_src(s, 1);
++      return (nir_scalar_is_const(a) && msc_is_invocation_id(b)) ||
++             (nir_scalar_is_const(b) && msc_is_invocation_id(a));
++   }
++   if (!nir_scalar_is_intrinsic(s)) return false;
++   nir_intrinsic_instr *intr = nir_def_as_intrinsic(s.def);
++   if (intr->intrinsic == nir_intrinsic_load_invocation_id) return true;
++   if (intr->intrinsic != nir_intrinsic_load_deref) return false;
++   const nir_variable *var = nir_intrinsic_get_var(intr, 0);
++   return var && var->data.mode == nir_var_system_value &&
++          var->data.location == SYSTEM_VALUE_INVOCATION_ID;
++}
++
++/* Whether the invocations of a primitive must be drawn before those of the next.
++ * They needn't when each invocation has a layer of its own. */
++static bool
++msc_invocations_need_order(nir_shader *gs)
++{
++   if (gs->info.gs.invocations <= 1) return false;
++   unsigned layers = 0;
++   nir_foreach_function_impl(impl, gs) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic) continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_store_deref) continue;
++            const nir_variable *var = nir_intrinsic_get_var(intr, 0);
++            if (!var || var->data.mode != nir_var_shader_out ||
++                var->data.location != VARYING_SLOT_LAYER) continue;
++            if (!msc_is_invocation_id(nir_get_scalar(intr->src[1].ssa, 0))) return true;
++            layers++;
++         }
++      }
++   }
++   return !layers;
++}

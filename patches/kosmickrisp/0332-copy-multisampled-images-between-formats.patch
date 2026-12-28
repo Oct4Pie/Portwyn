@@ -1,0 +1,47 @@
+Subject: kk: copy multisampled images between formats
+
+Metal stores the samples of a texel next to each other in a buffer. The row
+size left them out: most samples were wrong and the copy wrote past the buffer.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0331.
+Upstream: same code in Mesa main. No request found.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/kosmickrisp/vulkan/kk_cmd_copy.c
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_copy.c b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_copy.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+@@ -225,8 +225,10 @@ kk_buffered_copy_init(struct kk_buffered_copy *copy, struct kk_image *src,
+    const enum pipe_format dst_format = kk_copy_aspect_format(
+       dst_plane->layout.format.pipe, region->dstSubresource.aspectMask,
+       &copy->dst_options);
++   const uint32_t samples = src_plane->layout.sample_count_sa;
+    if (util_format_get_blocksize(src_format) !=
+-       util_format_get_blocksize(dst_format))
++          util_format_get_blocksize(dst_format) ||
++       samples != dst_plane->layout.sample_count_sa)
+       return false;
+ 
+    const uint32_t depth = region->extent.depth;
+@@ -259,7 +261,8 @@ kk_buffered_copy_init(struct kk_buffered_copy *copy, struct kk_image *src,
+        !copy->dst_size.y)
+       return false;
+ 
+-   copy->stride_B = width_el * util_format_get_blocksize(src_format);
++   /* Metal stores the samples of a texel next to each other. */
++   copy->stride_B = width_el * util_format_get_blocksize(src_format) * samples;
+    copy->slice_size_B = (uint64_t)copy->stride_B * height_el;
+    copy->size_B = copy->slice_size_B * copy->slice_count;
+    return true;
+@@ -387,8 +390,9 @@ copy_image(struct kk_cmd_buffer *cmd, struct kk_image *src, uint32_t src_index,
+    }
+ }
+ 
+-/* Metal wants offsets that are multiples of the texel size, 16 at most. */
+-#define KK_COPY_ALIGNMENT 16u
++/* Metal wants offsets that are multiples of a texel with all of its samples:
++ * 8 times 16 bytes at most. */
++#define KK_COPY_ALIGNMENT 128u
+ 
+ /* Copies the regions that Metal can't copy between the images through a
+  * buffer: all of them into it, then all of them out of it. With a NULL buffer

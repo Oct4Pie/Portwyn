@@ -1,0 +1,472 @@
+Reuse independent vertex and pixel stage translations on PSO misses.
+
+Base: ValveSoftware/vkd3d-proton 30b0eb9 plus 0013, 0023 and 0025.
+Experimental only. PORTWYN_VKD3D_STAGE_CACHE=1 enables a 20 MiB FIFO per
+device only with VN_PORTWYN_DRAW_SKIP=0. The trace value logs successful
+inserts and hits. The ordinary
+pipeline cache, PSO validation and shader linking remain in place.
+Use VKD3D's existing varints for large SPIR-V copies and decode outside
+the cache mutex. Use an unsigned shift for the high bits of a word.
+The codec is unchanged between the pin and upstream at
+https://github.com/HansKristian-Work/vkd3d-proton/blob/91320c71a02fcd8852d427c73c8e7cd2351cdb14/libs/vkd3d/cache.c#L80-L167
+
+Keep the disk cache all-or-nothing as in
+https://github.com/HansKristian-Work/vkd3d-proton/pull/1029 and leave
+late compilation from https://github.com/HansKristian-Work/vkd3d-proton/pull/1232
+intact. Trailing identity mappings are equivalent at the only consumer,
+https://github.com/HansKristian-Work/dxil-spirv/blob/34f0ff845eb7f1ca76ca8df5d1593d6913f19e9c/opcodes/dxil/dxil_resources.cpp#L491-L505
+in the pinned dxil-spirv. Only ignore the immediate sample count after
+the linked compiler reports no use. Both sample-count and sample-position
+instructions go through build_rasterizer_sample_count on this pin:
+https://github.com/HansKristian-Work/dxil-spirv/blob/34f0ff845eb7f1ca76ca8df5d1593d6913f19e9c/opcodes/dxil/dxil_sampling.cpp#L1949-L1999 This only memoizes translation after the pipeline cache misses.
+
+diff --git a/include/vkd3d_shader.h b/include/vkd3d_shader.h
+index e7d7efe..98c5f15 100644
+--- a/include/vkd3d_shader.h
++++ b/include/vkd3d_shader.h
+@@ -646,6 +646,7 @@ struct vkd3d_shader_compile_arguments
+     uint32_t nv_shader_extn_uav_space;
+ 
+     bool last_pre_rasterization;
++    bool *portwyn_sample_count_unused;
+ 
+     struct
+     {
+diff --git a/libs/vkd3d-shader/dxil.c b/libs/vkd3d-shader/dxil.c
+index b2f8faf..a29abd9 100644
+--- a/libs/vkd3d-shader/dxil.c
++++ b/libs/vkd3d-shader/dxil.c
+@@ -1682,6 +1682,10 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
+         goto end;
+     }
+ 
++    if (compiler_args && compiler_args->portwyn_sample_count_unused)
++        *compiler_args->portwyn_sample_count_unused = dxil_spv_converter_uses_shader_feature(
++                converter, DXIL_SPV_SHADER_FEATURE_RASTERIZER_SAMPLE_COUNT_UNUSED) == DXIL_SPV_TRUE;
++
+     /* Late replacement for mesh shaders. */
+     if (shader_interface_info->stage == VK_SHADER_STAGE_MESH_BIT_EXT &&
+             vkd3d_shader_replace(hash, &spirv->code, &spirv->size))
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 60b12c4..cd09bb2 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -3897,6 +3897,7 @@ static void d3d12_device_destroy(struct d3d12_device *device)
+     size_t i, j;
+ 
+     d3d_destruction_notifier_free(&device->destruction_notifier);
++    portwyn_stage_cache_cleanup(device);
+ 
+     if (device->internal_sparse_queue)
+         d3d12_device_unmap_vkd3d_queue(device->internal_sparse_queue, NULL);
+@@ -10738,6 +10739,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+     d3d12_device_reserve_internal_sparse_queue(device);
+     d3d_destruction_notifier_init(&device->destruction_notifier, (IUnknown*)&device->ID3D12Device_iface);
+     d3d12_device_open_kmt(device);
++    portwyn_stage_cache_init(device);
+     return S_OK;
+ 
+ out_cleanup_descriptor_qa_global_info:
+diff --git a/libs/vkd3d/cache.c b/libs/vkd3d/cache.c
+--- a/libs/vkd3d/cache.c
++++ b/libs/vkd3d/cache.c
+@@ -78,5 +78,5 @@
+ #define VKD3D_PIPELINE_BLOB_CHUNK_ALIGN 8
+ 
+-static size_t vkd3d_compute_size_varint(const uint32_t *words, size_t word_count)
++size_t vkd3d_compute_size_varint(const uint32_t *words, size_t word_count)
+ {
+     size_t size = 0;
+@@ -101,5 +101,5 @@
+ }
+ 
+-static uint8_t *vkd3d_encode_varint(uint8_t *buffer, const uint32_t *words, size_t word_count)
++uint8_t *vkd3d_encode_varint(uint8_t *buffer, const uint32_t *words, size_t word_count)
+ {
+     uint32_t w;
+@@ -141,5 +141,5 @@
+ }
+ 
+-static bool vkd3d_decode_varint(uint32_t *words, size_t words_size, const uint8_t *buffer, size_t buffer_size)
++bool vkd3d_decode_varint(uint32_t *words, size_t words_size, const uint8_t *buffer, size_t buffer_size)
+ {
+     size_t offset = 0;
+@@ -159,5 +159,5 @@
+                 return false;
+ 
+-            *w |= (buffer[offset] & 0x7f) << shift;
++            *w |= (buffer[offset] & 0x7fu) << shift;
+             shift += 7;
+         } while (buffer[offset++] & 0x80);
+diff --git a/libs/vkd3d/portwyn_stage_cache.h b/libs/vkd3d/portwyn_stage_cache.h
+new file mode 100644
+--- /dev/null
++++ b/libs/vkd3d/portwyn_stage_cache.h
+@@ -0,0 +1,281 @@
++/* Reuse successful, independent graphics stages across PSO misses on one device.
++ * Cached code is immutable. Each PSO owns its own copy, just as on a disk hit. */
++#define PORTWYN_STAGE_BUDGET (20u * 1024u * 1024u)
++#define PORTWYN_STAGE_LIMIT (1024u * 1024u)
++
++struct portwyn_stage_key
++{
++    struct vkd3d_shader_interface_info iface;
++    struct vkd3d_shader_compile_arguments args;
++    struct vkd3d_shader_descriptor_binding ubo;
++    struct vkd3d_shader_descriptor_binding offset;
++};
++
++struct portwyn_stage_entry
++{
++    struct vkd3d_shader_code spirv;
++    size_t stored_size;
++    LONG refcount;
++    unsigned int samples;
++    bool samples_unused;
++    size_t key_size;
++    unsigned char key[];
++};
++
++struct portwyn_stage_cache
++{
++    pthread_mutex_t lock;
++    struct portwyn_stage_entry *ring[256];
++    unsigned int head, count;
++    size_t bytes;
++    bool trace;
++};
++
++void portwyn_stage_cache_init(struct d3d12_device *device)
++{
++    struct portwyn_stage_cache *cache;
++    char mode[16];
++    char path[4096];
++
++    device->portwyn_stages = NULL;
++    if (!vkd3d_get_env_var("PORTWYN_VKD3D_STAGE_CACHE", mode, sizeof(mode)) ||
++            (strcmp(mode, "1") && strcmp(mode, "trace")) ||
++            vkd3d_get_env_var("VKD3D_SHADER_OVERRIDE", path, sizeof(path)) ||
++            vkd3d_get_env_var("VKD3D_SHADER_DUMP_PATH", path, sizeof(path)) ||
++            VKD3D_CONFIG_FLAG_IS_SET(PIPELINE_LIBRARY_SANITIZE_SPIRV) ||
++            VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS) ||
++            VKD3D_CONFIG_FLAG_IS_SET(EXTENDED_DEBUG_UTILS))
++        return;
++    /* Faster translation can reach a draw before its host pipeline is ready. */
++    if (!vkd3d_get_env_var("VN_PORTWYN_DRAW_SKIP", path, sizeof(path)) || strcmp(path, "0"))
++    {
++        fprintf(stderr, "PORTWYN_STAGE disabled: requires VN_PORTWYN_DRAW_SKIP=0\n");
++        return;
++    }
++
++    if (!(cache = vkd3d_calloc(1, sizeof(*cache))))
++        return;
++    if (pthread_mutex_init(&cache->lock, NULL))
++    {
++        vkd3d_free(cache);
++        return;
++    }
++    cache->trace = !strcmp(mode, "trace");
++    device->portwyn_stages = cache;
++}
++
++static void portwyn_stage_release(struct portwyn_stage_entry *entry)
++{
++    if (!InterlockedDecrement(&entry->refcount))
++    {
++        vkd3d_shader_free_shader_code(&entry->spirv);
++        vkd3d_free(entry);
++    }
++}
++
++static void portwyn_stage_evict(struct portwyn_stage_cache *cache)
++{
++    struct portwyn_stage_entry *entry = cache->ring[cache->head];
++    cache->bytes -= sizeof(*entry) + entry->key_size + entry->stored_size;
++    portwyn_stage_release(entry);
++    cache->head = (cache->head + 1) % ARRAY_SIZE(cache->ring);
++    cache->count--;
++}
++
++void portwyn_stage_cache_cleanup(struct d3d12_device *device)
++{
++    struct portwyn_stage_cache *cache = device->portwyn_stages;
++    if (!cache)
++        return;
++    while (cache->count)
++        portwyn_stage_evict(cache);
++    pthread_mutex_destroy(&cache->lock);
++    vkd3d_free(cache);
++}
++
++/* Compare the bytecode and the actual arrays, never transient pointer values.
++ * Extensions and quirks are immutable and owned by this device. */
++static struct portwyn_stage_entry *portwyn_stage_prepare(const struct vkd3d_shader_code *dxbc,
++        const struct vkd3d_shader_interface_info *iface, const struct vkd3d_shader_compile_arguments *args)
++{
++    struct portwyn_stage_key key = {0};
++    struct portwyn_stage_entry *entry;
++    size_t bindings, constants, parameters, swizzles, size;
++    unsigned char *p;
++
++    if ((iface->stage != VK_SHADER_STAGE_VERTEX_BIT && iface->stage != VK_SHADER_STAGE_FRAGMENT_BIT) ||
++            iface->xfb_info || iface->stage_input_map || iface->stage_output_map ||
++            iface->root_signature_blob || iface->root_parameter_mappings ||
++            !iface->push_constant_ubo_binding || !iface->offset_buffer_binding ||
++            iface->binding_count > 1024 || iface->push_constant_buffer_count > 64 ||
++            args->parameter_count > 3 || args->output_swizzle_count > 8 ||
++            !dxbc->code || !dxbc->size || dxbc->size > PORTWYN_STAGE_LIMIT)
++        return NULL;
++#ifdef VKD3D_ENABLE_DESCRIPTOR_QA
++    if (iface->descriptor_qa_payload_binding || iface->descriptor_qa_control_binding)
++        return NULL;
++#endif
++
++    bindings = iface->binding_count * sizeof(*iface->bindings);
++    constants = iface->push_constant_buffer_count * sizeof(*iface->push_constant_buffers);
++    parameters = args->parameter_count * sizeof(*args->parameters);
++    /* dxil-spirv leaves components unchanged beyond the array. Trailing
++     * identity entries have exactly the same effect as absent entries. */
++    key.args = *args;
++    while (key.args.output_swizzle_count &&
++            args->output_swizzles[key.args.output_swizzle_count - 1] == VKD3D_NO_SWIZZLE)
++        key.args.output_swizzle_count--;
++    swizzles = key.args.output_swizzle_count * sizeof(*args->output_swizzles);
++    size = sizeof(key) + bindings + constants + parameters + swizzles + dxbc->size;
++    if (!(entry = vkd3d_malloc(sizeof(*entry) + size)))
++        return NULL;
++
++    key.iface = *iface;
++    key.ubo = *iface->push_constant_ubo_binding;
++    key.offset = *iface->offset_buffer_binding;
++    key.iface.push_constant_ubo_binding = NULL;
++    key.iface.offset_buffer_binding = NULL;
++    key.iface.bindings = NULL;
++    key.iface.push_constant_buffers = NULL;
++    key.args.parameters = NULL;
++    key.args.output_swizzles = NULL;
++
++    entry->key_size = size;
++    entry->samples = 0;
++    entry->samples_unused = false;
++    p = entry->key;
++    memcpy(p, &key, sizeof(key));
++    p += sizeof(key);
++    if (bindings)
++        memcpy(p, iface->bindings, bindings);
++    p += bindings;
++    if (constants)
++        memcpy(p, iface->push_constant_buffers, constants);
++    p += constants;
++    if (parameters)
++        memcpy(p, args->parameters, parameters);
++    if (args->parameter_count == 1 &&
++            args->parameters[0].name == VKD3D_SHADER_PARAMETER_NAME_RASTERIZER_SAMPLE_COUNT &&
++            args->parameters[0].type == VKD3D_SHADER_PARAMETER_TYPE_IMMEDIATE_CONSTANT &&
++            args->parameters[0].data_type == VKD3D_SHADER_PARAMETER_DATA_TYPE_UINT32)
++    {
++        struct vkd3d_shader_parameter param = args->parameters[0];
++        entry->samples = param.immediate_constant.u32;
++        param.immediate_constant.u32 = 0;
++        memcpy(p, &param, sizeof(param));
++    }
++    p += parameters;
++    if (swizzles)
++        memcpy(p, args->output_swizzles, swizzles);
++    memcpy(p + swizzles, dxbc->code, dxbc->size);
++    return entry;
++}
++
++static bool portwyn_stage_store(struct portwyn_stage_entry *entry, const struct vkd3d_shader_code *src)
++{
++    size_t words = src->size / sizeof(uint32_t);
++    size_t size = src->size;
++    void *copy;
++
++    if (size >= 4096 && !(size % sizeof(uint32_t)))
++    {
++        size_t packed = vkd3d_compute_size_varint(src->code, words);
++        if (packed < size)
++            size = packed;
++    }
++    if (!(copy = vkd3d_malloc(size)))
++        return false;
++    if (size < src->size)
++        vkd3d_encode_varint(copy, src->code, words);
++    else
++        memcpy(copy, src->code, size);
++    entry->spirv = *src;
++    entry->spirv.code = copy;
++    entry->stored_size = size;
++    entry->refcount = 1;
++    return true;
++}
++
++static bool portwyn_stage_restore(struct vkd3d_shader_code *dst, const struct portwyn_stage_entry *entry)
++{
++    const struct vkd3d_shader_code *src = &entry->spirv;
++    void *copy;
++
++    if (!(copy = vkd3d_malloc(src->size)))
++        return false;
++    if (entry->stored_size == src->size)
++        memcpy(copy, src->code, src->size);
++    else if (!vkd3d_decode_varint(copy, src->size / sizeof(uint32_t), src->code, entry->stored_size))
++    {
++        vkd3d_free(copy);
++        return false;
++    }
++    *dst = *src;
++    dst->code = copy;
++    return true;
++}
++
++static int portwyn_compile_stage(struct portwyn_stage_cache *cache, const struct vkd3d_shader_code *dxbc,
++        struct vkd3d_shader_code *spirv, struct vkd3d_shader_code_debug *debug,
++        const struct vkd3d_shader_interface_info *iface, const struct vkd3d_shader_compile_arguments *args)
++{
++    struct portwyn_stage_entry *entry, *other;
++    struct vkd3d_shader_compile_arguments compile_args;
++    unsigned int i;
++    size_t bytes, resident;
++    int ret;
++
++    if (!cache || debug || !(entry = portwyn_stage_prepare(dxbc, iface, args)))
++        return vkd3d_shader_compile_dxbc(dxbc, spirv, debug, 0, iface, args);
++
++    pthread_mutex_lock(&cache->lock);
++    for (i = 0; i < cache->count; i++)
++    {
++        other = cache->ring[(cache->head + i) % ARRAY_SIZE(cache->ring)];
++        /* Only the compiler can certify that the source never consumed this value. */
++        if ((other->samples_unused || entry->samples == other->samples) &&
++                entry->key_size == other->key_size && !memcmp(entry->key, other->key, entry->key_size))
++        {
++            bool restored;
++
++            /* Eviction can run while this PSO is decoding its own copy. */
++            InterlockedIncrement(&other->refcount);
++            pthread_mutex_unlock(&cache->lock);
++            restored = portwyn_stage_restore(spirv, other);
++            portwyn_stage_release(other);
++            vkd3d_free(entry);
++            if (!restored)
++                return vkd3d_shader_compile_dxbc(dxbc, spirv, debug, 0, iface, args);
++            if (cache->trace)
++                fprintf(stderr, "PORTWYN_STAGE hit %u %zu\n", (unsigned int)iface->stage, spirv->size);
++            return 0;
++        }
++    }
++    pthread_mutex_unlock(&cache->lock);
++
++    /* Let simultaneous misses compile independently. Never hold the lock over translation. */
++    compile_args = *args;
++    compile_args.portwyn_sample_count_unused = &entry->samples_unused;
++    ret = vkd3d_shader_compile_dxbc(dxbc, spirv, debug, 0, iface, &compile_args);
++    if (ret < 0 || !spirv->code || !spirv->size || spirv->size > PORTWYN_STAGE_LIMIT ||
++            (spirv->meta.flags & VKD3D_SHADER_META_FLAG_REPLACED) || !portwyn_stage_store(entry, spirv))
++    {
++        vkd3d_free(entry);
++        return ret;
++    }
++
++    bytes = sizeof(*entry) + entry->key_size + entry->stored_size;
++    pthread_mutex_lock(&cache->lock);
++    while (cache->count == ARRAY_SIZE(cache->ring) || cache->bytes + bytes > PORTWYN_STAGE_BUDGET)
++        portwyn_stage_evict(cache);
++    cache->ring[(cache->head + cache->count) % ARRAY_SIZE(cache->ring)] = entry;
++    cache->bytes += bytes;
++    resident = cache->bytes;
++    cache->count++;
++    pthread_mutex_unlock(&cache->lock);
++    if (cache->trace)
++        fprintf(stderr, "PORTWYN_STAGE miss %u %zu %zu %zu %u %u\n",
++                (unsigned int)iface->stage, spirv->size, bytes, resident, args->parameter_count,
++                args->output_swizzle_count);
++    return ret;
++}
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index 8a552e2..d3b8d40 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -3292,6 +3292,8 @@ static HRESULT vkd3d_setup_shader_stage(struct d3d12_pipeline_state *state, stru
+         return S_OK;
+ }
+ 
++#include "portwyn_stage_cache.h"
++
+ static HRESULT vkd3d_compile_shader_stage(struct d3d12_pipeline_state *state, struct d3d12_device *device,
+         VkShaderStageFlagBits stage, const D3D12_SHADER_BYTECODE *code,
+         struct vkd3d_shader_code *spirv_code, struct vkd3d_shader_code_debug *spirv_code_debug)
+@@ -3319,8 +3321,8 @@ static HRESULT vkd3d_compile_shader_stage(struct d3d12_pipeline_state *state, st
+                 device->descriptor_qa_global_info, dxbc.code, dxbc.size);
+         d3d12_pipeline_state_init_compile_arguments(state, device, stage, &compile_args);
+ 
+-        if ((ret = vkd3d_shader_compile_dxbc(&dxbc, spirv_code, spirv_code_debug,
+-                0, &shader_interface, &compile_args)) < 0)
++        if ((ret = portwyn_compile_stage(device->portwyn_stages, &dxbc, spirv_code, spirv_code_debug,
++                &shader_interface, &compile_args)) < 0)
+         {
+             WARN("Failed to compile shader, vkd3d result %d.\n", ret);
+             return hresult_from_vkd3d_result(ret);
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -5874,6 +5874,12 @@ int vkd3d_nv_shader_init(struct d3d12_device *device);
+ void vkd3d_nv_shader_cleanup(struct d3d12_device *device);
+ struct vkd3d_nv_shader_extn d3d12_device_get_nv_shader_extn(struct d3d12_device *device);
+ 
++size_t vkd3d_compute_size_varint(const uint32_t *words, size_t word_count);
++uint8_t *vkd3d_encode_varint(uint8_t *buffer, const uint32_t *words, size_t word_count);
++bool vkd3d_decode_varint(uint32_t *words, size_t words_size, const uint8_t *buffer, size_t buffer_size);
++void portwyn_stage_cache_init(struct d3d12_device *device);
++void portwyn_stage_cache_cleanup(struct d3d12_device *device);
++
+ struct d3d12_device
+ {
+     d3d12_device_iface ID3D12Device_iface;
+@@ -5951,6 +5957,7 @@ struct d3d12_device
+     struct vkd3d_sampler_state sampler_state;
+     struct vkd3d_shader_debug_ring debug_ring;
+     struct vkd3d_pipeline_library_disk_cache disk_cache;
++    struct portwyn_stage_cache *portwyn_stages;
+     struct vkd3d_global_descriptor_buffer global_descriptor_buffer;
+     struct vkd3d_address_binding_tracker address_binding_tracker;
+     rwlock_t vertex_input_lock;
+diff --git a/subprojects/dxil-spirv/dxil_converter.cpp b/subprojects/dxil-spirv/dxil_converter.cpp
+index a2c80df..e7dc9fc 100644
+--- a/subprojects/dxil-spirv/dxil_converter.cpp
++++ b/subprojects/dxil-spirv/dxil_converter.cpp
+@@ -150,6 +150,9 @@ bool Converter::shader_requires_feature(ShaderFeature feature) const
+ 		return impl->builder().hasCapability(spv::CapabilityFloat16) ||
+ 		       impl->builder().hasCapability(spv::CapabilityInt16);
+ 
++	case ShaderFeature::RasterizerSampleCountUnused:
++		return !impl->rasterizer_sample_count_id;
++
+ 	default:
+ 		return false;
+ 	}
+diff --git a/subprojects/dxil-spirv/dxil_converter.hpp b/subprojects/dxil-spirv/dxil_converter.hpp
+index 9bca21f..4e7e39d 100644
+--- a/subprojects/dxil-spirv/dxil_converter.hpp
++++ b/subprojects/dxil-spirv/dxil_converter.hpp
+@@ -1024,6 +1024,7 @@ struct NonSemanticDebugInfo
+ enum class ShaderFeature
+ {
+ 	Native16BitOperations = 0,
++	RasterizerSampleCountUnused,
+ 	Count
+ };
+ 
+diff --git a/subprojects/dxil-spirv/dxil_spirv_c.h b/subprojects/dxil-spirv/dxil_spirv_c.h
+index 355aa50..02385da 100644
+--- a/subprojects/dxil-spirv/dxil_spirv_c.h
++++ b/subprojects/dxil-spirv/dxil_spirv_c.h
+@@ -514,6 +514,7 @@ typedef enum dxil_spv_option
+ typedef enum dxil_spv_shader_feature
+ {
+ 	DXIL_SPV_SHADER_FEATURE_NATIVE_16BIT_OPERATIONS = 0,
++	DXIL_SPV_SHADER_FEATURE_RASTERIZER_SAMPLE_COUNT_UNUSED = 1,
+ 	DXIL_SPV_SHADER_FEATURE_INT_MAX = 0x7fffffff
+ } dxil_spv_shader_feature;
+ 

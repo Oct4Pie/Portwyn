@@ -1,0 +1,120 @@
+Subject: Replace a full code buffer once
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0075
+Upstream: no report or fix found, main has the same code
+
+Threads that filled the shared code buffer together each allocated a larger
+one, and changed the shared pointer to it without a lock, which can crash. Take
+a lock, and only replace the buffer that is full. Running code never takes it.
+
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index ac39051..82dc447 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -311,8 +311,7 @@ namespace CPU {
+   auto CPUBackend::AcquireNewSharedCodeBuffer() -> CodeBuffer* {
+     auto PrevCodeBuffer = CurrentCodeBuffer;
+ 
+-    // Resize the code buffer and reallocate our code size
+-    CurrentCodeBuffer = SharedCodeBuffers.StartLargerCodeBuffer();
++    CurrentCodeBuffer = SharedCodeBuffers.ReplaceCodeBuffer(PrevCodeBuffer.get());
+ 
+     RegisterForSignalHandler(std::move(PrevCodeBuffer));
+     return CurrentCodeBuffer.get();
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index ad80f5a..de8c396 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -630,11 +630,13 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
+       CodeMapWriter->ResetAfterFork();
+     }
+ 
++    LatestMutex.StealAndDropActiveLocks();
+     CodeInvalidationMutex.StealAndDropActiveLocks();
+     if (Config.StrictInProcessSplitLocks) {
+       StrictSplitLockMutex = 0;
+     }
+   } else {
++    LatestMutex.unlock();
+     CodeInvalidationMutex.unlock();
+     if (Config.StrictInProcessSplitLocks) {
+       FEXCore::Utils::SpinWaitLock::unlock(&StrictSplitLockMutex);
+@@ -644,6 +646,7 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
+ 
+ void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
+   CodeInvalidationMutex.lock();
++  LatestMutex.lock();
+   Allocator::LockBeforeFork(Thread);
+   if (Config.StrictInProcessSplitLocks) {
+     FEXCore::Utils::SpinWaitLock::lock(&StrictSplitLockMutex);
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index d087956..e3686a7 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -93,24 +93,27 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+ }
+ 
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
++  // Nothing defers signals while a thread is created.
++  auto lk = MaskSignalsAndLockMutex(LatestMutex);
+   if (!Latest) {
+     AllocateNew(INITIAL_CODE_SIZE);
+   }
+   return Latest;
+ }
+ 
+-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
++fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::ReplaceCodeBuffer(const CodeBuffer* Full) {
++  std::scoped_lock lk {LatestMutex};
+   if (!Latest) {
+-    // Allocate initial CodeBuffer and return it
+-    return GetLatest();
++    return AllocateNew(INITIAL_CODE_SIZE);
+   }
+-
+-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
+-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
+-  return AllocateNew(NewCodeBufferSize);
++  if (Latest.get() != Full) {
++    return Latest;
++  }
++  return AllocateNew(std::min<size_t>(Latest->TotalAllocationSize() * 2, MAX_CODE_SIZE));
+ }
+ 
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
++  std::scoped_lock lk {LatestMutex};
+   return AllocateNew(MAX_CODE_SIZE);
+ }
+ } // namespace FEXCore::CPU
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index dd9ce39..53e6723 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -120,9 +120,10 @@ public:
+   // This is the only CodeBuffer that data may be written to.
+   fextl::shared_ptr<CodeBuffer> GetLatest();
+ 
+-  // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
++  // Get a CodeBuffer to use instead of `Full`, which the caller holds a reference to.
++  // Allocates one with geometric growth up to an internal maximum, unless another thread already did.
+   // Subsequent calls to GetLatest will point to the returned buffer.
+-  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
++  fextl::shared_ptr<CodeBuffer> ReplaceCodeBuffer(const CodeBuffer* Full);
+ 
+   // Allocate a new CodeBuffer with maximum internal size.
+   // Subsequent calls to GetLatest will point to the returned buffer.
+@@ -130,9 +131,14 @@ public:
+ 
+   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
+ 
++protected:
++  // Guards `Latest`. Threads that start take it without CodeInvalidationMutex, so fork needs it too.
++  ForkableUniqueMutex LatestMutex;
++
+ private:
+   fextl::shared_ptr<CodeBuffer> Latest;
+ 
++  // NOTE: LatestMutex must be locked when calling this.
+   fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
+ 
+   bool NameJITBuffers {true};

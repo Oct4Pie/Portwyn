@@ -1,0 +1,12 @@
+patches/kosmickrisp/*.patch -whitespace
+patches/virglrenderer/*.patch -whitespace
+patches/moltenvk/*.patch -whitespace
+patches/moltenvk/candidates/*.patch -whitespace
+patches/mesa/*.patch -whitespace
+patches/mesa/candidates/*.patch -whitespace
+patches/fex/*.patch -whitespace
+tools/desktop/labwc-frame-trace.patch -whitespace
+tools/desktop/labwc-toplevel-process.patch -whitespace
+tools/desktop/labwc-capture-candidate.patch -whitespace
+tools/desktop/labwc-capture-identity.patch -whitespace
+tools/desktop/xwayland-frame-trace.patch -whitespace

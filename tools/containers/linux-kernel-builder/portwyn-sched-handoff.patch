@@ -1,0 +1,288 @@
+Keep both sides of a wake-then-sleep hand-off on one guest CPU (local patch
+for Linux 6.18.70).
+
+Waking a halted vCPU goes through Hypervisor.framework and is slow. Wine
+makes one round trip between two threads per wineserver call.
+
+When a task's last three sleeps each came within 5 us of its only wake, its
+next wakee is queued on the same CPU. If the waker doesn't sleep within
+10 us, a timer moves one of the two to an idle CPU, or preempts the waker if
+no CPU is idle, and the count restarts. Only the wakee's preemption check is
+skipped; other tasks woken meanwhile are checked as usual, and again after the
+timer. The timer is cancelled only once the waker itself has blocked.
+Threads that wake several others, or keep working, are placed as before.
+sched_handoff=0 on the command line turns it off.
+
+Upstream (checked 2026-12-21): not merged. "Reciprocal sync wakeups" v7 is in
+review; it needs WF_SYNC, which futex and ntsync wakes don't set, and has no
+timer. Replace this if a later version covers both.
+https://lkml.iu.edu/2610.2/14592.html
+https://github.com/sched-ext/scx/issues/4077 (pinned tasks can starve; they
+are excluded here)
+
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1129,6 +1129,11 @@
+ 	unsigned long			nvcsw;
+ 	unsigned long			nivcsw;
+ 
++	/* Wakes since this task last slept; see sched_handoff_wake(). */
++	u8				handoff_wakes;
++	u8				handoff_score;
++	u64				handoff_exec;
++
+ 	/* Monotonic time in nsecs: */
+ 	u64				start_time;
+ 
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -52,6 +52,7 @@
+ #include <linux/kprobes.h>
+ #include <linux/llist_api.h>
+ #include <linux/mmu_context.h>
++#include <linux/moduleparam.h>
+ #include <linux/mmzone.h>
+ #include <linux/mutex_api.h>
+ #include <linux/nmi.h>
+@@ -2500,8 +2501,158 @@
+ 	wakeup_preempt(rq, p, 0);
+ 
+ 	return rq;
++}
++
++/*
++ * Waking a halted vCPU goes through the host and costs several microseconds.
++ * When a task wakes one other and then sleeps, the wakee can run here instead.
++ * Expect that from tasks whose last few sleeps each came right after a wake.
++ */
++#define HANDOFF_SCORE		3
++#define HANDOFF_NS		5000
++#define HANDOFF_RESCUE_NS	10000
++
++static bool sched_handoff __read_mostly = true;
++core_param(sched_handoff, sched_handoff, bool, 0644);
++
++static DEFINE_PER_CPU(struct hrtimer, handoff_timer);
++/*
++ * The pair of the hand-off in progress, until the waker sleeps or the timer
++ * fires. Only compared, never followed.
++ */
++DEFINE_PER_CPU(struct task_struct *, handoff_waker);
++DEFINE_PER_CPU(struct task_struct *, handoff_wakee);
++
++/* The one of the pair that waits on this CPU, the wakee first. */
++static struct task_struct *handoff_waiting(struct rq *rq, struct task_struct *waker,
++					   struct task_struct *wakee)
++{
++	struct task_struct *p, *found = NULL;
++
++	list_for_each_entry(p, &rq->cfs_tasks, se.group_node) {
++		if ((p != waker && p != wakee) || task_current(rq, p) ||
++		    !task_on_rq_queued(p) || p->se.sched_delayed ||
++		    is_migration_disabled(p) || kthread_is_per_cpu(p))
++			continue;
++		if (p == wakee)
++			return p;
++		found = p;
++	}
++
++	return found;
++}
++
++/* The waker didn't sleep: give one of the two tasks another CPU. */
++static enum hrtimer_restart handoff_rescue(struct hrtimer *timer)
++{
++	struct task_struct *waker = __this_cpu_read(handoff_waker);
++	struct task_struct *wakee = __this_cpu_read(handoff_wakee);
++	struct rq *rq = this_rq();
++	struct task_struct *p;
++	struct rq_flags rf;
++	int cpu;
++
++	__this_cpu_write(handoff_waker, NULL);
++	__this_cpu_write(handoff_wakee, NULL);
++
++	rq_lock(rq, &rf);
++	if (rq->curr == waker)
++		rq->curr->handoff_score = 0;
++	update_rq_clock(rq);
++	p = handoff_waiting(rq, waker, wakee);
++	if (p) {
++		for_each_cpu_and(cpu, p->cpus_ptr, cpu_active_mask) {
++			if (!available_idle_cpu(cpu))
++				continue;
++			rq_unlock(move_queued_task(rq, &rf, p, cpu), &rf);
++			rq_lock(rq, &rf);
++			update_rq_clock(rq);
++			break;
++		}
++	}
++	/*
++	 * Do the preemption check that the wakee's wake skipped. Repeat it for
++	 * tasks woken since: theirs may have failed only because the scheduler
++	 * preferred the wakee. The check can dequeue other tasks, but not @p.
++	 */
++	list_for_each_entry(p, &rq->cfs_tasks, se.group_node) {
++		if (test_tsk_need_resched(rq->curr))
++			break;
++		if (task_current(rq, p) || task_current_donor(rq, p) ||
++		    !task_on_rq_queued(p) || p->se.sched_delayed)
++			continue;
++		wakeup_preempt(rq, p, 0);
++	}
++	rq_unlock(rq, &rf);
++
++	return HRTIMER_NORESTART;
++}
++
++static void sched_handoff_init(int cpu)
++{
++	hrtimer_setup(&per_cpu(handoff_timer, cpu), handoff_rescue,
++		      CLOCK_MONOTONIC, HRTIMER_MODE_REL_PINNED_HARD);
++}
++
++/* CPU time of the running task, so being preempted by the wakee doesn't count. */
++static u64 handoff_exec(struct task_struct *p, u64 now)
++{
++	return p->se.sum_exec_runtime + now - p->se.exec_start;
++}
++
++static void handoff_start(struct task_struct *p)
++{
++	__this_cpu_write(handoff_waker, current);
++	__this_cpu_write(handoff_wakee, p);
++	hrtimer_start(this_cpu_ptr(&handoff_timer), ns_to_ktime(HANDOFF_RESCUE_NS),
++		      HRTIMER_MODE_REL_PINNED_HARD);
++}
++
++bool sched_handoff_wake(struct task_struct *p, int cpu)
++{
++	struct task_struct *waker = current;
++	struct rq *rq = cpu_rq(cpu);
++
++	if (!sched_handoff || !in_task() || !waker->mm || !p->mm)
++		return false;
++
++	waker->handoff_exec = handoff_exec(waker, rq->clock_task + sched_clock_cpu(cpu) - rq->clock);
++	if (waker->handoff_wakes) {
++		waker->handoff_wakes = 2;
++		return false;
++	}
++	waker->handoff_wakes = 1;
++
++	/* A pinned wakee couldn't be rescued. */
++	if (waker->handoff_score < HANDOFF_SCORE || p->nr_cpus_allowed == 1 ||
++	    !cpumask_test_cpu(cpu, p->cpus_ptr) ||
++	    rq->nr_running - (rq->cfs.h_nr_queued - rq->cfs.h_nr_runnable) != 1)
++		return false;
++
++	handoff_start(p);
++	return true;
+ }
+ 
++/* @p is off the queue or delayed, but still runs here until the switch. */
++static void sched_handoff_sleep(struct rq *rq, struct task_struct *p)
++{
++	if (__this_cpu_read(handoff_waker) == p) {
++		__this_cpu_write(handoff_waker, NULL);
++		__this_cpu_write(handoff_wakee, NULL);
++		hrtimer_try_to_cancel(this_cpu_ptr(&handoff_timer));
++	}
++
++	if (!p->handoff_wakes)
++		return;
++
++	if (p->handoff_wakes > 1 ||
++	    (s64)(handoff_exec(p, rq_clock_task(rq)) - p->handoff_exec) > HANDOFF_NS)
++		p->handoff_score = 0;
++	else if (p->handoff_score < HANDOFF_SCORE)
++		p->handoff_score++;
++	p->handoff_wakes = 0;
++}
++
+ struct migration_arg {
+ 	struct task_struct		*task;
+ 	int				dest_cpu;
+@@ -3787,8 +3938,14 @@
+ 	rq = __task_rq_lock(p, &rf);
+ 	if (task_on_rq_queued(p)) {
+ 		update_rq_clock(rq);
+-		if (p->se.sched_delayed)
++		if (p->se.sched_delayed) {
+ 			enqueue_task(rq, p, ENQUEUE_NOCLOCK | ENQUEUE_DELAYED);
++			/* An earlier hand-off can have left it on this CPU. */
++			if (sched_handoff && in_task() && rq == this_rq() && p->mm &&
++			    !__this_cpu_read(handoff_waker) &&
++			    p->nr_cpus_allowed > 1 && !is_migration_disabled(p))
++				handoff_start(p);
++		}
+ 		if (!task_on_cpu(rq, p)) {
+ 			/*
+ 			 * When on_rq && !on_cpu the task is preempted, see if
+@@ -4472,6 +4629,9 @@
+ 	p->se.vlag			= 0;
+ 	p->se.rel_deadline		= 0;
+ 	INIT_LIST_HEAD(&p->se.group_node);
++
++	p->handoff_wakes		= 0;
++	p->handoff_score		= 0;
+ 
+ 	/* A delayed task cannot be in clone(). */
+ 	WARN_ON_ONCE(p->se.sched_delayed);
+@@ -6904,8 +7064,9 @@
+ 		 * for slection with proxy-exec (without proxy-exec
+ 		 * task_is_blocked() will always be false).
+ 		 */
+-		try_to_block_task(rq, prev, &prev_state,
+-				  !task_is_blocked(prev));
++		if (try_to_block_task(rq, prev, &prev_state,
++				      !task_is_blocked(prev)))
++			sched_handoff_sleep(rq, prev);
+ 		switch_count = &prev->nvcsw;
+ 	}
+ 
+@@ -8804,6 +8965,7 @@
+ 		rcuwait_init(&rq->hotplug_wait);
+ #endif
+ 		hrtick_rq_init(rq);
++		sched_handoff_init(i);
+ 		atomic_set(&rq->nr_iowait, 0);
+ 		fair_server_init(rq);
+ 
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -8755,6 +8755,9 @@
+ 
+ 		if ((wake_flags & WF_CURRENT_CPU) &&
+ 		    cpumask_test_cpu(cpu, p->cpus_ptr))
++			return cpu;
++
++		if (sched_handoff_wake(p, cpu))
+ 			return cpu;
+ 
+ 		if (!is_rd_overutilized(this_rq()->rd)) {
+@@ -8982,6 +8985,11 @@
+ 	int cse_is_idle, pse_is_idle;
+ 
+ 	if (unlikely(se == pse))
++		return;
++
++	/* The waker of a hand-off is about to sleep; see sched_handoff_wake(). */
++	if (rq == this_rq() && this_cpu_read(handoff_wakee) == p &&
++	    this_cpu_read(handoff_waker) == donor)
+ 		return;
+ 
+ 	/*
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -2388,6 +2388,10 @@
+ #define WF_MIGRATED		0x20 /* Internal use, task got migrated */
+ #define WF_CURRENT_CPU		0x40 /* Prefer to move the wakee to the current CPU. */
+ #define WF_RQ_SELECTED		0x80 /* ->select_task_rq() was called */
++
++extern bool sched_handoff_wake(struct task_struct *p, int cpu);
++DECLARE_PER_CPU(struct task_struct *, handoff_waker);
++DECLARE_PER_CPU(struct task_struct *, handoff_wakee);
+ 
+ static_assert(WF_EXEC == SD_BALANCE_EXEC);
+ static_assert(WF_FORK == SD_BALANCE_FORK);

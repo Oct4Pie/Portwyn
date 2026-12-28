@@ -1,0 +1,27 @@
+#version 460
+/* Reads one word through each kind of buffer descriptor. */
+layout(local_size_x = 1) in;
+/* One mutable binding, declared once for each type its elements take. */
+layout(set = 0, binding = 0) readonly buffer Storage { uint v[]; } storage[6];
+layout(set = 0, binding = 0) uniform Uniform { uint v; } uniforms[6];
+layout(set = 0, binding = 0) uniform utextureBuffer texels[6];
+layout(set = 0, binding = 1) uniform Block { uvec4 block; };
+layout(set = 0, binding = 2) uniform Plain { uint plain; };
+layout(set = 0, binding = 3) uniform utextureBuffer texel;
+layout(set = 0, binding = 4) buffer Out { uint o[]; };
+layout(set = 1, binding = 0) readonly buffer PushStorage { uint v[]; } push_storage;
+layout(set = 1, binding = 1) uniform utextureBuffer push_texel;
+void main() {
+    o[0] = storage[0].v[1];
+    o[1] = uniforms[1].v;
+    o[2] = texelFetch(texels[2], 1).x;
+    o[3] = storage[3].v[1];
+    o[4] = texelFetch(texels[4], 1).x;
+    o[5] = storage[5].v[1];
+    o[6] = block.y;
+    o[7] = plain;
+    o[8] = texelFetch(texel, 1).x;
+    o[9] = push_storage.v[1];
+    o[10] = texelFetch(push_texel, 1).x;
+    o[11] = storage[0].v.length();
+}

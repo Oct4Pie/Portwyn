@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ask a question
+    url: https://portwyn.app/github/discussions/categories/q-a
+    about: Questions about setup, games and settings go in Discussions.
+  - name: Chat on Discord
+    url: https://discord.gg/sUexruxmfk
+    about: Talk with other players and get quick help.
+  - name: Troubleshooting
+    url: https://portwyn.app/troubleshooting/
+    about: Fixes for common problems.

@@ -1,0 +1,39 @@
+Subject: kk: round D16 depth clears to the nearest value
+
+Metal rounds a D16 clear value down but rounds the depth that draws write to the
+nearest step, so a draw at the clear depth failed an EQUAL test.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0302.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -256,6 +256,17 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
+    }
+ }
+ 
++/* Metal rounds a depth clear down to a 16-bit value but rounds what draws
++ * write to the nearest one. Aim inside the nearest step, so that a draw at the
++ * clear depth compares equal. */
++static double
++kk_clear_depth(VkFormat format, float depth)
++{
++   if (format != VK_FORMAT_D16_UNORM || !(depth > 0.0f && depth < 1.0f))
++      return depth;
++   return MIN2((floor(depth * 65535.0 + 0.5) + 0.25) / 65535.0, 1.0);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                      const VkRenderingInfo *pRenderingInfo)
+@@ -410,7 +421,9 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+           VK_ATTACHMENT_LOAD_OP_CLEAR)
+          mtl_render_pass_attachment_descriptor_set_clear_depth(
+             attachment_descriptor,
+-            pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth);
++            kk_clear_depth(
++               iview->vk.format,
++               pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth));
+ 
+       if (renderpass_resolve)
+          mtl_render_pass_attachment_descriptor_set_depth_resolve_filter(

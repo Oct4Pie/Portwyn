@@ -1,0 +1,22 @@
+From: Portwyn contributors
+Subject: [PATCH] kk: capture test build keeps no Metal 4 pipeline archives
+
+Capture test builds only (PORTWYN_KK_TEST_GPU_TRIGGER). Metal refuses a GPU
+capture of a device with a Metal 4 archive ("Capturing Metal 4 Archive is not
+supported"). Leave Portwyn's archive cache disabled, as with
+PORTWYN_KK_METAL_CACHE_DIR=0, so no archive or pipeline data set serializer is
+created; pipelines compile without the archive cache in this build. The
+capture trigger reads PORTWYN_KK_METAL_CACHE_DIR itself and still works.
+---
+
+diff --git a/src/kosmickrisp/bridge/portwyn_metal4_cache.h b/src/kosmickrisp/bridge/portwyn_metal4_cache.h
+--- a/src/kosmickrisp/bridge/portwyn_metal4_cache.h
++++ b/src/kosmickrisp/bridge/portwyn_metal4_cache.h
+@@ -356,4 +356,7 @@
+       diskBudget = mib * 1024ull * 1024;
+    }
++#ifdef PORTWYN_KK_TEST_GPU_TRIGGER
++   return self;
++#endif
+    const char *override = getenv("PORTWYN_KK_METAL_CACHE_DIR");
+    if (override && !strcmp(override, "0"))

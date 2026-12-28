@@ -1,0 +1,495 @@
+Subject: kk: read through pushed buffer addresses without the lookup
+
+DXIL has no pointers, so each buffer address was searched for in a table of
+all buffers and every read was checked against the buffer found. D3D12 root
+buffers reach the driver as addresses in the push constants, so nearly all
+heavy D3D12 shaders paid for this.
+
+Make the first 16 pairs of push constant words root addresses as well: root
+slots 13 to 28 for draws, entries of their own for dispatches. A read-only
+load at such an address plus an offset from 0 to 4 GiB uses the root address
+directly. It has no bounds check, like Metal text; Vulkan asks for none on
+buffer addresses. Stores, atomics, other addresses, offsets that can be
+negative, loads that may not be 4-byte aligned, layouts with more than 13 sets
+and libraries with independent sets keep the lookup. Pipeline libraries now tell
+the driver about independent sets.
+
+PORTWYN_KK_MSC_ROOT_ADDRESS=0 turns it off.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0345.
+Upstream: KosmicKrisp has no DXIL path and reads the pointer in
+Metal text. dzn has the same table and lookup, no request found.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/28028
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46359
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -61,7 +61,7 @@ struct kk_msc_shader {
+    void *library;
+    char entry[128];
+    uint8_t attributes[32];
+-   bool explicit_root;
++   bool explicit_root, root_addresses;
+    uint32_t emulation;
+    struct kk_msc_recipe *recipe;
+    struct {
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -67,6 +67,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(msc_static_vertex, "PORTWYN_KK_MSC_STATIC_VERTEX", tr
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_vertex_grouped, "PORTWYN_KK_MSC_VERTEX_GROUPED", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_address_log, "PORTWYN_KK_MSC_ADDRESS_LOG", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_address_share, "PORTWYN_KK_MSC_ADDRESS_SHARE", true)
++DEBUG_GET_ONCE_BOOL_OPTION(msc_root_address, "PORTWYN_KK_MSC_ROOT_ADDRESS", true)
+ DEBUG_GET_ONCE_OPTION(msc_coherent, "PORTWYN_KK_MSC_COHERENT", "auto")
+ 
+ bool
+@@ -706,6 +707,7 @@ msc_cache_log(const char *kind, const char *result, const uint8_t key[32])
+    const char abi[] = "portwyn-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav2-coherentv1-sparsestatusv1-minlodv3-samplerorder-texelmirrorv2-customborderv2";
+    blob_write_bytes(&b, abi, sizeof(abi));
+    blob_write_uint32(&b, debug_get_option_msc_address_share() ? 2u : 1u);
++   blob_write_uint32(&b, debug_get_option_msc_root_address());
+    blob_write_uint32(&b, msc_coherent_mode());
+    /* The identical NIR has different lowering when mutable sampler features
+     * are enabled. Use the same bounded profile as the isolated worker. */
+@@ -1337,6 +1339,7 @@ msc_finish_cached_stage(struct kk_device *dev, struct vk_shader_compile_info *in
+    struct kk_msc_shader abi = {
+       .dynamic_count = record->dynamic_count, .resource_count = record->resource_count,
+       .top_size = record->top_size, .explicit_root = record->explicit_root,
++      .root_addresses = msc_root_addresses(info),
+    };
+    memcpy(abi.entry, record->entry, sizeof(abi.entry));
+    memcpy(abi.attributes, record->attributes, sizeof(abi.attributes));
+@@ -3072,7 +3075,8 @@ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info
+    IRRootSignature *root = NULL;
+    struct blob dxil;
+    blob_init(&dxil);
+-   struct kk_msc_shader abi = {.dynamic_count = dynamic_count};
++   struct kk_msc_shader abi = {.dynamic_count = dynamic_count,
++      .root_addresses = msc_root_addresses(info)};
+    nir_shader_compiler_options opts;
+    dxil_get_nir_compiler_options(&opts, SHADER_MODEL_6_6, 16 | 32 | 64, 16 | 32 | 64);
+    nir->options = &opts;
+@@ -3125,7 +3129,9 @@ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info
+                                 &vertex_static : NULL);
+    if (dev->vk.enabled_features.depthClipControl)
+       msc_lower_depth_clip_control(nir, msc_tess_front);
+-   msc_lower_buffer_addresses(nir);
++   msc_lower_buffer_addresses(nir, abi.root_addresses &&
++      (msc_worker_result ? msc_worker_ssbo_bounds : msc_ssbo_bounds(info)) !=
++      MSC_SSBO_BOUNDS_COMPONENT);
+    if (info->stage == MESA_SHADER_COMPUTE)
+       NIR_PASS(_, nir, nir_lower_system_values);
+    if (info->stage == MESA_SHADER_COMPUTE &&
+@@ -3325,6 +3331,11 @@ dxil_ready:
+          params[i].ParameterType = i < 30 ? IRRootParameterTypeSRV : IRRootParameterTypeCBV;
+          params[i].Descriptor.ShaderRegister = i < 30 ? i : 0;
+          params[i].Descriptor.RegisterSpace = i < 30 ? 0 : i;
++         if (abi.root_addresses && i >= MSC_ROOT_ADDRESS_SLOT &&
++             i < MSC_ROOT_ADDRESS_SLOT + MSC_ROOT_ADDRESSES) {
++            params[i].Descriptor.ShaderRegister = i - MSC_ROOT_ADDRESS_SLOT;
++            params[i].Descriptor.RegisterSpace = MSC_ROOT_ADDRESS_SPACE;
++         }
+          params[i].ShaderVisibility = IRShaderVisibilityAll;
+       }
+       IRVersionedRootSignatureDescriptor desc = {
+@@ -3400,8 +3411,11 @@ dxil_ready:
+       unsigned size = state ? 8 : 24;
+       if (r->sizeBytes != size || r->topLevelOffset % 8 || r->topLevelOffset > 4096 - size ||
+           !((r->space == 0 && (r->slot < (state ? 30 : info->set_layout_count) ||
+-                               (r->slot == 29 && dynamic_count))) || r->space == 30 || r->space == 31)) goto done;
+-      if (state && r->topLevelOffset != (r->space ? r->space : r->slot) * 8) goto done;
++                               (r->slot == 29 && dynamic_count))) || r->space == 30 || r->space == 31 ||
++            (r->space == MSC_ROOT_ADDRESS_SPACE && abi.root_addresses &&
++             r->slot < MSC_ROOT_ADDRESSES))) goto done;
++      if (state && r->topLevelOffset != (r->space == MSC_ROOT_ADDRESS_SPACE ?
++            MSC_ROOT_ADDRESS_SLOT + r->slot : r->space ? r->space : r->slot) * 8) goto done;
+       abi.resources[abi.resource_count++] = (struct kk_msc_resource){r->space, r->slot, r->topLevelOffset, size};
+       abi.top_size = MAX2(abi.top_size, r->topLevelOffset + size);
+    }
+@@ -4944,6 +4958,10 @@ kk_msc_bind_dispatch(struct kk_cmd_buffer *cmd, struct kk_shader *shader, uint64
+       if (r->space == 30) { entry.address = push.gpu; entry.metadata = sizeof(desc->root.push); }
+       else if (r->space == 31 && r->slot == 1) { entry.address = groups; entry.metadata = 12; }
+       else if (r->space == 31) { entry.address = rt.gpu; entry.metadata = sizeof(runtime); }
++      else if (r->space == MSC_ROOT_ADDRESS_SPACE) {
++         memcpy(&entry.address, desc->root.push + r->slot * 8, 8);
++         entry.metadata = UINT32_MAX;
++      }
+       else if (r->slot == 29 && shader->msc.dynamic_count) {
+          entry.address = dynamic; entry.metadata = (shader->msc.dynamic_count + 1) * 8;
+       }
+@@ -5070,6 +5088,14 @@ msc_push_only_reuse_enabled(void)
+    return mode;
+ }
+ 
++static void
++msc_write_root_addresses(const struct kk_shader *shader, uint64_t addresses[32],
++                         const uint8_t *push)
++{
++   if (shader->msc.root_addresses)
++      memcpy(&addresses[MSC_ROOT_ADDRESS_SLOT], push, MSC_ROOT_ADDRESSES * 8);
++}
++
+ static bool
+ msc_partial_draw_records(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+                          uint32_t draw_id, bool descriptors, bool push,
+@@ -5109,6 +5135,8 @@ msc_partial_draw_records(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+       if (!p.gpu) return false;
+       addresses[30] = p.gpu;
+    }
++   if (push || descriptors)
++      msc_write_root_addresses(shader, addresses, desc->root.push);
+    return true;
+ }
+ 
+@@ -5231,6 +5259,7 @@ kk_msc_bind_draw(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+          struct kk_ptr p = msc_draw_upload(cmd, 0, d->root.push, sizeof(d->root.push), 16);
+          if (!p.gpu) return;
+          cmd->msc_bind_last_addresses[30] = p.gpu;
++         msc_write_root_addresses(shader, cmd->msc_bind_last_addresses, d->root.push);
+          struct kk_ptr t = msc_draw_upload(cmd, 3, cmd->msc_bind_last_addresses,
+                                            sizeof(cmd->msc_bind_last_addresses), 8);
+          if (!t.gpu) { cmd->msc_bind_last.valid = false; return; }
+@@ -5296,6 +5325,7 @@ kk_msc_bind_draw(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+    struct kk_ptr draw_info = msc_draw_upload(cmd, 2, &index_type, sizeof(index_type), 16);
+    addresses[30] = push.gpu;
+    addresses[31] = rt.gpu;
++   msc_write_root_addresses(shader, addresses, desc->root.push);
+    struct kk_ptr top = msc_draw_upload(cmd, 3, addresses, sizeof(addresses), 8);
+    if (!top.gpu || !push.gpu || !rt.gpu || !draw_info.gpu) return;
+    if (kk_arg_shadow_mode()) {
+@@ -5327,6 +5357,7 @@ kk_msc_bind_draw(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+       uint64_t expect[32];
+       memcpy(expect, cmd->msc_bind_last_addresses, sizeof(expect));
+       expect[30] = addresses[30];
++      msc_write_root_addresses(shader, expect, desc->root.push);
+       static int push_reported;
+       if ((memcmp(expect, addresses, sizeof(expect)) ||
+            draw_info.gpu != cmd->msc_bind_last.draw_info) && __atomic_fetch_add(&push_reported, 1, __ATOMIC_RELAXED) < 16)
+diff --git a/src/kosmickrisp/vulkan/kk_msc_address_nir.h b/src/kosmickrisp/vulkan/kk_msc_address_nir.h
+--- a/src/kosmickrisp/vulkan/kk_msc_address_nir.h
++++ b/src/kosmickrisp/vulkan/kk_msc_address_nir.h
+@@ -94,6 +94,206 @@ msc_address_lookup(nir_builder *b, nir_def *address)
+    };
+ }
+ 
++static bool
++msc_push_constant_at(nir_scalar s, unsigned bit_size, uint64_t *offset)
++{
++   if (!nir_scalar_is_intrinsic(s) || s.def->bit_size != bit_size ||
++       nir_scalar_intrinsic_op(s) != nir_intrinsic_load_push_constant)
++      return false;
++   nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
++   if (!nir_src_is_const(load->src[0]))
++      return false;
++   *offset = nir_intrinsic_base(load) + nir_src_as_uint(load->src[0]) +
++             s.comp * (bit_size / 8);
++   return true;
++}
++
++/* The root slot whose push constants hold this address, or -1. */
++static int
++msc_root_address_slot(nir_scalar s)
++{
++   uint64_t at, high;
++   if (!msc_push_constant_at(s, 64, &at)) {
++      nir_scalar words[2];
++      if (!nir_scalar_is_alu(s))
++         return -1;
++      if (nir_scalar_alu_op(s) == nir_op_pack_64_2x32_split) {
++         words[0] = nir_scalar_chase_alu_src(s, 0);
++         words[1] = nir_scalar_chase_alu_src(s, 1);
++      } else if (nir_scalar_alu_op(s) == nir_op_pack_64_2x32) {
++         const nir_alu_src *src = &nir_def_as_alu(s.def)->src[0];
++         for (unsigned i = 0; i < 2; i++)
++            words[i] = nir_scalar_resolved(src->src.ssa, src->swizzle[i]);
++      } else {
++         return -1;
++      }
++      if (!msc_push_constant_at(words[0], 32, &at) ||
++          !msc_push_constant_at(words[1], 32, &high) || high != at + 4)
++         return -1;
++   }
++   return at % 8 == 0 && at / 8 < MSC_ROOT_ADDRESSES ? (int)(at / 8) : -1;
++}
++
++/* A 64-bit byte offset as 32 bits, if it is known to be from 0 to *bound and
++ * that fits. */
++static nir_def *
++msc_root_address_offset(nir_builder *b, struct hash_table *ranges, nir_scalar s,
++                        uint64_t *bound, unsigned depth)
++{
++   if (nir_scalar_is_const(s)) {
++      *bound = nir_scalar_as_uint(s);
++      return *bound <= UINT32_MAX ? nir_imm_int(b, *bound) : NULL;
++   }
++   if (!depth || !nir_scalar_is_alu(s))
++      return NULL;
++   const nir_op op = nir_scalar_alu_op(s);
++   if (op == nir_op_u2u64 || op == nir_op_i2i64) {
++      nir_scalar x = nir_scalar_chase_alu_src(s, 0);
++      if (x.def->bit_size != 32)
++         return NULL;
++      *bound = nir_unsigned_upper_bound(b->shader, ranges, x);
++      return op == nir_op_u2u64 || *bound <= INT32_MAX ? nir_mov_scalar(b, x) : NULL;
++   }
++   if (op != nir_op_iadd && op != nir_op_imul && op != nir_op_amul &&
++       op != nir_op_ishl)
++      return NULL;
++   uint64_t x_bound, y_bound;
++   nir_scalar y_src = nir_scalar_chase_alu_src(s, 1);
++   nir_def *x = msc_root_address_offset(b, ranges, nir_scalar_chase_alu_src(s, 0),
++                                        &x_bound, depth - 1);
++   if (!x)
++      return NULL;
++   if (op == nir_op_ishl) {
++      if (!nir_scalar_is_const(y_src) || nir_scalar_as_uint(y_src) > 31)
++         return NULL;
++      const unsigned shift = nir_scalar_as_uint(y_src);
++      *bound = x_bound << shift;
++      return *bound <= UINT32_MAX ? nir_ishl_imm(b, x, shift) : NULL;
++   }
++   nir_def *y = msc_root_address_offset(b, ranges, y_src, &y_bound, depth - 1);
++   if (!y)
++      return NULL;
++   *bound = op == nir_op_iadd ? x_bound + y_bound : x_bound * y_bound;
++   if (*bound > UINT32_MAX)
++      return NULL;
++   return op == nir_op_iadd ? nir_iadd(b, x, y) : nir_imul(b, x, y);
++}
++
++static bool
++msc_root_address_candidate(const nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   return intr->intrinsic == nir_intrinsic_load_global_constant ||
++          (intr->intrinsic == nir_intrinsic_load_global &&
++           (nir_intrinsic_access(intr) & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)));
++}
++
++static bool
++msc_has_root_address_candidate(nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (msc_root_address_candidate(instr))
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
++/* A read-only load at an address from the push constants plus an offset that
++ * can't be negative: read through the root address. Like the address itself,
++ * and like Metal text, this isn't bounds-checked. */
++static bool
++msc_lower_root_address(nir_builder *b, struct hash_table *ranges,
++                       nir_intrinsic_instr *intr, uint32_t *slots)
++{
++   enum gl_access_qualifier access = nir_intrinsic_access(intr);
++   if (access & (ACCESS_VOLATILE | ACCESS_COHERENT))
++      return false;
++   /* Smaller values are cut out of a word by their offset from the root address,
++    * which must then be word-aligned itself. */
++   if (nir_intrinsic_align(intr) < 4)
++      return false;
++   if (intr->src[0].ssa->num_components != 1)
++      return false;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *offset = NULL;
++   uint64_t total = 0;
++   nir_scalar s = nir_scalar_resolved(intr->src[0].ssa, 0);
++   int slot = msc_root_address_slot(s);
++   for (unsigned i = 0; slot < 0 && i < 8; i++) {
++      if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
++         return false;
++      nir_scalar x = nir_scalar_chase_alu_src(s, 0);
++      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
++      uint64_t bound;
++      nir_def *part = msc_root_address_offset(b, ranges, y, &bound, 6);
++      if (!part) {
++         part = msc_root_address_offset(b, ranges, x, &bound, 6);
++         x = y;
++      }
++      if (!part || (total += bound) > UINT32_MAX)
++         return false;
++      offset = offset ? nir_iadd(b, offset, part) : part;
++      s = x;
++      slot = msc_root_address_slot(s);
++   }
++   if (slot < 0)
++      return false;
++   nir_def *index = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, 0),
++      .desc_set = MSC_ROOT_ADDRESS_SPACE, .binding = slot,
++      .desc_type = nir_descriptor_type_storage_buffer);
++   nir_def *descriptor = nir_load_vulkan_descriptor(b, 2, 32, index,
++      .desc_type = nir_descriptor_type_storage_buffer);
++   nir_def *value = nir_load_ssbo(b, intr->def.num_components, intr->def.bit_size,
++      nir_channel(b, descriptor, 0), offset ? offset : nir_imm_int(b, 0),
++      .align_mul = nir_intrinsic_align_mul(intr),
++      .align_offset = nir_intrinsic_align_offset(intr),
++      .access = access | ACCESS_NON_WRITEABLE | ACCESS_IN_BOUNDS);
++   nir_def_rewrite_uses(&intr->def, value);
++   nir_instr_remove(&intr->instr);
++   *slots |= BITFIELD_BIT(slot);
++   return true;
++}
++
++static unsigned
++msc_lower_root_addresses(nir_shader *nir)
++{
++   uint32_t slots = 0;
++   unsigned loads = 0;
++   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
++   nir_foreach_function_impl(impl, nir) {
++      nir_builder b = nir_builder_create(impl);
++      unsigned before = loads;
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (msc_root_address_candidate(instr) &&
++                msc_lower_root_address(&b, ranges, nir_instr_as_intrinsic(instr), &slots))
++               ++loads;
++         }
++      }
++      nir_progress(loads != before, impl, nir_metadata_control_flow);
++   }
++   _mesa_hash_table_destroy(ranges, NULL);
++   u_foreach_bit(slot, slots) {
++      const struct glsl_struct_field field = {
++         glsl_array_type(glsl_uint_type(), 0, 4), "words",
++      };
++      nir_variable *var = nir_variable_create(nir, nir_var_mem_ssbo,
++         glsl_struct_type(&field, 1, "root_address", false), "root_address");
++      var->data.descriptor_set = MSC_ROOT_ADDRESS_SPACE;
++      var->data.binding = slot;
++      var->data.how_declared = nir_var_hidden;
++      var->data.read_only = 1;
++      var->data.access = ACCESS_NON_WRITEABLE;
++   }
++   return loads;
++}
++
+ /* Accesses at constant offsets from one address, close enough together for one
+  * lookup to serve them all. */
+ struct msc_address_group {
+@@ -319,7 +519,7 @@ msc_scalarize_global_store(const nir_intrinsic_instr *intr, const void *unused)
+ }
+ 
+ static bool
+-msc_lower_buffer_addresses(nir_shader *nir)
++msc_lower_buffer_addresses(nir_shader *nir, bool root_addresses)
+ {
+    bool progress = false;
+    NIR_PASS(progress, nir, nir_lower_memory_model);
+@@ -333,6 +533,18 @@ msc_lower_buffer_addresses(nir_shader *nir)
+       NIR_PASS(_, nir, nir_opt_algebraic);
+       NIR_PASS(_, nir, nir_opt_cse);
+    }
++   unsigned root_loads = 0;
++   if (root_addresses && msc_has_root_address_candidate(nir)) {
++      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
++         nir_address_format_32bit_offset);
++      NIR_PASS(_, nir, nir_opt_constant_folding);
++      NIR_PASS(_, nir, nir_opt_algebraic);
++      NIR_PASS(_, nir, nir_opt_cse);
++      root_loads = msc_lower_root_addresses(nir);
++      progress |= root_loads != 0;
++      if (root_loads)
++         NIR_PASS(_, nir, nir_opt_dce);
++   }
+    struct msc_address_state state = { .mem_ctx = ralloc_context(NULL) };
+    if (debug_get_option_msc_address_share())
+       state.bases = _mesa_pointer_hash_table_create(state.mem_ctx);
+@@ -363,8 +575,8 @@ msc_lower_buffer_addresses(nir_shader *nir)
+    }
+    ralloc_free(state.mem_ctx);
+    if (debug_get_option_msc_address_log())
+-      fprintf(stderr, "PORTWYN_KK_MSC_ADDRESS stage=%s lookups=%u shared=%u\n",
+-         _mesa_shader_stage_to_string(nir->info.stage), state.lookups, state.shared);
++      fprintf(stderr, "PORTWYN_KK_MSC_ADDRESS stage=%s lookups=%u shared=%u root=%u\n",
++         _mesa_shader_stage_to_string(nir->info.stage), state.lookups, state.shared, root_loads);
+    static uint64_t total_shaders, total_lookups, total_shared;
+    uint64_t shaders = p_atomic_inc_return(&total_shaders);
+    uint64_t lookups = p_atomic_add_return(&total_lookups, state.lookups);
+diff --git a/src/kosmickrisp/vulkan/kk_msc_address_runtime.h b/src/kosmickrisp/vulkan/kk_msc_address_runtime.h
+--- a/src/kosmickrisp/vulkan/kk_msc_address_runtime.h
++++ b/src/kosmickrisp/vulkan/kk_msc_address_runtime.h
+@@ -15,6 +15,24 @@
+ #define MSC_ADDRESS_CHUNK_OVERLAP ((1u << MSC_ADDRESS_WINDOW_SHIFT) + 256u)
+ #define MSC_ADDRESS_RECORD_OFFSET 256u
+ 
++/* Addresses in the first push constants are also root addresses of their own,
++ * so shaders can read through them without a lookup. Graphics keeps them in
++ * root slots that sets of a short pipeline layout don't use. */
++#define MSC_ROOT_ADDRESS_SPACE 28u
++#define MSC_ROOT_ADDRESS_SLOT 13u
++#define MSC_ROOT_ADDRESSES 16u
++static_assert(MSC_ROOT_ADDRESS_SLOT + MSC_ROOT_ADDRESSES <= 29 &&
++              MSC_ROOT_ADDRESSES * 8 <= KK_MAX_PUSH_SIZE, "root address slots");
++
++/* Libraries with independent sets can disagree about the number of sets. */
++static bool
++msc_root_addresses(const struct vk_shader_compile_info *info)
++{
++   return debug_get_option_msc_root_address() &&
++          info->set_layout_count <= MSC_ROOT_ADDRESS_SLOT &&
++          !(info->flags & VK_SHADER_CREATE_INDEPENDENT_SETS_BIT_KHR);
++}
++
+ struct msc_address_record {
+    uint64_t base, owner_base, owner_end;
+    uint32_t heap_index, reserved;
+diff --git a/src/kosmickrisp/vulkan/kk_msc_cache.h b/src/kosmickrisp/vulkan/kk_msc_cache.h
+--- a/src/kosmickrisp/vulkan/kk_msc_cache.h
++++ b/src/kosmickrisp/vulkan/kk_msc_cache.h
+@@ -139,8 +139,10 @@ kk_msc_cache_decode(const void *data, size_t size, const uint8_t key[32],
+           !((a.space == 0 && (a.slot < (r.explicit_root ? 30u : r.set_count) ||
+                               (a.slot == 29 && r.dynamic_count))) ||
+             (a.space == 30 && a.slot == 0) ||
+-            (a.space == 31 && a.slot <= 1)) ||
+-          (r.explicit_root && a.offset != (a.space ? a.space : a.slot) * 8u))
++            (a.space == 31 && a.slot <= 1) ||
++            (a.space == 28 && a.slot < 16 && r.set_count <= 13)) ||
++          (r.explicit_root && a.offset != (a.space == 28 ? 13 + a.slot :
++                                           a.space ? a.space : a.slot) * 8u))
+          return false;
+       for (unsigned j = 0; j < i; j++) {
+          const struct kk_msc_cache_resource *b = &r.resources[j];
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -490,6 +490,7 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+       blob_write_bytes(&request, state->vi, sizeof(*state->vi));
+       blob_write_uint32(&request, vertex_static.stride_dynamic);
+    }
++   blob_write_uint32(&request, info->flags & VK_SHADER_CREATE_INDEPENDENT_SETS_BIT_KHR);
+    blob_write_uint32(&request, info->set_layout_count);
+    for (unsigned s = 0; s < info->set_layout_count; s++) {
+       blob_write_uint32(&request, info->set_layouts[s] != NULL);
+@@ -771,6 +772,7 @@ kk_msc_worker_run(int input, int output)
+             if (stride_dynamic)
+                BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_VI_BINDING_STRIDES);
+          }
++         info.flags = blob_read_uint32(&r);
+          info.set_layout_count = blob_read_uint32(&r);
+          void *ctx = ralloc_context(NULL);
+          if (!ctx || info.set_layout_count > 30 || info.stage >= MESA_SHADER_STAGES) {
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -2070,6 +2070,9 @@ vk_graphics_pipeline_driver_library(struct vk_device *device,
+       infos[i].robustness = &stage->precomp->rs;
+       infos[i].set_layout_count = compile->set_layout_count;
+       infos[i].set_layouts = compile->set_layouts;
++      if (pipeline_layout && (pipeline_layout->create_flags &
++                              VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT))
++         infos[i].flags = VK_SHADER_CREATE_INDEPENDENT_SETS_BIT_KHR;
+       /* Same per-stage range as vk_graphics_pipeline_compile_shaders(). */
+       const VkPushConstantRange *push_range = pipeline_layout ?
+          get_push_range_for_stage(pipeline_layout, stage->stage) : NULL;

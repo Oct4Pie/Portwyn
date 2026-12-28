@@ -1,0 +1,86 @@
+#!/bin/sh
+# Build libepoxy without EGL for the Venus and Neptune renderer.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/../../.." && pwd)
+. "$project_dir/scripts/lib/build-lock"
+. "$project_dir/scripts/lib/public-build-env"
+source_dir="$project_dir/build/upstream/libepoxy-utm"
+build_dir="$project_dir/build/build/libepoxy"
+output_dir="$project_dir/build/runtime/epoxy"
+revision=5014658f79e4d6872a1ad6754da9098ccd9d4fc5
+recipe=$(python3 "$project_dir/tools/build/graphics_provenance.py" recipe build-epoxy-host)
+jobs=${PORTWYN_BUILD_JOBS:-2}
+case "$jobs" in ''|*[!0-9]*|0) echo 'PORTWYN_BUILD_JOBS must be a positive integer' >&2; exit 2;; esac
+
+for command in git python3 install_name_tool codesign shasum; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+
+if test ! -d "$source_dir/.git"; then
+    git clone -q --no-checkout https://github.com/utmapp/libepoxy.git "$source_dir"
+    git -C "$source_dir" fetch --depth 1 origin "$revision"
+    git -C "$source_dir" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+fi
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision" || {
+    echo "unexpected libepoxy revision in $source_dir; refusing to reset it" >&2
+    exit 1
+}
+test -z "$(git -C "$source_dir" status --porcelain --untracked-files=no)" || {
+    echo "modified libepoxy source: $source_dir" >&2
+    exit 1
+}
+
+. "$project_dir/scripts/lib/host-meson"
+export PATH="$tool_dir/bin:/opt/homebrew/bin:$PATH"
+
+inputs=$(
+    {
+        printf '%s\n' "$revision" "$recipe"
+        meson --version
+        printf '%s\n' "arm64 no-EGL no-GLX jobs=$jobs"
+        shasum -a 256 "$0" | awk '{print $1}'
+    } | shasum -a 256 | awk '{print $1}'
+)
+if test -f "$output_dir/build.inputs" &&
+   test "$(cat "$output_dir/build.inputs")" = "$inputs" &&
+   test -f "$output_dir/lib/libepoxy.0.dylib" &&
+   (cd "$output_dir" && shasum -a 256 -c artifacts.sha256 >/dev/null 2>&1); then
+    printf '%s\n' 'pinned ARM64 libepoxy is already built'
+    exit 0
+fi
+
+temp="$project_dir/build/runtime/.epoxy.tmp.$$"
+rm -rf "$temp" "$build_dir"
+# The app's oldest supported macOS.
+minimum_macos=26.0
+export MACOSX_DEPLOYMENT_TARGET="$minimum_macos"
+CFLAGS="$CFLAGS -mmacosx-version-min=$minimum_macos" LDFLAGS="-mmacosx-version-min=$minimum_macos" \
+    meson setup "$build_dir" "$source_dir" --prefix "$temp" --libdir lib --buildtype=release \
+    -Degl=no -Dglx=no -Dx11=false -Dtests=false
+meson compile -C "$build_dir" -j "$jobs"
+meson install -C "$build_dir"
+
+install_name_tool -id '@rpath/libepoxy.0.dylib' "$temp/lib/libepoxy.0.dylib"
+codesign --force --sign - "$temp/lib/libepoxy.0.dylib" >/dev/null
+# Meson records the temporary prefix in epoxy.pc; normalize it before publish.
+python3 - "$temp/lib/pkgconfig/epoxy.pc" "$temp" "$output_dir" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+path.write_text(path.read_text().replace(sys.argv[2], sys.argv[3]))
+PY
+{
+    printf 'libepoxy_revision=%s\nrecipe_sha256=%s\n' "$revision" "$recipe"
+    printf 'architecture=arm64\negl=false\nglx=false\nminimum_macos=%s\n' "$minimum_macos"
+} > "$temp/build.lock"
+(cd "$temp" && shasum -a 256 lib/libepoxy.0.dylib > artifacts.sha256)
+printf '%s\n' "$inputs" > "$temp/build.inputs"
+
+rm -rf "$output_dir"
+mv "$temp" "$output_dir"
+file "$output_dir/lib/libepoxy.0.dylib"
+cat "$output_dir/artifacts.sha256"

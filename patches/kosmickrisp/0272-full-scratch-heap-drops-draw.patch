@@ -1,0 +1,328 @@
+Subject: kk: drop a draw when the scratch heap is full
+
+The GPU allocator returned addresses past the end of the heap. Return no
+memory, make the draw empty, and log it.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0271.
+
+diff --git a/src/kosmickrisp/libkk/kk_draws.cl b/src/kosmickrisp/libkk/kk_draws.cl
+--- a/src/kosmickrisp/libkk/kk_draws.cl
++++ b/src/kosmickrisp/libkk/kk_draws.cl
+@@ -210,7 +210,8 @@ libkk_unroll_adjacency(uint64_t index_buffer, global struct poly_heap *heap,
+ 
+    enum mesa_prim out_mode = u_reduced_prim(mode);
+    uint out_per_prim = mesa_vertices_per_prim(out_mode);
+-   uint prims = u_decomposed_prims_for_vertices(mode, in_draw[0]);
++   uint prims =
++      out_ptr ? u_decomposed_prims_for_vertices(mode, in_draw[0]) : 0;
+ 
+    for (uint i = tid; i < prims; i += cl_local_size.x) {
+       for (uint k = 0; k < out_per_prim; ++k) {
+diff --git a/src/kosmickrisp/libkk/kk_geometry.cl b/src/kosmickrisp/libkk/kk_geometry.cl
+--- a/src/kosmickrisp/libkk/kk_geometry.cl
++++ b/src/kosmickrisp/libkk/kk_geometry.cl
+@@ -46,13 +46,22 @@ libkk_point_setup_indirect(
+     * that sparse layout through rasterization: it preserves source order and
+     * lets the vertex shader reject padding without a compaction pass.
+     */
+-   uint source_slots =
+-      p->grid[0] ? ((1u << p->primitives_log2) * p->grid[1]) : 0;
+-   *backend_meta = (uintptr_t)poly_heap_alloc(
+-      heap, source_slots * backend_meta_stride);
++   ulong source_slots =
++      p->grid[0] ? (((ulong)1 << p->primitives_log2) * p->grid[1]) : 0;
++   uint meta_offset;
++   bool fits = source_slots <= UINT_MAX &&
++               poly_heap_try_alloc_offs(
++                  heap, source_slots * backend_meta_stride, &meta_offset);
++   if (!fits) {
++      heap->overflow = 1;
++      meta_offset = 0;
++      dispatches[0] = dispatches[3] = 0;
++   }
++   *backend_meta = (uintptr_t)(heap->base + meta_offset);
+ 
+-   surrogate_draw->vertex_count = p->input_primitives * slot_stride * 6;
+-   surrogate_draw->instance_count = p->input_primitives ? 1 : 0;
++   surrogate_draw->vertex_count =
++      fits ? p->input_primitives * slot_stride * 6 : 0;
++   surrogate_draw->instance_count = fits && p->input_primitives ? 1 : 0;
+    surrogate_draw->first_vertex = 0;
+    surrogate_draw->zeros[0] = 0;
+    surrogate_draw->zeros[1] = 0;
+@@ -77,8 +86,14 @@ libkk_prefix_sum_tess(global struct poly_tess_params *p)
+ 
+    /* Allocate 4-byte indices */
+    uint32_t elsize_B = sizeof(uint32_t);
+-   uint32_t size_B = total * elsize_B;
+-   uint alloc_B = poly_heap_alloc_offs(p->heap, size_B);
++   uint alloc_B;
++   if (!poly_heap_try_alloc_offs(p->heap, (ulong)total * elsize_B, &alloc_B)) {
++      /* Drop the draw. The tessellator still runs, into the spare room. */
++      alloc_B = p->heap->size;
++      for (uint i = 0; i < p->nr_patches; ++i)
++         p->counts[i] = 0;
++      total = 0;
++   }
+    p->index_buffer = (global uint32_t *)(((uintptr_t)p->heap->base) + alloc_B);
+ 
+    /* ...and now we can generate the API indexed draw */
+diff --git a/src/kosmickrisp/libkk/kk_tessellation.cl b/src/kosmickrisp/libkk/kk_tessellation.cl
+--- a/src/kosmickrisp/libkk/kk_tessellation.cl
++++ b/src/kosmickrisp/libkk/kk_tessellation.cl
+@@ -28,24 +28,33 @@ libkk_tess_setup_indirect(
+    }
+ 
+    size_t draw_stride = 5 * sizeof(uint32_t);
++   ulong all_vertices = (ulong)count * instance_count;
++   ulong all_patches = (ulong)in_patches * instance_count;
++
++   ulong alloc = 0;
++   ulong tcs_out_offs = alloc;
++   alloc += all_patches * p->tcs_stride_el * 4;
++
++   ulong patch_coord_offs = alloc;
++   alloc += all_patches * 4;
++
++   ulong count_offs = alloc;
++   alloc += all_patches * sizeof(uint32_t);
++
++   ulong vb_offs = alloc;
++   alloc += all_vertices * poly_tcs_in_size(1, vertex_outputs);
++
++   /* Allocate all patch calculations in one go. Drop the draw if they don't
++    * fit; 32-bit counts limit the vertices. */
++   uint blob_offs;
++   if (all_vertices > UINT_MAX ||
++       !poly_heap_try_alloc_offs(p->heap, alloc, &blob_offs)) {
++      p->heap->overflow = 1;
++      blob_offs = 0;
++      count = instance_count = in_patches = 0;
++   }
+    unsigned unrolled_patches = in_patches * instance_count;
+-
+-   uint32_t alloc = 0;
+-   uint32_t tcs_out_offs = alloc;
+-   alloc += unrolled_patches * p->tcs_stride_el * 4;
+-
+-   uint32_t patch_coord_offs = alloc;
+-   alloc += unrolled_patches * 4;
+-
+-   uint32_t count_offs = alloc;
+-   alloc += unrolled_patches * sizeof(uint32_t);
+-
+-   uint vb_offs = alloc;
+-   uint vb_size = poly_tcs_in_size(count * instance_count, vertex_outputs);
+-   alloc += vb_size;
+-
+-   /* Allocate all patch calculations in one go */
+-   global uchar *blob = poly_heap_alloc(p->heap, alloc);
++   global uchar *blob = p->heap->base + blob_offs;
+ 
+    p->tcs_buffer = (global float *)(blob + tcs_out_offs);
+    p->patches_per_instance = in_patches;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -25,6 +25,7 @@ struct kk_es_state kk_es;
+ #include "kosmickrisp/bridge/mtl_encoder.h"
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
+ 
++#include "poly/geometry.h"
+ #include "vk_alloc.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_format.h"
+@@ -49,6 +50,14 @@ kk_cmd_release_resources(struct kk_cmd_buffer *cmd, bool release_all)
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+ 
++   if (dev->heap) {
++      uint32_t *overflow = (uint32_t *)((char *)dev->heap->cpu +
++                                        offsetof(struct poly_heap, overflow));
++      if (p_atomic_read(overflow) && p_atomic_xchg(overflow, 0))
++         fprintf(stderr, "PORTWYN_KK_HEAP draw=dropped reason=full size=%u\n",
++                 ((const struct poly_heap *)dev->heap->cpu)->size);
++   }
++
+    kk_cmd_release_dynamic_ds_state(cmd);
+    kk_msc_release_cmd(cmd);
+    if (cmd->es_heap_samples)
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1390,6 +1390,10 @@ kk_tess_heap_mb(void)
+    return kk_tess_batch() > 1 ? 512 : 128;
+ }
+ 
++/* Room past poly_heap::size for the points or indices of one patch, at most
++ * 64 x 64 x 2 triangles. The tessellator writes there when the heap is full. */
++#define KK_HEAP_SPARE_B (256u * 1024u)
++
+ static VkResult
+ kk_init_heap(struct kk_device *dev)
+ {
+@@ -1403,7 +1407,7 @@ kk_init_heap(struct kk_device *dev)
+    /* TODO_KOSMICKRISP Self-contained until we have rodata at the device. */
+    *map = (struct poly_heap){
+       .base = dev->heap->gpu + sizeof(struct poly_heap),
+-      .size = size - sizeof(struct poly_heap),
++      .size = size - sizeof(struct poly_heap) - KK_HEAP_SPARE_B,
+    };
+    p_atomic_set(&dev->heap_ready, true);
+    return VK_SUCCESS;
+diff --git a/src/poly/cl/restart.h b/src/poly/cl/restart.h
+--- a/src/poly/cl/restart.h
++++ b/src/poly/cl/restart.h
+@@ -129,7 +129,8 @@ poly_work_group_first_true(bool cond, local void *scratch)
+ /*
+  * When unrolling the index buffer for a draw, we translate the old indirect
+  * draws to new indirect draws. This routine allocates the new index buffer and
+- * sets up most of the new draw descriptor.
++ * sets up most of the new draw descriptor. Returns NULL and an empty draw if
++ * the heap is full.
+  */
+ static inline global void *
+ poly_setup_unroll_for_draw(global struct poly_heap *heap,
+@@ -143,14 +144,19 @@ poly_setup_unroll_for_draw(global struct poly_heap *heap,
+     */
+    uint max_prims = u_decomposed_prims_for_vertices(mode, in_draw[0]);
+    uint max_verts = max_prims * mesa_vertices_per_prim(mode);
+-   uint alloc_size = max_verts * out_index_size_B;
++   ulong alloc_size = (ulong)max_verts * out_index_size_B;
+ 
+    /* Allocate unrolled index buffer.
+     *
+     * TODO: For multidraw, should be atomic. But multidraw+unroll isn't
+     * currently wired up in any driver.
+     */
+-   uint old_heap_bottom_B = poly_heap_alloc_offs(heap, alloc_size);
++   uint old_heap_bottom_B;
++   if (!poly_heap_try_alloc_offs(heap, alloc_size, &old_heap_bottom_B)) {
++      for (uint i = 0; i < 5; ++i)
++         out_draw[i] = 0;
++      return NULL;
++   }
+ 
+    /* Setup most of the descriptor. Count will be determined after unroll. */
+    uint vertex_offset_idx = in_index_size_B > 0 ? 3 : 2;
+@@ -195,6 +201,8 @@ poly_unroll_geometry(global uint32_t *out_draw,
+    } else {
+       out_ptr = sub_group_broadcast(out_ptr, 0);
+    }
++   if (!out_ptr)
++      count = 0;
+ 
+    uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
+       index_buffer, index_buffer_range_el, in_draw[2], in_index_size_B));
+diff --git a/src/poly/cl/tessellator.h b/src/poly/cl/tessellator.h
+--- a/src/poly/cl/tessellator.h
++++ b/src/poly/cl/tessellator.h
+@@ -203,8 +203,12 @@ poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
+       atomic_fetch_add((volatile atomic_uint *)(p->statistic), count);
+    }
+ 
++   /* The end of the heap is spare room for one patch, so a full heap gives wrong
++    * points but no write outside it. */
+    uint32_t elsize_B = sizeof(struct poly_tess_point);
+-   uint32_t alloc_B = poly_heap_alloc_offs(p->heap, elsize_B * count);
++   uint32_t alloc_B;
++   if (!poly_heap_try_alloc_offs(p->heap, elsize_B * count, &alloc_B))
++      alloc_B = p->heap->size;
+    uint32_t alloc_el = alloc_B / elsize_B;
+ 
+    p->coord_allocs[patch] = alloc_el;
+diff --git a/src/poly/geometry.h b/src/poly/geometry.h
+--- a/src/poly/geometry.h
++++ b/src/poly/geometry.h
+@@ -111,9 +111,11 @@ poly_gs_index_size(enum poly_gs_shape shape)
+ struct poly_heap {
+    DEVICE(uchar) base;
+    uint32_t bottom, size;
++   /* Nonzero once a draw was dropped because the heap was full. */
++   uint32_t overflow, pad[3];
+ } PACKED;
+-static_assert(sizeof(struct poly_heap) == 4 * 4,
+-              "struct poly_heap must be 4 words");
++static_assert(sizeof(struct poly_heap) == 8 * 4,
++              "struct poly_heap must be 8 words");
+ 
+ #ifdef __OPENCL_VERSION__
+ static inline uint
+@@ -136,6 +138,26 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B)
+    return offs;
+ }
+ 
++/* Returns false and leaves the heap as it was when it is full. */
++static inline bool
++poly_heap_try_alloc_offs(global struct poly_heap *heap, ulong size_B,
++                         private uint *offs)
++{
++   *offs = 0;
++   size_B = (size_B + 15) & ~15ul;
++   if (size_B <= heap->size) {
++      uint at =
++         atomic_fetch_add((volatile atomic_uint *)(&heap->bottom), (uint)size_B);
++      if (at <= heap->size - (uint)size_B) {
++         *offs = at;
++         return true;
++      }
++      atomic_fetch_sub((volatile atomic_uint *)(&heap->bottom), (uint)size_B);
++   }
++   heap->overflow = 1;
++   return false;
++}
++
+ static inline global void *
+ poly_heap_alloc(global struct poly_heap *heap, uint size_B)
+ {
+@@ -630,25 +652,41 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
+          poly_index_buffer_range_el(index_buffer_range_el, first_vertex);
+    }
+ 
+-   /* We need to allocate VS and GS count buffers, do so now */
+-   uint vertex_buffer_size =
+-      poly_tcs_in_size(vertex_count * instance_count, vs_outputs);
++   /* We need to allocate VS and GS count buffers, do so now. Counts are 32-bit,
++    * so check the products that have to fit. */
++   const ulong vertices = (ulong)vertex_count * instance_count;
++   const bool indexed = shape == POLY_GS_SHAPE_DYNAMIC_INDEXED;
++   const ulong indices = indexed ? (ulong)p->input_primitives * max_indices : 0;
++   uint count_offset = 0, vertex_offset = 0, index_offset = 0;
++   bool fits = vertices <= UINT_MAX && indices <= UINT_MAX;
+ 
+    if (is_prefix_summing) {
+-      p->count_buffer = poly_heap_alloc(
+-         heap, p->input_primitives * p->count_buffer_stride);
++      fits = fits && poly_heap_try_alloc_offs(
++         heap, (ulong)p->input_primitives * p->count_buffer_stride,
++         &count_offset);
++      p->count_buffer = (global uint *)(heap->base + count_offset);
+    }
+ 
+-   vp->output_buffer = (uintptr_t)poly_heap_alloc(heap, vertex_buffer_size);
++   fits = fits && poly_heap_try_alloc_offs(
++      heap, vertices * poly_tcs_in_size(1, vs_outputs), &vertex_offset);
++   vp->output_buffer = (uintptr_t)(heap->base + vertex_offset);
+ 
+    vp->outputs = vs_outputs;
+ 
+-   if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+-      const uint32_t index_offset =
+-         poly_heap_alloc_offs(heap, p->draw.index_count * 4);
++   if (indexed) {
++      fits = fits && poly_heap_try_alloc_offs(heap, indices * 4, &index_offset);
+       p->draw.first_index = index_offset / 4;
+       p->output_index_buffer = (global uint *)(heap->base + index_offset);
+    }
++
++   if (!fits) {
++      /* Drop the draw. */
++      heap->overflow = 1;
++      poly_vertex_params_set_draw(vp, 0, 0);
++      poly_geometry_params_set_draw(p, prim, shape, max_indices, 0, 0);
++      p->draw.index_count = 0;
++      p->draw.instance_count = 0;
++   }
+ }
+ 
+ 

@@ -1,0 +1,112 @@
+Subject: kk: draw clears in one view when they restart the pass
+
+vkCmdClearAttachments draws once for each view and turns the repetition of
+draws over the views off. Under conditional rendering, compute work ends the
+render pass first. The new pass repeated the draws again, so layers outside
+the view mask were cleared: with views 1 and 3, also layers 0 and 2.
+
+Keep the setting in the state that starts a pass.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0340.
+Upstream: main has the same fault, no request found.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/kosmickrisp/vulkan/kk_cmd_meta.c
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -551,12 +551,24 @@ kk_encoder_wait_for_sparse_binds(struct kk_cmd_buffer *cmd,
+                                   MTL_STAGE_ALL);
+ }
+ 
++void
++kk_set_vertex_amplification(struct kk_cmd_buffer *cmd,
++                            mtl_render_encoder *encoder)
++{
++   const struct kk_rendering_state *render = &cmd->state.gfx.render;
++   uint32_t layer_ids[KK_MAX_MULTIVIEW_VIEW_COUNT] = {};
++   uint32_t count = 0u;
++   if (!render->single_view)
++      u_foreach_bit(id, render->view_mask)
++         layer_ids[count++] = id;
++   mtl_set_vertex_amplification_count(encoder, layer_ids, MAX2(count, 1u));
++}
++
+ void
+ cs_start_render(struct kk_cmd_buffer *cmd)
+ {
+    cmd->unroll_cache.epoch++;
+    struct kk_graphics_state *state = &cmd->state.gfx;
+-   uint32_t view_mask = state->render.view_mask;
+    assert(state->render_pass_descriptor);
+ 
+    if (kk_cmd_buffer_device(cmd)->overlap_mode && cmd->metal.compute) {
+@@ -601,14 +613,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+    state->render.storage_write_available = false;
+    state->render.fragment_write_available = false;
+ 
+-   uint32_t layer_ids[KK_MAX_MULTIVIEW_VIEW_COUNT] = {};
+-   uint32_t count = 0u;
+-   u_foreach_bit(id, view_mask)
+-      layer_ids[count++] = id;
+-   if (view_mask == 0u) {
+-      layer_ids[count++] = 0;
+-   }
+-   mtl_set_vertex_amplification_count(cmd->metal.render, layer_ids, count);
++   kk_set_vertex_amplification(cmd, cmd->metal.render);
+ 
+    cmd->msc_blend_valid = false;
+    /* Argument table won't ever change */
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -145,6 +145,8 @@ struct kk_rendering_state {
+    VkRect2D area;
+    uint32_t layer_count;
+    uint32_t view_mask;
++   /* The clear in progress picks its layers itself. */
++   bool single_view;
+    uint32_t samples;
+ 
+    uint32_t color_att_count;
+@@ -501,6 +503,8 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
+ 
+ void cs_start_render(struct kk_cmd_buffer *cmd);
+ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
++void kk_set_vertex_amplification(struct kk_cmd_buffer *cmd,
++                                 mtl_render_encoder *encoder);
+ void kk_vertex_release_draw(struct kk_cmd_buffer *cmd,
+                             mtl_render_encoder *enc);
+ mtl_compute_encoder *cs_get_compute_at(struct kk_cmd_buffer *cmd,
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_meta.c b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_meta.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+@@ -313,9 +313,9 @@ kk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
+    struct vk_meta_rendering_info render_info;
+    kk_meta_init_render(cmd, &render_info);
+ 
+-   uint32_t view_mask = cmd->state.gfx.render.view_mask;
+-   uint32_t layer_ids[KK_MAX_MULTIVIEW_VIEW_COUNT] = {};
+-   mtl_set_vertex_amplification_count(cs_get_render(cmd), layer_ids, 1u);
++   /* Holds for passes that the clear itself restarts, too. */
++   cmd->state.gfx.render.single_view = true;
++   kk_set_vertex_amplification(cmd, cs_get_render(cmd));
+ 
+    /* Preserve conditional rendering state for clearing attachments */
+    struct kk_conditional_rendering_state cond_render = cmd->state.cond_render;
+@@ -328,13 +328,8 @@ kk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
+                              attachmentCount, pAttachments, rectCount, pRects);
+    kk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+ 
+-   uint32_t count = 0u;
+-   u_foreach_bit(id, view_mask)
+-      layer_ids[count++] = id;
+-   if (view_mask == 0u) {
+-      layer_ids[count++] = 0;
+-   }
+-   mtl_set_vertex_amplification_count(cs_get_render(cmd), layer_ids, count);
++   cmd->state.gfx.render.single_view = false;
++   kk_set_vertex_amplification(cmd, cs_get_render(cmd));
+ }
+ 
+ void

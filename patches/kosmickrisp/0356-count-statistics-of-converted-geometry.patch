@@ -1,0 +1,49 @@
+Subject: kk: count pipeline statistics of converted geometry
+
+Converted geometry and tessellation pipelines returned 0 for most pipeline
+statistics. Zink also makes GL_PRIMITIVES_GENERATED from them. Draw with the Metal
+text of the pipeline while such a query is active. It is compiled at the first
+such draw, from input that these pipelines now always keep.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0355.
+Upstream: main has no shader converter path.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4564,12 +4564,12 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+       shaders[0]->msc.tess.gs_ordered = msc_invocations_need_order(infos[gs].nir);
+    if (ok && keyed && !cached)
+       msc_tess_cache_store(dev, extras_key);
+-   if (ok && !msc_building_variant && kk_msc_observed_enabled() &&
+-       emulation != msc_supported_emulation(dev)) {
++   if (ok && !msc_building_variant) {
+       shaders[0]->msc.recipe = msc_emulated_recipe(dev, count, infos, state);
+       *reason = "MSC retained compile input allocation failed";
+       ok = shaders[0]->msc.recipe != NULL;
+-      if (ok) msc_recipe_register(dev, shaders[0]->msc.recipe, emulation);
++      if (ok && emulation != msc_supported_emulation(dev))
++         msc_recipe_register(dev, shaders[0]->msc.recipe, emulation);
+    }
+    if (!ok && keyed && !cached)
+       msc_tess_negative_store(dev, negative_key, *reason);
+@@ -4912,9 +4912,15 @@ kk_msc_resolve_variant(struct kk_cmd_buffer *cmd, mesa_shader_stage first)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_shader *shader = cmd->state.shaders[first];
+-   if (!shader || !shader->uses_msc || !shader->msc.recipe ||
+-       !(msc_effective_emulation(dev) & ~shader->msc.emulation) ||
+-       kk_msc_shader_for_record(cmd, shader) != shader)
++   if (!shader || !shader->uses_msc || !shader->msc.recipe)
++      return false;
++   /* Converted tessellation and geometry pipelines count no statistics. */
++   const bool statistics = shader->msc.tess.enabled &&
++      (cmd->state.gfx.pipeline_statistics &
++       ~VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT);
++   if (!statistics &&
++       (!(msc_effective_emulation(dev) & ~shader->msc.emulation) ||
++        kk_msc_shader_for_record(cmd, shader) != shader))
+       return false;
+    struct kk_msc_recipe *recipe = shader->msc.recipe;
+    if (!msc_recipe_text(dev, recipe))

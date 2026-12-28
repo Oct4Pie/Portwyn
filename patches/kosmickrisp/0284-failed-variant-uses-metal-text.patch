@@ -1,0 +1,223 @@
+Subject: kk: keep drawing when a pipeline variant fails
+
+A converted pipeline is built again when a sampler needs another workaround. If
+that failed the device was marked lost, even for a background build. Try again
+once at the draw, then build the whole pipeline as Metal text and draw with it.
+PORTWYN_KK_TEST_FAIL_VARIANT_APP fails every variant of one app for tests.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0283.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -95,6 +95,7 @@ kk_resolve_compute_future(struct kk_cmd_buffer *cmd)
+          return false;
+       cmd->state.shaders[MESA_SHADER_COMPUTE] = shader;
+    }
++   kk_msc_resolve_variant(cmd, MESA_SHADER_COMPUTE);
+    return true;
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -4125,6 +4125,7 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       cmd->state.dirty_shaders |= BITFIELD_BIT(i);
+       resolved_future = true;
+    }
++   resolved_future |= kk_msc_resolve_variant(cmd, MESA_SHADER_VERTEX);
+    // Entry points constructed the draw while pending shaders still carried
+    // creation-time metadata. GS/XFB and other compatibility paths can reveal
+    // additional per-draw inputs only after compilation has finished.
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -85,6 +85,10 @@ bool kk_msc_query_audit_enabled(void);
+ uint32_t kk_msc_observed_state(struct kk_device *dev);
+ void kk_msc_shader_ref(struct kk_shader *shader);
+ void kk_msc_shader_finish(struct kk_device *dev, struct kk_shader *shader);
++/* Set while a pipeline must be built as Metal text. */
++extern _Thread_local bool kk_msc_text_only;
++/* Replaces the bound shaders when their variant can't be built. */
++bool kk_msc_resolve_variant(struct kk_cmd_buffer *cmd, mesa_shader_stage first);
+ struct kk_shader *kk_msc_shader_for_record(struct kk_cmd_buffer *cmd,
+                                            struct kk_shader *shader);
+ bool kk_msc_requested(void);
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4385,6 +4385,12 @@ static bool
+ msc_upgrade_compile(struct kk_device *dev, struct kk_msc_recipe *recipe,
+                     struct vk_shader **out, const char **reason, uint32_t emulation)
+ {
++   const char *fail_app = getenv("PORTWYN_KK_TEST_FAIL_VARIANT_APP");
++   const char *app = dev->vk.physical->instance->app_info.app_name;
++   if (fail_app && app && !strcmp(fail_app, app)) {
++      *reason = "test";
++      return false;
++   }
+    struct kk_shader *compiled[2] = {0};
+    const struct vk_graphics_pipeline_state *state =
+       recipe->has_state ? &recipe->state : NULL;
+@@ -4443,7 +4449,7 @@ msc_schedule_variant(struct kk_device *dev, struct kk_msc_recipe *recipe,
+    assert(mask < 16);
+    if (background && !dev->msc->future_pool) return;
+    simple_mtx_lock(&recipe->lock);
+-   if (!recipe->upgraded[mask][0]) {
++   if (!recipe->upgraded[mask][0] && !recipe->upgrade_failed[mask]) {
+       struct vk_shader *out[MESA_SHADER_STAGES] = {0};
+       const char *reason = "MSC lean upgrade failed";
+       bool ok = false;
+@@ -4491,6 +4497,15 @@ msc_schedule_variant(struct kk_device *dev, struct kk_msc_recipe *recipe,
+       } else {
+          ok = msc_upgrade_compile(dev, recipe, out, &reason, mask);
+       }
++      if (!ok && !background) {
++         /* A lost worker or a refused allocation may not repeat. */
++         for (unsigned i = 0; i < recipe->count; i++) {
++            if (out[i])
++               out[i]->ops->destroy(&dev->vk, out[i], &dev->vk.alloc);
++            out[i] = NULL;
++         }
++         ok = msc_upgrade_compile(dev, recipe, out, &reason, mask);
++      }
+       if (ok) {
+          for (unsigned i = 0; i < recipe->count; i++)
+             recipe->upgraded[mask][i] = container_of(out[i], struct kk_shader, vk);
+@@ -4500,8 +4515,10 @@ msc_schedule_variant(struct kk_device *dev, struct kk_msc_recipe *recipe,
+          for (unsigned i = 0; i < recipe->count; i++)
+             if (out[i])
+                out[i]->ops->destroy(&dev->vk, out[i], &dev->vk.alloc);
+-         fprintf(stderr, "PORTWYN_KK_MSC lean-upgrade-failed reason=%s\n", reason);
+-         vk_device_set_lost(&dev->vk, "lean shader variant failed");
++         fprintf(stderr, "PORTWYN_KK_MSC lean-upgrade-failed reason=%s background=%d\n",
++                 reason, background);
++         if (!background)
++            recipe->upgrade_failed[mask] = true;
+       }
+    }
+ unlock:
+@@ -4530,6 +4547,63 @@ msc_prepare_observed_variants(struct kk_device *dev, uint32_t mask)
+    util_dynarray_fini(&pending);
+ }
+ 
++_Thread_local bool kk_msc_text_only;
++
++static bool
++msc_recipe_text(struct kk_device *dev, struct kk_msc_recipe *recipe)
++{
++   simple_mtx_lock(&recipe->lock);
++   if (!recipe->text_tried) {
++      recipe->text_tried = true;
++      struct vk_shader_compile_info infos[MESA_SHADER_STAGES] = {0};
++      bool ok = true;
++      for (unsigned i = 0; ok && i < recipe->count; i++) {
++         struct blob_reader blob;
++         blob_reader_init(&blob, recipe->nir_data[i], recipe->nir_size[i]);
++         infos[i] = recipe->infos[i];
++         infos[i].nir = nir_deserialize(NULL, recipe->nir_options[i], &blob);
++         ok = infos[i].nir && !blob.overrun;
++      }
++      if (ok) {
++         struct vk_shader *out[MESA_SHADER_STAGES] = {0};
++         kk_msc_text_only = true;
++         VkResult result = kk_compile_shaders_now(&dev->vk, recipe->count, infos,
++            recipe->has_state ? &recipe->state : NULL, &dev->vk.enabled_features,
++            &dev->vk.alloc, out);
++         kk_msc_text_only = false;
++         if (result == VK_SUCCESS)
++            memcpy(recipe->text, out, sizeof(out));
++      } else {
++         for (unsigned i = 0; i < recipe->count; i++)
++            ralloc_free(infos[i].nir);
++      }
++      fprintf(stderr, "PORTWYN_KK_MSC variant-text stages=%u complete=%d\n",
++              recipe->count, recipe->text[0] != NULL);
++   }
++   simple_mtx_unlock(&recipe->lock);
++   return recipe->text[0] != NULL;
++}
++
++bool
++kk_msc_resolve_variant(struct kk_cmd_buffer *cmd, mesa_shader_stage first)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_shader *shader = cmd->state.shaders[first];
++   if (!shader || !shader->uses_msc || !shader->msc.recipe ||
++       !(msc_effective_emulation(dev) & ~shader->msc.emulation) ||
++       kk_msc_shader_for_record(cmd, shader) != shader)
++      return false;
++   struct kk_msc_recipe *recipe = shader->msc.recipe;
++   if (!msc_recipe_text(dev, recipe))
++      return false;
++   for (unsigned i = 0; i < recipe->count; i++) {
++      cmd->state.shaders[recipe->infos[i].stage] =
++         container_of(recipe->text[i], struct kk_shader, vk);
++      cmd->state.dirty_shaders |= BITFIELD_BIT(recipe->infos[i].stage);
++   }
++   return true;
++}
++
+ struct kk_shader *
+ kk_msc_shader_for_record(struct kk_cmd_buffer *cmd, struct kk_shader *shader)
+ {
+@@ -4550,8 +4624,8 @@ kk_msc_shader_for_record(struct kk_cmd_buffer *cmd, struct kk_shader *shader)
+       if (recipe->infos[i].stage == shader->info.stage)
+          result = recipe->upgraded[target][i];
+    simple_mtx_unlock(&recipe->lock);
+-   if (!result) vk_command_buffer_set_error(&cmd->vk, VK_ERROR_DEVICE_LOST);
+-   return result;
++   /* Only when Metal text fails too: the emulated sampling is wrong. */
++   return result ? result : shader;
+ }
+ 
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_msc_futures.h b/src/kosmickrisp/vulkan/kk_msc_futures.h
+--- a/src/kosmickrisp/vulkan/kk_msc_futures.h
++++ b/src/kosmickrisp/vulkan/kk_msc_futures.h
+@@ -329,7 +329,7 @@ msc_future_run(void *ptr)
+    /* A skipped draw might never be issued again. Failure cannot depend on a
+     * later draw noticing the completed future. The guest status probe reports
+     * this device loss even when the last attempted draw was skipped. */
+-   if (result < 0)
++   if (result < 0 && !data->full_emulation)
+       vk_device_set_lost(&data->dev->vk, "deferred pipeline compilation failed (%d)", result);
+    msc_recipe_unref(data->dev, data->recipe);
+    data->recipe = NULL;
+diff --git a/src/kosmickrisp/vulkan/kk_msc_lean.h b/src/kosmickrisp/vulkan/kk_msc_lean.h
+--- a/src/kosmickrisp/vulkan/kk_msc_lean.h
++++ b/src/kosmickrisp/vulkan/kk_msc_lean.h
+@@ -14,6 +14,10 @@ struct kk_msc_recipe {
+    void *state_memory;
+    struct kk_shader *upgraded[16][MESA_SHADER_STAGES];
+    struct kk_future *upgrade_jobs[16];
++   bool upgrade_failed[16];
++   /* The pipeline as Metal text, for when a variant can't be built. */
++   struct vk_shader *text[MESA_SHADER_STAGES];
++   bool text_tried;
+    struct list_head observed_link;
+    bool registered;
+    uint32_t base_emulation;
+@@ -58,6 +62,8 @@ msc_recipe_unref(struct kk_device *dev, struct kk_msc_recipe *recipe)
+       for (unsigned s = 0; s < recipe->infos[i].set_layout_count; s++)
+          if (recipe->infos[i].set_layouts[s])
+             vk_descriptor_set_layout_unref(&dev->vk, recipe->infos[i].set_layouts[s]);
++      if (recipe->text[i])
++         recipe->text[i]->ops->destroy(&dev->vk, recipe->text[i], &dev->vk.alloc);
+       for (unsigned mask = 0; mask < 16; ++mask)
+          if (recipe->upgraded[mask][i])
+             recipe->upgraded[mask][i]->vk.ops->destroy(&dev->vk,
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2597,7 +2597,9 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
+       }
+    } else if (kk_msc_requested()) {
+       const char *reason = "transform feedback requires MSL emulation";
+-      if (!xfb && kk_msc_compile(dev, shader_count, infos, state, pAllocator, shaders_out, &reason)) {
++      if (kk_msc_text_only)
++         reason = "converter variant failed";
++      if (!xfb && !kk_msc_text_only && kk_msc_compile(dev, shader_count, infos, state, pAllocator, shaders_out, &reason)) {
+          for (uint32_t i = 0; i < shader_count; i++)
+             ralloc_free(infos[i].nir);
+          kk_compiler_event("msc", shader_count, NULL);

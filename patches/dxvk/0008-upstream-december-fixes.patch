@@ -1,0 +1,602 @@
+More fixes from upstream DXVK and dxbc-spirv that our pins lack.
+Base: ValveSoftware/dxvk 9e57fa0b2c5b495ba1c890017d659935e5f1df65 after 0007,
+dxbc-spirv 6196cc6c62b7b04acb4f3e713ff3bb1a7e7950fd.
+Checked; all are in upstream master.
+
+Philip Rebohle, long compile of shaders with nested boolean selects:
+https://github.com/doitsujin/dxbc-spirv/commit/22fcbd998a813f890a555aa65194d5133d695b88
+https://github.com/doitsujin/dxbc-spirv/commit/05f378875ae3d1b8928a89b84978571378cf2ab0
+kunming xie, a GDI device context leaked with each GDI surface:
+https://github.com/doitsujin/dxvk/commit/ae66aacb12a8b70638ff77bec8d9358e77f243ec
+Robin Kertels, D3D8 CopyRects between surfaces of different sizes:
+https://github.com/doitsujin/dxvk/commit/04891d8a9206b57c35c5549860289453289ff135
+Robin Kertels, D3D9 textures and surfaces in memory the game owns:
+https://github.com/doitsujin/dxvk/commit/6497e09c9cd44e39bf3d9741ccb6b17163e1395b
+https://github.com/doitsujin/dxvk/commit/f3e3c260760428bd398d08586a336de3f40afc72
+
+diff --git a/src/d3d11/d3d11_gdi.cpp b/src/d3d11/d3d11_gdi.cpp
+index b798432..7e6aadf 100644
+--- a/src/d3d11/d3d11_gdi.cpp
++++ b/src/d3d11/d3d11_gdi.cpp
+@@ -35,6 +35,8 @@ namespace dxvk {
+     if (D3DKMTCreateDCFromMemory(&desc))
+       Logger::err(str::format("D3D11: Failed to create GDI DC"));
+     
++    DeleteDC(desc.hDeviceDc);
++
+     m_hdc     = desc.hDc;
+     m_hbitmap = desc.hBitmap;
+   }
+diff --git a/src/d3d9/d3d9_bridge.cpp b/src/d3d9/d3d9_bridge.cpp
+index ce61def..6beda76 100644
+--- a/src/d3d9/d3d9_bridge.cpp
++++ b/src/d3d9/d3d9_bridge.cpp
+@@ -65,7 +65,14 @@ namespace dxvk {
+     // If pSourceRectsArray is NULL, then the entire surface is copied
+     RECT rect = { 0, 0, int32_t(srcTexLevelExtent.width), int32_t(srcTexLevelExtent.height) };
+     POINT point = { 0, 0 };
++
+     if (pSourceRectsArray == nullptr) {
++      if (pDestPointsArray == nullptr) {
++        // Only allow dst < src if both srcRects and dstPoints are null
++        rect.right = int32_t(std::min(srcTexLevelExtent.width, dstTexLevelExtent.width));
++        rect.bottom = int32_t(std::min(srcTexLevelExtent.height, dstTexLevelExtent.height));
++      }
++
+       cRects = 1;
+       pSourceRectsArray = &rect;
+       pDestPointsArray = &point;
+diff --git a/src/d3d9/d3d9_common_texture.cpp b/src/d3d9/d3d9_common_texture.cpp
+index 53b7820..bfaaa22 100644
+--- a/src/d3d9/d3d9_common_texture.cpp
++++ b/src/d3d9/d3d9_common_texture.cpp
+@@ -15,8 +15,10 @@ namespace dxvk {
+           IUnknown*                 pInterface,
+     const D3D9_COMMON_TEXTURE_DESC* pDesc,
+           D3DRESOURCETYPE           ResourceType,
+-          HANDLE*                   pSharedHandle)
+-    : m_device(pDevice), m_desc(*pDesc), m_type(ResourceType), m_d3d9Interop(pInterface, this) {
++          HANDLE*                   pSharedHandle,
++          void*                     pImportedPointer)
++    : m_device(pDevice), m_desc(*pDesc), m_type(ResourceType), m_d3d9Interop(pInterface, this),
++      m_importedPointer(pImportedPointer) {
+     if (m_desc.Format == D3D9Format::Unknown)
+       m_desc.Format = (m_desc.Usage & D3DUSAGE_DEPTHSTENCIL)
+                     ? D3D9Format::D24X8
+@@ -322,6 +324,9 @@ namespace dxvk {
+ 
+ 
+   void* D3D9CommonTexture::GetData(UINT Subresource) {
++    if (unlikely(m_importedPointer))
++      return m_importedPointer; // Importing a pointer is only supported for regular 2D textures with 1 mip level.
++
+     if (unlikely(m_buffer))
+       return m_buffer->mapPtr(m_memoryOffset[Subresource]);
+ 
+@@ -366,7 +371,14 @@ namespace dxvk {
+     m_buffer = m_device->GetDXVKDevice()->createBuffer(info, memType);
+ 
+     if (Initialize) {
+-      if (m_data)
++      if (m_importedPointer) {
++        // We only ever have one subresource with imported pointers
++        uint32_t unpaddedSize = GetSubresourceSize(0u);
++        std::memcpy(m_buffer->mapPtr(0u), m_importedPointer, unpaddedSize);
++
++        if (m_totalSize > unpaddedSize)
++          std::memset(m_buffer->mapPtr(unpaddedSize), 0u, m_totalSize - unpaddedSize);
++      } else if (m_data)
+         std::memcpy(m_buffer->mapPtr(0), m_data.map(), m_totalSize);
+       else
+         std::memset(m_buffer->mapPtr(0), 0, m_totalSize);
+@@ -849,4 +861,14 @@ namespace dxvk {
+     return vk::getPlaneCount(formatInfo->aspectMask);
+   }
+ 
++
++  // Implementing this with VK_EXT_external_memory_host was not feasible due to its alignment requirements.
++  void D3D9CommonTexture::CopyBufferToImportedPointer() {
++    if (likely(m_importedPointer == nullptr || m_buffer == nullptr))
++      return;
++
++    // We only ever have one subresource with imported pointers
++    uint32_t unpaddedSize = GetSubresourceSize(0u);
++    memcpy(m_importedPointer, m_buffer->mapPtr(0u), unpaddedSize);
++  }
+ }
+diff --git a/src/d3d9/d3d9_common_texture.h b/src/d3d9/d3d9_common_texture.h
+index 7ce4fff..6f6b592 100644
+--- a/src/d3d9/d3d9_common_texture.h
++++ b/src/d3d9/d3d9_common_texture.h
+@@ -82,7 +82,8 @@ namespace dxvk {
+             IUnknown*                 pInterface,
+       const D3D9_COMMON_TEXTURE_DESC* pDesc,
+             D3DRESOURCETYPE           ResourceType,
+-            HANDLE*                   pSharedHandle);
++            HANDLE*                   pSharedHandle,
++            void*                     pImportedPointer);
+ 
+     ~D3D9CommonTexture();
+ 
+@@ -520,6 +521,10 @@ namespace dxvk {
+ 
+     ID3D9VkInteropTexture* GetVkInterop() { return &m_d3d9Interop; }
+ 
++    void* GetImportedPointer() const { return m_importedPointer; }
++
++    void CopyBufferToImportedPointer();
++
+   private:
+ 
+     D3D9DeviceEx*                 m_device;
+@@ -537,7 +542,7 @@ namespace dxvk {
+ 
+     D3D9SubresourceArray<
+       uint32_t>                   m_memoryOffset = { };
+-    
++
+     uint32_t                      m_totalSize = 0;
+ 
+     D3D9_VK_FORMAT_MAPPING        m_mapping;
+@@ -568,6 +573,8 @@ namespace dxvk {
+ 
+     D3D9VkInteropTexture          m_d3d9Interop;
+ 
++    void*                         m_importedPointer = nullptr;
++
+     Rc<DxvkImage> CreatePrimaryImage(D3DRESOURCETYPE ResourceType, HANDLE* pSharedHandle) const;
+ 
+     Rc<DxvkImage> CreateResolveImage() const;
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 042a0ec..51f5662 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -659,12 +659,12 @@ namespace dxvk {
+       return hr;
+ 
+     try {
+-      void* initialData = nullptr;
++      void* importedPointer = nullptr;
+ 
+       // On Windows Vista (so most likely D3D9Ex), pSharedHandle can be used to pass initial data
+       // for a texture, but only for a very specific type of texture.
+       if (unlikely(pSharedHandle != nullptr && Pool == D3DPOOL_SYSTEMMEM && Levels == 1)) {
+-        initialData = *(reinterpret_cast<void**>(pSharedHandle));
++        importedPointer = *(reinterpret_cast<void**>(pSharedHandle));
+         pSharedHandle = nullptr;
+       }
+ 
+@@ -678,9 +678,9 @@ namespace dxvk {
+         return E_INVALIDARG;
+ 
+       const bool isExtended = m_d3dCompatibility.test(D3DCompatibility::D3D9Ex);
+-      const Com<D3D9Texture2D> texture = new D3D9Texture2D(this, &desc, isExtended, pSharedHandle);
++      const Com<D3D9Texture2D> texture = new D3D9Texture2D(this, &desc, isExtended, pSharedHandle, importedPointer);
+ 
+-      m_initializer->InitTexture(texture->GetCommonTexture(), initialData);
++      m_initializer->InitTexture(texture->GetCommonTexture(), importedPointer);
+       *ppTexture = texture.ref();
+ 
+       if (desc.Pool == D3DPOOL_DEFAULT)
+@@ -710,6 +710,7 @@ namespace dxvk {
+     if (unlikely(ppVolumeTexture == nullptr))
+       return D3DERR_INVALIDCALL;
+ 
++    // Pointer import with D3DPOOL_SYSTEMMEM is not allowed on CreateVolumeTexture
+     if (unlikely(pSharedHandle != nullptr && Pool != D3DPOOL_DEFAULT))
+       return D3DERR_INVALIDCALL;
+ 
+@@ -776,6 +777,7 @@ namespace dxvk {
+     if (unlikely(ppCubeTexture == nullptr))
+       return D3DERR_INVALIDCALL;
+ 
++    // Pointer import with D3DPOOL_SYSTEMMEM is not allowed on CreateCubeTexture
+     if (unlikely(pSharedHandle != nullptr && Pool != D3DPOOL_DEFAULT))
+       return D3DERR_INVALIDCALL;
+ 
+@@ -1220,6 +1222,15 @@ namespace dxvk {
+     dstTexInfo->SetNeedsReadback(dst->GetSubresource(), true);
+     TrackTextureMappingBufferSequenceNumber(dstTexInfo, dst->GetSubresource());
+ 
++    if (dstTexInfo->GetImportedPointer() != nullptr) {
++      // D3D9 applications using this don't lock the destination surface for synchronization. (Launcher for Warhammer 40k Darktide)
++      // So we have to block here and sync the contents.
++      Logger::warn("Stalling in GetRenderTargetData because we have to sync an imported pointer.");
++      WaitForResource(*dstTexInfo->GetBuffer(), dstTexInfo->GetMappingBufferSequenceNumber(dst->GetSubresource()), D3DLOCK_READONLY);
++      dstTexInfo->CopyBufferToImportedPointer();
++      dstTexInfo->SetNeedsReadback(dst->GetSubresource(), false);
++    }
++
+     return D3D_OK;
+   }
+ 
+@@ -4351,7 +4362,7 @@ namespace dxvk {
+ 
+     try {
+       const bool isExtended = m_d3dCompatibility.test(D3DCompatibility::D3D9Ex);
+-      const Com<D3D9Surface> surface = new D3D9Surface(this, &desc, isExtended, nullptr, pSharedHandle);
++      const Com<D3D9Surface> surface = new D3D9Surface(this, &desc, isExtended, nullptr, pSharedHandle, nullptr);
+       m_initializer->InitTexture(surface->GetCommonTexture());
+       *ppSurface = surface.ref();
+       m_losableResourceCounter++;
+@@ -4408,12 +4419,12 @@ namespace dxvk {
+       return hr;
+ 
+     try {
+-      void* initialData = nullptr;
++      void* importedPointer = nullptr;
+ 
+       // On Windows Vista (so most likely D3D9Ex), pSharedHandle can be used to pass initial data
+       // for an offscreen plain surface, but only for a very specific type of offscreen plain surface.
+       if (unlikely(pSharedHandle != nullptr && Pool == D3DPOOL_SYSTEMMEM)) {
+-        initialData = *(reinterpret_cast<void**>(pSharedHandle));
++        importedPointer = *(reinterpret_cast<void**>(pSharedHandle));
+         pSharedHandle = nullptr;
+       }
+ 
+@@ -4426,8 +4437,8 @@ namespace dxvk {
+         return E_INVALIDARG;
+ 
+       const bool isExtended = m_d3dCompatibility.test(D3DCompatibility::D3D9Ex);
+-      const Com<D3D9Surface> surface = new D3D9Surface(this, &desc, isExtended, nullptr, pSharedHandle);
+-      m_initializer->InitTexture(surface->GetCommonTexture(), initialData);
++      const Com<D3D9Surface> surface = new D3D9Surface(this, &desc, isExtended, nullptr, pSharedHandle, importedPointer);
++      m_initializer->InitTexture(surface->GetCommonTexture(), importedPointer);
+       *ppSurface = surface.ref();
+ 
+       if (desc.Pool == D3DPOOL_DEFAULT)
+@@ -4486,7 +4497,7 @@ namespace dxvk {
+ 
+     try {
+       const bool isExtended = m_d3dCompatibility.test(D3DCompatibility::D3D9Ex);
+-      const Com<D3D9Surface> surface = new D3D9Surface(this, &desc, isExtended, nullptr, pSharedHandle);
++      const Com<D3D9Surface> surface = new D3D9Surface(this, &desc, isExtended, nullptr, pSharedHandle, nullptr);
+       m_initializer->InitTexture(surface->GetCommonTexture());
+       *ppSurface = surface.ref();
+       m_losableResourceCounter++;
+@@ -8948,7 +8959,7 @@ namespace dxvk {
+       if (FAILED(D3D9CommonTexture::NormalizeTextureProperties(this, D3DRTYPE_SURFACE, &desc)))
+         return D3DERR_NOTAVAILABLE;
+ 
+-      m_autoDepthStencil = new D3D9Surface(this, &desc, isExtended, nullptr, nullptr);
++      m_autoDepthStencil = new D3D9Surface(this, &desc, isExtended, nullptr, nullptr, nullptr);
+       m_initializer->InitTexture(m_autoDepthStencil->GetCommonTexture());
+       SetDepthStencilSurface(m_autoDepthStencil.ptr());
+       m_losableResourceCounter++;
+@@ -9059,7 +9070,7 @@ namespace dxvk {
+ 
+   void D3D9DeviceEx::TouchMappedTexture(D3D9CommonTexture* pTexture) {
+ #ifdef DXVK_USE_UNMAPPABLE_MEMORY
+-    if (pTexture->GetMapMode() != D3D9_COMMON_TEXTURE_MAP_MODE_UNMAPPABLE)
++    if (unlikely(pTexture->GetMapMode() != D3D9_COMMON_TEXTURE_MAP_MODE_UNMAPPABLE))
+       return;
+ 
+     D3D9DeviceLock lock = LockDevice();
+@@ -9070,7 +9081,7 @@ namespace dxvk {
+ 
+   void D3D9DeviceEx::RemoveMappedTexture(D3D9CommonTexture* pTexture) {
+ #ifdef DXVK_USE_UNMAPPABLE_MEMORY
+-    if (pTexture->GetMapMode() != D3D9_COMMON_TEXTURE_MAP_MODE_UNMAPPABLE)
++    if (unlikely(pTexture->GetMapMode() != D3D9_COMMON_TEXTURE_MAP_MODE_UNMAPPABLE))
+       return;
+ 
+     D3D9DeviceLock lock = LockDevice();
+diff --git a/src/d3d9/d3d9_surface.cpp b/src/d3d9/d3d9_surface.cpp
+index 9f2daf5..4b0fd8e 100644
+--- a/src/d3d9/d3d9_surface.cpp
++++ b/src/d3d9/d3d9_surface.cpp
+@@ -13,11 +13,12 @@ namespace dxvk {
+     const D3D9_COMMON_TEXTURE_DESC* pDesc,
+     const bool                      Extended,
+           IUnknown*                 pContainer,
+-          HANDLE*                   pSharedHandle)
++          HANDLE*                   pSharedHandle,
++          void*                     pImportedPointer)
+     : D3D9SurfaceBase(
+         pDevice,
+         Extended,
+-        new D3D9CommonTexture( pDevice, this, pDesc, D3DRTYPE_SURFACE, pSharedHandle),
++        new D3D9CommonTexture( pDevice, this, pDesc, D3DRTYPE_SURFACE, pSharedHandle, pImportedPointer),
+         0, 0,
+         nullptr,
+         pContainer) { }
+@@ -31,6 +32,7 @@ namespace dxvk {
+         pDesc,
+         Extended,
+         nullptr,
++        nullptr,
+         nullptr) { }
+ 
+   D3D9Surface::D3D9Surface(
+diff --git a/src/d3d9/d3d9_surface.h b/src/d3d9/d3d9_surface.h
+index b139e12..5ccc30b 100644
+--- a/src/d3d9/d3d9_surface.h
++++ b/src/d3d9/d3d9_surface.h
+@@ -20,7 +20,8 @@ namespace dxvk {
+       const D3D9_COMMON_TEXTURE_DESC* pDesc,
+       const bool                      Extended,
+             IUnknown*                 pContainer,
+-            HANDLE*                   pSharedHandle);
++            HANDLE*                   pSharedHandle,
++            void*                     pImportedPointer);
+ 
+     D3D9Surface(
+             D3D9DeviceEx*             pDevice,
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index 91939d8..a6c6f07 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -473,6 +473,14 @@ namespace dxvk {
+     dstTexInfo->SetNeedsReadback(dst->GetSubresource(), true);
+     m_parent->TrackTextureMappingBufferSequenceNumber(dstTexInfo, dst->GetSubresource());
+ 
++    if (dstTexInfo->GetImportedPointer() != nullptr) {
++      // See D3D9Device::GetRenderTargetData
++      Logger::warn("Stalling in GetFrontBufferData because we have to sync an imported pointer.");
++      m_parent->WaitForResource(*dstTexInfo->GetBuffer(), dstTexInfo->GetMappingBufferSequenceNumber(dst->GetSubresource()), D3DLOCK_READONLY);
++      dstTexInfo->CopyBufferToImportedPointer();
++      dstTexInfo->SetNeedsReadback(dst->GetSubresource(), false);
++    }
++
+     return D3D_OK;
+   }
+ 
+@@ -1043,7 +1051,7 @@ namespace dxvk {
+     for (uint32_t i = 0; i < bufferCount; i++) {
+       D3D9Surface* surface;
+       try {
+-        surface = new D3D9Surface(m_parent, &desc, isExtended, this, nullptr);
++        surface = new D3D9Surface(m_parent, &desc, isExtended, this, nullptr, nullptr);
+         m_parent->IncrementLosableCounter();
+       } catch (const DxvkError& e) {
+         DestroyBackBuffers();
+diff --git a/src/d3d9/d3d9_texture.cpp b/src/d3d9/d3d9_texture.cpp
+index b1b7839..df56a6f 100644
+--- a/src/d3d9/d3d9_texture.cpp
++++ b/src/d3d9/d3d9_texture.cpp
+@@ -10,14 +10,15 @@ namespace dxvk {
+           D3D9DeviceEx*             pDevice,
+     const D3D9_COMMON_TEXTURE_DESC* pDesc,
+     const bool                      Extended,
+-          HANDLE*                   pSharedHandle)
+-    : D3D9Texture2DBase( pDevice, pDesc, Extended, D3DRTYPE_TEXTURE, pSharedHandle ) { }
++          HANDLE*                   pSharedHandle,
++          void*                     pImportedPointer)
++    : D3D9Texture2DBase( pDevice, pDesc, Extended, D3DRTYPE_TEXTURE, pSharedHandle, pImportedPointer ) { }
+ 
+   D3D9Texture2D::D3D9Texture2D(
+           D3D9DeviceEx*             pDevice,
+     const D3D9_COMMON_TEXTURE_DESC* pDesc,
+     const bool                      Extended)
+-    : D3D9Texture2D( pDevice, pDesc, Extended, nullptr ) { }
++    : D3D9Texture2D( pDevice, pDesc, Extended, nullptr, nullptr ) { }
+ 
+   HRESULT STDMETHODCALLTYPE D3D9Texture2D::QueryInterface(REFIID riid, void** ppvObject) {
+     if (ppvObject == nullptr)
+@@ -116,7 +117,7 @@ namespace dxvk {
+           D3D9DeviceEx*             pDevice,
+     const D3D9_COMMON_TEXTURE_DESC* pDesc,
+     const bool                      Extended)
+-    : D3D9Texture3DBase( pDevice, pDesc, Extended, D3DRTYPE_VOLUMETEXTURE, nullptr ) { }
++    : D3D9Texture3DBase( pDevice, pDesc, Extended, D3DRTYPE_VOLUMETEXTURE, nullptr, nullptr ) { }
+ 
+ 
+   HRESULT STDMETHODCALLTYPE D3D9Texture3D::QueryInterface(REFIID riid, void** ppvObject) {
+@@ -210,7 +211,7 @@ namespace dxvk {
+           D3D9DeviceEx*             pDevice,
+     const D3D9_COMMON_TEXTURE_DESC* pDesc,
+     const bool                      Extended)
+-    : D3D9TextureCubeBase( pDevice, pDesc, Extended, D3DRTYPE_CUBETEXTURE, nullptr ) { }
++    : D3D9TextureCubeBase( pDevice, pDesc, Extended, D3DRTYPE_CUBETEXTURE, nullptr, nullptr ) { }
+ 
+ 
+   HRESULT STDMETHODCALLTYPE D3D9TextureCube::QueryInterface(REFIID riid, void** ppvObject) {
+diff --git a/src/d3d9/d3d9_texture.h b/src/d3d9/d3d9_texture.h
+index 08d195a..8131040 100644
+--- a/src/d3d9/d3d9_texture.h
++++ b/src/d3d9/d3d9_texture.h
+@@ -25,9 +25,10 @@ namespace dxvk {
+       const D3D9_COMMON_TEXTURE_DESC* pDesc,
+       const bool                      Extended,
+             D3DRESOURCETYPE           ResourceType,
+-            HANDLE*                   pSharedHandle)
++            HANDLE*                   pSharedHandle,
++            void*                     pImportedPointer)
+       : D3D9Resource<Base...> ( pDevice, pDesc->Pool, Extended )
+-      , m_texture             ( pDevice, this, pDesc, ResourceType, pSharedHandle )
++      , m_texture             ( pDevice, this, pDesc, ResourceType, pSharedHandle, pImportedPointer )
+       , m_lod                 ( 0 ) {
+       const uint32_t arraySlices = m_texture.Desc()->ArraySize;
+       const uint32_t mipLevels   = m_texture.Desc()->MipLevels;
+@@ -138,7 +139,8 @@ namespace dxvk {
+             D3D9DeviceEx*             pDevice,
+       const D3D9_COMMON_TEXTURE_DESC* pDesc,
+       const bool                      Extended,
+-            HANDLE*                   pSharedHandle);
++      HANDLE*                         pSharedHandle,
++      void*                           pImportedPointer);
+ 
+     D3D9Texture2D(
+             D3D9DeviceEx*             pDevice,
+diff --git a/src/d3d9/d3d9_volume.cpp b/src/d3d9/d3d9_volume.cpp
+index 3362e81..e6ab3f6 100644
+--- a/src/d3d9/d3d9_volume.cpp
++++ b/src/d3d9/d3d9_volume.cpp
+@@ -12,7 +12,7 @@ namespace dxvk {
+     : D3D9VolumeBase(
+         pDevice,
+         Extended,
+-        new D3D9CommonTexture( pDevice, this, pDesc, D3DRTYPE_VOLUMETEXTURE, nullptr ),
++        new D3D9CommonTexture( pDevice, this, pDesc, D3DRTYPE_VOLUMETEXTURE, nullptr, nullptr),
+         0, 0,
+         nullptr,
+         nullptr) { }
+diff --git a/subprojects/dxbc-spirv/ir/passes/ir_pass_conditions.cpp b/subprojects/dxbc-spirv/ir/passes/ir_pass_conditions.cpp
+index 48867f5..75c7fcb 100644
+--- a/subprojects/dxbc-spirv/ir/passes/ir_pass_conditions.cpp
++++ b/subprojects/dxbc-spirv/ir/passes/ir_pass_conditions.cpp
+@@ -94,26 +94,44 @@ std::optional<bool> ConditionPass::evaluateBoolExpression(const Op& expr, size_t
+   if (expr.getType() != ScalarType::eBool)
+     return std::nullopt;
+ 
++  if (expr.isConstant())
++    return std::make_optional(bool(expr.getOperand(0)));
++
++  /* Need to clear cache since each expression is evaluated with a
++   * different set of conditions */
++  if (!depth)
++    m_boolOps.clear();
++
++  /* Look up cached op if we have one, this helps avoid redundantly
++   * evaluating expressions which we can't determine the result of,
++   * or when a subexpression is used in both sides of a boolean op. */
++  if (expr.getDef()) {
++    auto entry = m_boolOps.find(expr.getDef());
++
++    if (entry != m_boolOps.end())
++      return entry->second;
++  }
++
+   /* Check negation first because that will generally not occur in
+    * the list on its own */
+   if (expr.getOpCode() == OpCode::eBNot) {
+     auto value = evaluateBoolExpression(m_builder.getOpForOperand(expr, 0), count, conditions, depth + 1u);
+ 
+     if (value.has_value())
+-      return std::make_optional(!value.value());
++      return cacheBoolExpression(expr.getDef(), std::make_optional(!value.value()));
+   }
+ 
+   /* Check whether we know anything about the condition itself */
+   for (size_t i = 0u; i < count; i++) {
+     if (conditions[i].def == expr.getDef())
+-      return std::make_optional(conditions[i].value);
++      return cacheBoolExpression(expr.getDef(), std::make_optional(conditions[i].value));
+   }
+ 
+   /* Check whether we can infer that the condition cannot be true
+    * at the same time as another */
+   for (size_t i = 0u; i < count; i++) {
+     if (conditions[i].value && contradicts(expr, m_builder.getOp(conditions[i].def)))
+-      return std::make_optional(false);
++      return cacheBoolExpression(expr.getDef(), std::make_optional(false));
+   }
+ 
+   /* All checks below will recurse */
+@@ -128,7 +146,7 @@ std::optional<bool> ConditionPass::evaluateBoolExpression(const Op& expr, size_t
+     auto b = evaluateBoolExpression(m_builder.getOpForOperand(expr, 1), count, conditions, depth + 1);
+ 
+     if (a == std::make_optional(check) || b == std::make_optional(check))
+-      return std::make_optional(check);
++      return cacheBoolExpression(expr.getDef(), std::make_optional(check));
+   }
+ 
+   /* Recursively evaluate boolean eq / ne */
+@@ -139,7 +157,7 @@ std::optional<bool> ConditionPass::evaluateBoolExpression(const Op& expr, size_t
+     auto b = evaluateBoolExpression(m_builder.getOpForOperand(expr, 1), count, conditions, depth + 1);
+ 
+     if (a.has_value() && b.has_value())
+-      return std::make_optional((a == b) == check);
++      return cacheBoolExpression(expr.getDef(), std::make_optional((a == b) == check));
+   }
+ 
+   /* For comparisons, check whether we can evaluate the inverse.
+@@ -164,12 +182,12 @@ std::optional<bool> ConditionPass::evaluateBoolExpression(const Op& expr, size_t
+     if (flippedOpCode != OpCode::eUnknown) {
+       /* We know this is an end point of sorts, so
+        * avoid recursing any further */
+-      auto flippedOp = Op(expr).setOpCode(flippedOpCode);
++      auto flippedOp = Op(expr).setOpCode(flippedOpCode).setSsaDef(SsaDef());
+       auto flippedValue = evaluateBoolExpression(flippedOp,
+         count, conditions, MaxRecursionDepth);
+ 
+       if (flippedValue.has_value())
+-        return std::make_optional(!flippedValue.value());
++        return cacheBoolExpression(expr.getDef(), std::make_optional(!flippedValue.value()));
+     }
+   }
+ 
+@@ -211,16 +229,16 @@ std::optional<bool> ConditionPass::evaluateBoolExpression(const Op& expr, size_t
+       check = std::make_pair(e.first, true);
+ 
+     if (check.first != OpCode::eUnknown) {
+-      auto checkOp = Op(expr).setOpCode(check.first);
++      auto checkOp = Op(expr).setOpCode(check.first).setSsaDef(SsaDef());
+       auto checkValue = evaluateBoolExpression(checkOp,
+         count, conditions, MaxRecursionDepth - 1u);
+ 
+       if (checkValue == std::make_optional(check.second))
+-        return checkValue;
++        return cacheBoolExpression(expr.getDef(), checkValue);
+     }
+   }
+ 
+-  return std::nullopt;
++  return cacheBoolExpression(expr.getDef(), std::nullopt);
+ }
+ 
+ 
+@@ -526,7 +544,7 @@ std::pair<bool, Builder::iterator> ConditionPass::resolveRangeCompare(Builder::i
+       Op::BOr(ScalarType::eBool, def, cond));
+   }
+ 
+-  auto next = m_builder.rewriteDef(op->getDef(), def);
++  auto next = rewriteDef(op->getDef(), def);
+   return std::make_pair(true, m_builder.iter(next));
+ }
+ 
+@@ -589,6 +607,22 @@ ConditionPass::CompareRange ConditionPass::makeCompareRange(const Op& op) const
+ }
+ 
+ 
++std::optional<bool> ConditionPass::cacheBoolExpression(SsaDef def, std::optional<bool> result) {
++  if (!def)
++    return result;
++
++  auto feedback = m_boolOps.emplace(def, result);
++  dxbc_spv_assert(feedback.second);
++  return feedback.first->second;
++}
++
++
++SsaDef ConditionPass::rewriteDef(SsaDef oldDef, SsaDef newDef) {
++  m_boolOps.erase(oldDef);
++  return m_builder.rewriteDef(oldDef, newDef);
++}
++
++
+ ConditionPass::Condition ConditionPass::makeCondition(const Op& cond, bool value) const {
+   if (cond.getOpCode() == OpCode::eBNot)
+     return Condition { m_builder.getOpForOperand(cond, 0).getDef(), !value };
+diff --git a/subprojects/dxbc-spirv/ir/passes/ir_pass_conditions.h b/subprojects/dxbc-spirv/ir/passes/ir_pass_conditions.h
+index 0494b0e..72bfcb8 100644
+--- a/subprojects/dxbc-spirv/ir/passes/ir_pass_conditions.h
++++ b/subprojects/dxbc-spirv/ir/passes/ir_pass_conditions.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <optional>
++#include <unordered_map>
+ 
+ #include "../ir.h"
+ #include "../ir_builder.h"
+@@ -49,6 +50,8 @@ private:
+ 
+   Builder& m_builder;
+ 
++  std::unordered_map<SsaDef, std::optional<bool>> m_boolOps;
++
+   std::optional<bool> evaluateBoolExpression(const Op& expr, size_t count, const Condition* conditions, size_t depth);
+ 
+   SsaDef evaluateBool(const Op& expr, size_t count, const Condition* conditions);
+@@ -67,6 +70,10 @@ private:
+ 
+   std::pair<bool, Builder::iterator> resolveRangeCompare(Builder::iterator op);
+ 
++  std::optional<bool> cacheBoolExpression(SsaDef def, std::optional<bool> result);
++
++  SsaDef rewriteDef(SsaDef oldDef, SsaDef newDef);
++
+   CompareRange makeCompareRange(const Op& op) const;
+ 
+   Condition makeCondition(const Op& cond, bool value) const;

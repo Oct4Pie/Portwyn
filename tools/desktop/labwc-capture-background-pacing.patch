@@ -1,0 +1,78 @@
+From: Portwyn contributors
+Subject: [LOCAL] labwc: fit hidden compositor output to a short pacing lease (capture compositor)
+
+A control socket sets an output frame rate under a short lease, used
+while the desktop is hidden on the host. Output frames are deferred to
+that rate and the rate is forwarded to Xwayland. When the lease expires,
+normal pacing resumes.
+
+Port of labwc-background-pacing.patch (labwc 0.9.8); the timer code ships
+as portwyn-labwc-capture-background-pacing.h, which uses upstream's global
+server. Behaviour unchanged.
+
+Base: labwc 6ab9d3fe464b with the labwc-capture-*.patch files and
+labwc-capture-client-header-drag.patch applied.
+Upstream: labwc #3787 sends a suspended hint on workspace changes, and
+wlroots !5339 changes which output schedules surface callbacks. Neither
+offers a timed cap for an occluded host window (checked 2026-12-12).
+
+diff --git a/include/output.h b/include/output.h
+--- a/include/output.h
++++ b/include/output.h
+@@ -38,6 +38,8 @@ struct output {
+ 	 * disconnected and connected again.
+ 	 */
+ 	uint64_t id_bit;
++	uint64_t portwyn_last_frame_ms;
++	struct wl_event_source *portwyn_frame_timer;
+ };
+ 
+ #undef LAB_NR_LAYERS
+diff --git a/src/output.c b/src/output.c
+--- a/src/output.c
++++ b/src/output.c
+@@ -39,6 +39,7 @@
+ #include "session-lock.h"
+ #include "view.h"
+ #include "xwayland.h"
++#include "portwyn-labwc-capture-background-pacing.h"
+ 
+ #if WLR_HAS_X11_BACKEND
+ 	#include <wlr/backend/x11.h>
+@@ -289,6 +290,10 @@ handle_output_frame(struct wl_listener *listener, void *data)
+ 	}
+ #endif
+ 
++	if (portwyn_defer_frame(output)) {
++		return;
++	}
++
+ 	struct wlr_scene_output *scene_output = output->scene_output;
+ 	struct wlr_output_state *pending = &output->pending;
+ 
+@@ -329,6 +334,9 @@ handle_output_destroy(struct wl_listener *listener, void *data)
+ 	}
+ 
+ 	wl_list_remove(&output->link);
++	if (output->portwyn_frame_timer) {
++		wl_event_source_remove(output->portwyn_frame_timer);
++	}
+ 	wl_list_remove(&output->frame.link);
+ 	wl_list_remove(&output->destroy.link);
+ 	wl_list_remove(&output->request_state.link);
+@@ -819,6 +827,7 @@ output_init(void)
+ 	server.next_output_id_bit = (1 << 0);
+ 
+ 	output_manager_init();
++	portwyn_pacing_init();
+ }
+ 
+ static void output_manager_finish(void);
+@@ -827,6 +836,7 @@ void
+ output_finish(void)
+ {
+ 	wl_list_remove(&server.new_output.link);
++	portwyn_pacing_finish();
+ 	output_manager_finish();
+ }
+ 

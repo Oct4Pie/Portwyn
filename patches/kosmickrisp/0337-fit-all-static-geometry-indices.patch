@@ -1,0 +1,49 @@
+Subject: poly: fit the indices of long static geometry shaders
+
+The array for a static index buffer held 384 entries and was filled without a
+check. A geometry shader that emits 1024 points without a loop crashed the
+compiler. The array now fits what a shader may emit, and shaders beyond that use
+the dynamic path. Shaders that compiled before give the same code.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0336.
+Upstream: same code in Mesa main. No request found.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/poly/nir/poly_nir_lower_gs.c
+Assisted-by: LLM
+
+diff --git a/src/poly/nir/poly_nir_lower_gs.c b/src/poly/nir/poly_nir_lower_gs.c
+--- a/src/poly/nir/poly_nir_lower_gs.c
++++ b/src/poly/nir/poly_nir_lower_gs.c
+@@ -1126,7 +1126,8 @@ calculate_max_indices(enum mesa_prim prim, unsigned verts)
+ 
+ struct topology_ctx {
+    struct poly_gs_info *info;
+-   uint32_t topology[384];
++   /* 1024 vertices, the most a shader may emit, as lines with restarts */
++   uint32_t topology[1536];
+ };
+ 
+ static bool
+@@ -1154,6 +1155,12 @@ evaluate_topology(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+       return false;
+    }
+ 
++   if ((uint64_t)nir_src_as_uint(intr->src[0]) +
++          nir_src_as_uint(intr->src[2]) >= ARRAY_SIZE(ctx->topology)) {
++      info->shape = POLY_GS_SHAPE_DYNAMIC_INDEXED;
++      return false;
++   }
++
+    _poly_write_strip(
+       ctx->topology, nir_src_as_uint(intr->src[0]),
+       nir_src_as_uint(intr->src[1]), nir_src_as_uint(intr->src[2]),
+@@ -1230,6 +1237,10 @@ optimize_static_topology(struct poly_gs_info *info, nir_shader *gs)
+    nir_shader_intrinsics_pass(gs, evaluate_topology, nir_metadata_all, &ctx);
+    if (info->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED)
+       return;
++   if (info->max_indices > ARRAY_SIZE(ctx.topology)) {
++      info->shape = POLY_GS_SHAPE_DYNAMIC_INDEXED;
++      return;
++   }
+ 
+    /* We can always drop the trailing restart index */
+    if (has_restart && info->max_indices)

@@ -1,0 +1,319 @@
+Subject: kk: save the Metal cache without stopping compiles
+
+Pipeline creation waited while the cache was written. Swap in a new recorder
+and write the old one in the background.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0277.
+
+diff --git a/src/kosmickrisp/bridge/portwyn_metal4_cache.h b/src/kosmickrisp/bridge/portwyn_metal4_cache.h
+--- a/src/kosmickrisp/bridge/portwyn_metal4_cache.h
++++ b/src/kosmickrisp/bridge/portwyn_metal4_cache.h
+@@ -323,14 +323,20 @@ static inline void portwyn_metal4_tag_library(id<MTLLibrary> library, NSString *
+    id<MTL4Compiler> captureCompiler;
+    dispatch_queue_t captureQueue;
+    BOOL captureCancelled;
++   /* With a capture compiler only its work has to stop for a save. */
++   NSUInteger capturing;
++   BOOL saving;
+ }
+ - (id)initWithDevice:(id<MTLDevice>)dev descriptor:(MTL4CompilerDescriptor *)desc;
+ - (void)begin;
+ - (void)end:(BOOL)miss;
++- (void)enterCapture;
++- (void)leaveCapture:(BOOL)miss;
+ - (void)flush;
+ - (void)flushStorage;
+ - (void)checkpointWorker:(id)unused;
+ - (void)reindex;
++- (void)replaceArchives:(NSArray *)next;
+ - (void)touchPath:(NSString *)path;
+ - (BOOL)syncPath:(NSString *)path;
+ - (BOOL)publishPath:(NSString *)stage to:(NSString *)path error:(NSError **)error;
+@@ -497,7 +503,7 @@ static inline void portwyn_metal4_source_log(PortwynMetal4Cache *cache, NSString
+ {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray *published = [NSMutableArray array];
+-   retryStages = NO;
++   BOOL retry = NO;
+    for (NSString *name in [fm contentsOfDirectoryAtPath:directory error:NULL]) {
+       if (![name hasSuffix:@".metalarc.stage"]) continue;
+       NSString *stage = [directory stringByAppendingPathComponent:name];
+@@ -508,31 +514,46 @@ static inline void portwyn_metal4_source_log(PortwynMetal4Cache *cache, NSString
+       if ([self syncPath:stage] && [self publishPath:stage to:path error:&error])
+          [published addObject:path];
+       else {
+-         retryStages = YES;
++         retry = YES;
+          fprintf(stderr, "PORTWYN_METAL_CACHE:stage-retained:path=%s%s%s\n", stage.UTF8String,
+             error ? ":error=" : "", error ? error.localizedDescription.UTF8String : "");
+       }
+    }
++   [gate lock];
++   retryStages = retry;
++   [gate unlock];
+    return published;
+ }
++- (void)replaceArchives:(NSArray *)next
++{
++   NSArray *copy = [next copy];
++   [gate lock];
++   [archives release]; archives = copy;
++   [gate unlock];
++}
+ - (void)reindex
+ {
+-   [bodyIndex release]; bodyIndex = [[NSMutableDictionary alloc] init];
+-   [pipelineIndex release]; pipelineIndex = [[NSMutableDictionary alloc] init];
++   /* Requests keep reading the old index until the new one is complete. */
++   NSMutableDictionary *bodies = [[NSMutableDictionary alloc] init];
++   NSMutableDictionary *pipelines = [[NSMutableDictionary alloc] init];
+    NSMutableArray *legacy = [NSMutableArray array];
+    for (id archive in [archives reverseObjectEnumerator]) {
+       NSValue *identity = [NSValue valueWithNonretainedObject:archive];
+       if (!archivePipelineKeys[identity]) [legacy addObject:archive];
+       for (unsigned kind = 0; kind < 2; kind++) {
+          NSDictionary *keys = kind ? archivePipelineKeys : archiveBodyKeys;
+-         NSMutableDictionary *index = kind ? pipelineIndex : bodyIndex;
++         NSMutableDictionary *index = kind ? pipelines : bodies;
+          for (NSString *key in keys[identity]) {
+             if (!index[key]) index[key] = [NSMutableArray array];
+             [index[key] addObject:archive];
+          }
+       }
+    }
++   [gate lock];
++   [bodyIndex release]; bodyIndex = bodies;
++   [pipelineIndex release]; pipelineIndex = pipelines;
+    [unindexedPipelines release]; unindexedPipelines = [legacy copy];
++   [gate unlock];
+ }
+ - (void)begin
+ {
+@@ -558,6 +579,23 @@ static inline void portwyn_metal4_source_log(PortwynMetal4Cache *cache, NSString
+    [gate broadcast];
+    [gate unlock];
+ }
++/* Between begin and end. A final flush waits for every begin, so this must not
++ * wait for one. */
++- (void)enterCapture
++{
++   [gate lock];
++   while (saving) [gate wait];
++   capturing++;
++   [gate unlock];
++}
++- (void)leaveCapture:(BOOL)miss
++{
++   [gate lock];
++   if (miss) misses++;
++   capturing--;
++   [gate broadcast];
++   [gate unlock];
++}
+ - (void)checkpointWorker:(id)unused
+ {
+    (void)unused;
+@@ -572,6 +610,11 @@ static inline void portwyn_metal4_source_log(PortwynMetal4Cache *cache, NSString
+             if (remaining <= 0) {
+                /* Stop new admission before draining active calls. Continuous
+                 * compilation must not starve a crash-loss checkpoint. */
++               if (captureCompiler) {
++                  saving = YES;
++                  while (capturing && !finalizing) [gate wait];
++                  break;
++               }
+                flushing = YES;
+                [gate broadcast];
+                while (active && !finalizing) [gate wait];
+@@ -583,7 +626,10 @@ static inline void portwyn_metal4_source_log(PortwynMetal4Cache *cache, NSString
+             }
+          }
+          BOOL save = checkpoint && !finalizing;
+-         if (save) flushing = backgroundSave = YES;
++         if (save) {
++            backgroundSave = YES;
++            if (!captureCompiler) flushing = YES;
++         }
+          [gate unlock];
+          if (save) {
+             @autoreleasepool {
+@@ -597,7 +643,7 @@ static inline void portwyn_metal4_source_log(PortwynMetal4Cache *cache, NSString
+           * Final release cancels this wait and still drains immediately.
+           */
+          if (save) lastCheckpoint = portwyn_metal4_clock();
+-         flushing = backgroundSave = NO;
++         flushing = saving = backgroundSave = NO;
+          if (!save || finalizing || !(misses || retryStages || pendingUses.count)) break;
+          [gate broadcast];
+       }
+@@ -680,13 +726,16 @@ static inline void portwyn_metal4_source_log(PortwynMetal4Cache *cache, NSString
+    }
+    double recencyEnded = portwyn_metal4_clock();
+    double indexMilliseconds = 0, serializeMilliseconds = 0;
++   [gate lock];
+    uint64_t capturedMisses = misses;
+-   BOOL captured = capturedMisses != 0;
+-   saveFailed = captured;
+-   NSString *savedPath = nil;
+    NSSet *bodyKeys = [[pendingBodyKeys copy] autorelease];
+    NSSet *pipelineKeys = [[pendingPipelineKeys copy] autorelease];
+    BOOL unindexed = pendingUnindexedPipelines;
++   if (capturedMisses) pendingUnindexedPipelines = NO;
++   [gate unlock];
++   BOOL captured = capturedMisses != 0;
++   saveFailed = captured;
++   NSString *savedPath = nil;
+    uint64_t bytes = 0;
+    if (captured) {
+       NSString *final = [directory stringByAppendingPathComponent:
+@@ -712,12 +761,13 @@ static inline void portwyn_metal4_source_log(PortwynMetal4Cache *cache, NSString
+       if (serialized && bytes) portwyn_metal4_capture_script(self);
+       if (serialized && bytes) {
+          savedPath = final;
+-         retryStages = YES;
+          saveFailed = NO;
+-         misses = 0;
+-         [pendingBodyKeys removeAllObjects];
+-         [pendingPipelineKeys removeAllObjects];
+-         pendingUnindexedPipelines = NO;
++         [gate lock];
++         retryStages = YES;
++         misses -= capturedMisses;
++         [pendingBodyKeys minusSet:bodyKeys];
++         [pendingPipelineKeys minusSet:pipelineKeys];
++         [gate unlock];
+       } else {
+          /* NO is not a completed capture. Keep dirty state for another
+           * attempt; any partial artifact is diagnostic, never indexed.
+@@ -726,7 +776,10 @@ static inline void portwyn_metal4_source_log(PortwynMetal4Cache *cache, NSString
+             [fm moveItemAtPath:stage toPath:[stage stringByAppendingString:@"failed"] error:NULL];
+          [fm removeItemAtPath:bodyPath error:NULL];
+          [fm removeItemAtPath:pipelinePath error:NULL];
+-         fprintf(stderr, "PORTWYN_METAL_CACHE:capture-deferred:misses=%llu\n", (unsigned long long)misses);
++         [gate lock];
++         pendingUnindexedPipelines |= unindexed;
++         [gate unlock];
++         fprintf(stderr, "PORTWYN_METAL_CACHE:capture-deferred:misses=%llu\n", (unsigned long long)capturedMisses);
+       }
+    }
+    double publicationStarted = portwyn_metal4_clock();
+@@ -754,7 +807,7 @@ static inline void portwyn_metal4_source_log(PortwynMetal4Cache *cache, NSString
+          NSMutableArray *next = [NSMutableArray arrayWithArray:archives ?: @[]];
+          [next addObject:archive];
+          [archive release];
+-         [archives release]; archives = [next copy];
++         [self replaceArchives:next];
+       }
+    }
+    /* Segments avoid overwriting another worker's binaries. Eviction bounds
+@@ -784,7 +837,7 @@ static inline void portwyn_metal4_source_log(PortwynMetal4Cache *cache, NSString
+          [archivePipelineKeys removeObjectForKey:[NSValue valueWithNonretainedObject:archive]];
+       }
+    }
+-   [archives release]; archives = [retained copy];
++   [self replaceArchives:retained];
+    [self reindex];
+    BOOL saved = savedPath && [fm fileExistsAtPath:savedPath];
+    fprintf(stderr, "PORTWYN_METAL_CACHE:store:saved=%d:bytes=%llu:retained=%llu:misses=%llu:dirty=%llu:captured=%d:published=%zu:staged-pending=%d:uses=%zu:background=%d:index-ms=%.3f:serialize-ms=%.3f:publish-ms=%.3f:prune-ms=%.3f:sync-ms=%.3f:duration-ms=%.3f%s%s\n",
+@@ -971,9 +1024,20 @@ static inline NSString *portwyn_metal4_function_selector(MTL4FunctionDescriptor
+ static inline NSArray *portwyn_metal4_candidates(PortwynMetal4Cache *cache, NSString *key)
+ {
+    if (!cache) return nil;
+-   if (!key) return cache->archives;
+-   if (!cache->unindexedPipelines.count) return cache->pipelineIndex[key];
+-   return [(cache->pipelineIndex[key] ?: @[]) arrayByAddingObjectsFromArray:cache->unindexedPipelines ?: @[]];
++   /* A save can replace these at any time. */
++   [cache->gate lock];
++   NSArray *indexed = [[(key ? cache->pipelineIndex[key] : cache->archives) retain] autorelease];
++   NSArray *unindexed = key ? [[cache->unindexedPipelines retain] autorelease] : nil;
++   [cache->gate unlock];
++   return unindexed.count ? [(indexed ?: @[]) arrayByAddingObjectsFromArray:unindexed] : indexed;
++}
++
++static inline BOOL portwyn_metal4_has_archives(PortwynMetal4Cache *cache)
++{
++   [cache->gate lock];
++   BOOL any = cache->archives.count > 0;
++   [cache->gate unlock];
++   return any;
+ }
+ 
+ static inline void portwyn_metal4_record_pipeline(PortwynMetal4Cache *cache, NSString *key)
+@@ -997,6 +1061,7 @@ static inline void portwyn_metal4_capture_later(PortwynMetal4Cache *cache, NSStr
+       @autoreleasepool {
+          if (!__atomic_load_n(&cache->captureCancelled, __ATOMIC_ACQUIRE)) {
+             [cache begin];
++            [cache enterCapture];
+             id state = nil;
+             if (compute)
+                state = [cache->captureCompiler newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)copy
+@@ -1007,8 +1072,9 @@ static inline void portwyn_metal4_capture_later(PortwynMetal4Cache *cache, NSStr
+             else
+                state = [cache->captureCompiler newRenderPipelineStateWithDescriptor:copy compilerTaskOptions:nil error:NULL];
+             if (state) portwyn_metal4_record_pipeline(cache, key);
++            [cache leaveCapture:state != nil];
+             [state release];
+-            [cache end:state != nil];
++            [cache end:NO];
+          }
+          [copy release]; [link release]; [key release]; [cache release];
+       }
+@@ -1041,7 +1107,7 @@ portwyn_metal4_compute(id<MTL4Compiler> compiler, MTL4ComputePipelineDescriptor
+       }
+    }
+    if (cache && cache->requestLogging)
+-      fprintf(stderr, "PORTWYN_METAL_CACHE:kind=compute:archive-hit=0:pipeline-compile-required=1:previously-seen=%d\n", cache->archives.count > 0);
++      fprintf(stderr, "PORTWYN_METAL_CACHE:kind=compute:archive-hit=0:pipeline-compile-required=1:previously-seen=%d\n", portwyn_metal4_has_archives(cache));
+    if (op.start) op.lookup = portwyn_metal4_clock();
+    portwyn_metal4_capture_pipeline(cache, desc);
+    id<MTLComputePipelineState> pipeline = portwyn_metal4_compute_task(compiler, desc, error);
+@@ -1112,7 +1178,7 @@ portwyn_metal4_render_linked(id<MTL4Compiler> compiler, MTL4PipelineDescriptor *
+       }
+    }
+    if (cache && cache->requestLogging)
+-      fprintf(stderr, "PORTWYN_METAL_CACHE:kind=render:archive-hit=0:pipeline-compile-required=1:previously-seen=%d\n", cache->archives.count > 0);
++      fprintf(stderr, "PORTWYN_METAL_CACHE:kind=render:archive-hit=0:pipeline-compile-required=1:previously-seen=%d\n", portwyn_metal4_has_archives(cache));
+    if (op.start) op.lookup = portwyn_metal4_clock();
+    portwyn_metal4_capture_pipeline(cache, desc);
+    BOOL flexible = NO;
+@@ -1164,7 +1230,12 @@ portwyn_metal4_binary_keyed(id<MTL4Compiler> compiler, MTL4BinaryFunctionDescrip
+       [cache->pendingFunctions addObject:key];
+       [cache->gate unlock];
+    }
+-   NSArray *candidates = cache ? (key ? cache->bodyIndex[key] : cache->archives) : nil;
++   NSArray *candidates = nil;
++   if (cache) {
++      [cache->gate lock];
++      candidates = [[(key ? cache->bodyIndex[key] : cache->archives) retain] autorelease];
++      [cache->gate unlock];
++   }
+    for (id<MTL4Archive> archive in candidates) {
+       op.probes++;
+       id<MTL4BinaryFunction> function = nil;
+@@ -1193,12 +1264,14 @@ portwyn_metal4_binary_keyed(id<MTL4Compiler> compiler, MTL4BinaryFunctionDescrip
+    }
+    if (cache && cache->requestLogging)
+       fprintf(stderr, "PORTWYN_METAL_CACHE:kind=binary-function:archive-hit=0:binary-compile-required=1:previously-seen=%d\n",
+-              cache->archives.count > 0);
++              portwyn_metal4_has_archives(cache));
+    if (op.start) op.lookup = portwyn_metal4_clock();
+    portwyn_metal4_capture_binary(cache, desc);
+    /* Binary functions are archived through the serializer, so they keep
+     * compiling synchronously on the capture compiler when there is one. */
+-   id<MTL4Compiler> binaryCompiler = cache && cache->captureCompiler ? cache->captureCompiler : compiler;
++   const BOOL capturing = cache && cache->captureCompiler;
++   id<MTL4Compiler> binaryCompiler = capturing ? cache->captureCompiler : compiler;
++   if (capturing) [cache enterCapture];
+    id<MTL4BinaryFunction> function = [binaryCompiler newBinaryFunctionWithDescriptor:desc compilerTaskOptions:nil error:error];
+    if (cache && key) {
+       [cache->gate lock];
+@@ -1211,7 +1284,8 @@ portwyn_metal4_binary_keyed(id<MTL4Compiler> compiler, MTL4BinaryFunctionDescrip
+       [cache->gate broadcast];
+       [cache->gate unlock];
+    }
+-   portwyn_metal4_end(cache, function != nil, "binary", "miss", op);
++   if (capturing) [cache leaveCapture:function != nil];
++   portwyn_metal4_end(cache, function != nil && !capturing, "binary", "miss", op);
+    return function;
+ }
+ 

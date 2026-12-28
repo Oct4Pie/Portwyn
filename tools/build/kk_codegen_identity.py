@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Declared KK code generation identity, independent of Mach-O link UUIDs.
+
+A patch is hashed by its diff body (tools/lib/patch_identity.py), including
+context and hunk destinations; its header is not part of the identity. Only
+reviewed exact cache hooks, queue scheduling, the startup wait and 0149's two diagnostic-context lines are
+normalized below. Both the input and the normalized SHA values are recorded.
+Unknown inputs always affect codegen.
+
+The shader-local class is for admission policies enforced before cache reads.
+Those inputs keep their raw SHA in the build record without changing every
+shader's global namespace. They must bypass old results for affected shaders.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.lib import patch_identity, patch_manifest
+
+ROOT = Path(__file__).resolve().parents[2]
+# 3: patches are identified by their diff body, not the whole file.
+FORMAT = 3
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+# Chooses Metal's synchronous call instead of an
+# MTL4CompilerTask while a pipeline data set serializer is attached (macOS
+# 27.0.1 crash). Both calls produce the same pipeline binaries. Only this exact
+# block is removed; any edit to it changes the identity.
+METAL_ASYNC_SERIALIZER_GUARD = b'''         /* macOS 27.0.1: an async task on a compiler with a pipeline data set
+          * serializer crashes Metal's request encoder (MTLHashKey::getHashTools
+          * in MTLCompilerFunctionRequest::serializedRequest). The synchronous
+          * calls are unaffected. This wrapper waits for every task, so the
+          * synchronous call loses no concurrency. */
+         BOOL serialized = [(id)compiler respondsToSelector:@selector(pipelineDataSetSerializer)] &&
+            compiler.pipelineDataSetSerializer != nil;
+         if (tasks->asynchronous && serialized) {
+            tasks->asynchronous = NO;
+            fprintf(stderr, "PORTWYN_METAL_TASKS:async-refused=1 reason=pipeline-data-set-serializer\\n");
+         }
+'''
+
+
+# Opt-in metal-tt input capture (tools/portwyn_metal4_capture.h,
+# classified diagnostic). The hooks write files and swap a source library for
+# the byte-identical library Metal serializes for it; pipelines compile from the
+# same AIR. Each exact hook (with its expected count) is removed only when every
+# hook matches; any other edit to them changes the identity.
+METAL_CAPTURE_HOOKS = (
+    (b'#include "portwyn_metal4_capture.h"\n\n', 1),
+    (b'   portwyn_metal4_capture_open(self);\n', 1),
+    (b'      if (serialized && bytes) portwyn_metal4_capture_script(self);\n', 1),
+    (b'   library = portwyn_metal4_capture_source(cache, library);\n', 1),
+    (b'   portwyn_metal4_capture_pipeline(cache, desc);\n', 2),
+    (b'   portwyn_metal4_capture_binary(cache, desc);\n', 1),
+)
+
+# Cache the same executable AIR bytes used by capture.
+# Exact substitutions restore the previous bridge; changed hooks remain bound.
+# Library source/options, game code and ABI are unchanged. The v2 local
+# namespace uses the same archive-budget hook as v1.
+METAL_SOURCE_DISK_REPLACEMENTS = (
+    (b'#include "portwyn_metal4_source_disk.h"\n', b''),
+    (b'static inline void portwyn_metal4_source_log(PortwynMetal4Cache *cache, NSString *key,\n   NSString *source, const char *phase, double started, int success);\n', b''),
+    (b'   portwyn_metal4_source_disk_prune(self);\n', b''),
+    (b'   portwyn_metal4_source_disk_report(self);\n', b''),
+    (b'   uint64_t archiveBudget = diskBudget - (portwyn_metal4_capture_tree_bytes([directory stringByAppendingPathComponent:@"source-libraries-v1"]) ? portwyn_metal4_source_disk_budget(self) : 0);\n', b''),
+    (b'      if (size > archiveBudget - total) {', b'      if (size > diskBudget - total) {'),
+    (b'   double metalStarted = portwyn_metal4_clock();',
+     b'   if (cache) __atomic_fetch_add(&cache->sourceCalls, 1, __ATOMIC_RELAXED);\n   portwyn_metal4_source_log(cache, key, source, "begin", requestStarted, -1);\n   double metalStarted = portwyn_metal4_clock();'),
+    (b'   BOOL diskHit = NO;\n   id<MTLLibrary> library = portwyn_metal4_source_disk_library(cache, key, compiler, desc, error, &diskHit);',
+     b'   id<MTLLibrary> library = [compiler newLibraryWithDescriptor:desc error:error];'),
+    (b'   library = portwyn_metal4_capture_source(cache, library);\n',
+     b'   library = portwyn_metal4_capture_source(cache, library);\n   if (cache) __atomic_fetch_add(&cache->sourceMetalNs,\n      (uint64_t)((portwyn_metal4_clock()-metalStarted)*1e9), __ATOMIC_RELAXED);\n'),
+    (b'   portwyn_metal4_source_log(cache, key, source, diskHit ? "disk" : "end", metalStarted, library != nil);',
+     b'   portwyn_metal4_source_log(cache, key, source, "end", metalStarted, library != nil);'),
+    (b'   portwyn_metal4_end(cache, NO, "source", diskHit ? "disk" : "request", op);',
+     b'   portwyn_metal4_end(cache, NO, "source", "request", op);'),
+)
+
+
+# This only waits at draw time. It does not affect a compiled shader or PSO.
+STARTUP_WAIT = b'''   /* Epoch 1 is offscreen. Epoch 2 may still be building textures
+    * after a single splash screen. Wait for a second presentation. */
+   if (p_atomic_read(&msc->draw_frame_epoch) <= 2) {
+      cmd->msc_wait_reason = "startup";
+      return false;
+   }
+   if (!msc->draw_skip_min_frames) return true;
+'''
+
+
+def codegen_bytes(name, data):
+    if patch_identity.is_patch(name):
+        data = patch_identity.body(data)
+    if name == 'tools/kk_draw_skip.h' and data.count(STARTUP_WAIT) == 1:
+        data = data.replace(STARTUP_WAIT, b'   if (!msc->draw_skip_min_frames) return true;\n')
+    if name == 'tools/portwyn_metal4_cache.h':
+        old = METAL_SOURCE_DISK_REPLACEMENTS[4][0]
+        new = old.replace(b'source-libraries-v1', b'source-libraries-v2')
+        if data.count(new) == 1 and data.count(old) == 0:
+            data = data.replace(new, old)
+    if name == 'tools/portwyn_metal4_cache.h' and all(data.count(a) == 1 for a, _ in METAL_SOURCE_DISK_REPLACEMENTS):
+        for new, old in METAL_SOURCE_DISK_REPLACEMENTS:
+            data = data.replace(new, old)
+    if name == 'tools/portwyn_metal4_cache.h' and data.count(METAL_ASYNC_SERIALIZER_GUARD) == 1:
+        data = data.replace(METAL_ASYNC_SERIALIZER_GUARD, b'')
+    if name == 'tools/portwyn_metal4_cache.h' and all(data.count(h) == n for h, n in METAL_CAPTURE_HOOKS):
+        for hook, _ in METAL_CAPTURE_HOOKS:
+            data = data.replace(hook, b'')
+    if name == 'patches/kosmickrisp/0149-msc-pipeline-futures.patch':
+        # These are CONTEXT in kk_shader_compile_event(), not added/deleted
+        # pipeline code. No general context, metadata or hunk-number waiver.
+        data = re.sub(rb'^       strstr\(reason, "unsupported"\)(?: \|\| strstr\(reason, "stages only"\))? \? "unsupported" : "other";$', b'       <diagnostic fallback reason classification>', data, flags=re.M)
+        data = re.sub(rb'^    char line\[[0-9]+\];$', b'    char line[<diagnostic event buffer>];', data, flags=re.M)
+    return data
+
+
+def codegen_digest(name, data):
+    # Earlier waivers kept the identity across non-codegen edits; the rename to
+    # Portwyn changed cache salts and entry names, so the identity restarted.
+    return sha(codegen_bytes(name, data))
+
+
+def identity(revision, converter, inputs, classifications):
+    records = []
+    for name, data in sorted(inputs.items()):
+        classification = classifications.get(name, "codegen")
+        if classification not in {"codegen", "diagnostic", "shader-local"}:
+            raise ValueError(f"invalid codegen classification: {name}")
+        records.append(dict(path=name, classification=classification,
+                            sha256=patch_identity.digest(name, data),
+                            codegen_sha256=codegen_digest(name, data)))
+    declared = dict(key_format=FORMAT, mesa_revision=revision, converter_sha256=converter,
+                    inputs=[(r["path"], r["codegen_sha256"]) for r in records if r["classification"] == "codegen"])
+    digest = sha(json.dumps(declared, sort_keys=True, separators=(",", ":")).encode())
+    return dict(codegen_identity=digest, **declared, records=records)
+
+
+def builder_identity(root=ROOT, packed_draw_candidate=False, vertex_stride_candidate=False):
+    if packed_draw_candidate and vertex_stride_candidate:
+        raise ValueError("The two candidates use different draw records")
+    builder = patch_manifest.expand(root / "scripts/build/host/build-kosmickrisp-host", root)
+    paths = set(re.findall(r'\$project_dir/(patches/kosmickrisp/[^"\s]+\.patch|tools/[^"\s]+\.(?:h|c|m))', builder))
+    # A selected candidate is required even where the manifest doesn't list it.
+    for path, selected in (("patches/kosmickrisp/candidates/packed-msc-draw-record.patch", packed_draw_candidate),
+                           ("patches/kosmickrisp/candidates/msc-binding-stride.patch", vertex_stride_candidate)):
+        if selected:
+            paths.add(path)
+        else:
+            paths.discard(path)
+    classes = dict(re.findall(r'^# codegen-class: (\S+) (codegen|diagnostic|shader-local)$', builder, re.M))
+    revision = re.search(r'^mesa_revision=(\w+)$', builder, re.M)[1]
+    pin = json.loads((root / "config/metal-shader-converter.json").read_text())
+    converter = pin["files"]["lib/libmetalirconverter.dylib"]["sha256"]
+    return identity(revision, converter, {p: (root/p).read_bytes() for p in paths}, classes)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path)
+    candidates = parser.add_mutually_exclusive_group()
+    candidates.add_argument("--packed-draw-candidate", action="store_true")
+    candidates.add_argument("--vertex-stride-candidate", action="store_true")
+    args = parser.parse_args()
+    value = builder_identity(packed_draw_candidate=args.packed_draw_candidate,
+                             vertex_stride_candidate=args.vertex_stride_candidate)
+    if args.output:
+        args.output.write_text(json.dumps(value, sort_keys=True, indent=2) + "\n")
+    print(value["codegen_identity"])

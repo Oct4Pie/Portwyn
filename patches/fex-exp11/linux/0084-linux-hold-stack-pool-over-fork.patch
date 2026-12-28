@@ -1,0 +1,194 @@
+Subject: Hold the pool of thread stacks over fork (Linux build)
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0082
+Upstream: https://github.com/FEX-Emu/FEX/issues/1697 is about fork in general
+(open), main has the same code
+
+If a thread was ending while another one forked, the child got the pool locked
+and hung when it started a thread. The pools of translation memory had the same
+gap.
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 7274496..a1fda45 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -544,6 +544,8 @@ void ContextImpl::DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
+ #ifndef _WIN32
+ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
+   Allocator::UnlockAfterFork(LiveThread, Child);
++  FrontendAllocator.UnlockAfterFork(Child);
++  OpDispatcherAllocator.UnlockAfterFork(Child);
+ 
+   Profiler::PostForkAction(Child);
+   if (Child) {
+@@ -568,6 +570,8 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
+ void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
+   CodeInvalidationMutex.lock();
+   LatestMutex.lock();
++  OpDispatcherAllocator.LockBeforeFork();
++  FrontendAllocator.LockBeforeFork();
+   Allocator::LockBeforeFork(Thread);
+   if (Config.StrictInProcessSplitLocks) {
+     FEXCore::Utils::SpinWaitLock::lock(&StrictSplitLockMutex);
+diff --git a/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h b/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h
+index 69e410c..0c6bad0 100644
+--- a/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h
++++ b/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ 
++#include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/Allocator.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/MathUtils.h>
+@@ -196,6 +197,19 @@ public:
+     return ClaimBuffer(Size, CurrentClientFlag);
+   }
+ 
++  // Another thread may own the mutex when this one forks.
++  void LockBeforeFork() {
++    AllocationMutex.lock();
++  }
++
++  void UnlockAfterFork(bool Child) {
++    if (Child) {
++      AllocationMutex.StealAndDropActiveLocks();
++    } else {
++      AllocationMutex.unlock();
++    }
++  }
++
+   virtual ~IntrusivePooledAllocator() = default;
+ 
+   // XXX: Is this a good amount?
+@@ -332,7 +346,7 @@ protected:
+   /**
+    * @brief Mutex to ensure thread safety while shuffling buffers around and allocating
+    */
+-  std::mutex AllocationMutex;
++  ForkableUniqueMutex AllocationMutex;
+ 
+ private:
+   /**
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.cpp
+index 69e10b3..3070dcf 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.cpp
+@@ -5,6 +5,7 @@
+ #include "LinuxSyscalls/Syscalls.h"
+ #include "LinuxSyscalls/SignalDelegator.h"
+ #include "LinuxSyscalls/Seccomp/SeccompEmulator.h"
++#include "LinuxSyscalls/Utils/Threads.h"
+ 
+ #include <FEXHeaderUtils/Syscalls.h>
+ #include <FEXCore/Utils/Allocator.h>
+@@ -446,12 +447,14 @@ void ThreadManager::UnpauseThread(FEX::HLE::ThreadStateObject* Thread) {
+ }
+ 
+ void ThreadManager::LockBeforeFork() {
++  FEX::LinuxEmulation::Threads::LockBeforeFork();
+   Stat.LockBeforeFork();
+ }
+ 
+ void ThreadManager::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
+   Stat.UnlockAfterFork(LiveThread, Child);
+   if (!Child) {
++    FEX::LinuxEmulation::Threads::UnlockAfterForkInParent();
+     return;
+   }
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp
+index 8b9c259..cfc68e3 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp
+@@ -62,6 +62,16 @@ void StackTracker::RemoveStackFromLivePool(void* Ptr) {
+   }
+ }
+ 
++void StackTracker::LockBeforeFork() {
++  DeadStackPoolMutex.lock();
++  LiveStackPoolMutex.lock();
++}
++
++void StackTracker::UnlockAfterForkInParent() {
++  LiveStackPoolMutex.unlock();
++  DeadStackPoolMutex.unlock();
++}
++
+ void StackTracker::CleanupAfterFork_PThread() {
+   // We don't need to pull the mutex here
+   // After a fork we are the only thread running
+@@ -87,6 +97,9 @@ void StackTracker::CleanupAfterFork_PThread() {
+   ClearStackPool(DeadStackPool);
+   ClearStackPool(LiveStackPool);
+ 
++  DeadStackPoolMutex.StealAndDropActiveLocks();
++  LiveStackPoolMutex.StealAndDropActiveLocks();
++
+   LogMan::Throw::AFmt((DeadStackPool.size() + LiveStackPool.size()) <= 1, "After fork we should only have zero or one tracked stacks!");
+ }
+ 
+@@ -404,6 +417,14 @@ void* AllocateStackObject() {
+   return PThreads::STracker->AllocateStackObject();
+ }
+ 
++void LockBeforeFork() {
++  PThreads::STracker->LockBeforeFork();
++}
++
++void UnlockAfterForkInParent() {
++  PThreads::STracker->UnlockAfterForkInParent();
++}
++
+ [[noreturn]]
+ void DeallocateStackObjectAndExit(void* Ptr, int Status) {
+   PThreads::STracker->DeallocateStackObjectAndExit(Ptr, Status);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.h
+index 0f6ce00..05d57c2 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.h
+@@ -1,11 +1,11 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ 
++#include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/fextl/deque.h>
+ #include <FEXCore/fextl/memory.h>
+ 
+ #include <cstddef>
+-#include <mutex>
+ 
+ namespace FEXCore::Threads {
+ class Thread;
+@@ -44,13 +44,15 @@ public:
+   [[noreturn]]
+   void DeallocateStackObjectAndExit(void* Ptr, int Status);
+ 
++  void LockBeforeFork();
++  void UnlockAfterForkInParent();
+   void CleanupAfterFork_PThread();
+ 
+   void Shutdown();
+ 
+ private:
+-  std::mutex DeadStackPoolMutex {};
+-  std::mutex LiveStackPoolMutex {};
++  FEXCore::ForkableUniqueMutex DeadStackPoolMutex {};
++  FEXCore::ForkableUniqueMutex LiveStackPoolMutex {};
+ 
+   fextl::deque<DeadStackPoolItem> DeadStackPool {};
+   fextl::deque<StackPoolItem> LiveStackPool {};
+@@ -61,6 +63,12 @@ private:
+  */
+ void* AllocateStackObject();
+ 
++/**
++ * @brief Holds the stack pool over a fork, so that the child doesn't get it locked or half changed by a thread it doesn't have.
++ */
++void LockBeforeFork();
++void UnlockAfterForkInParent();
++
+ /**
+  * @brief Deallocates a stack from the internally managed stack pool.
+  *

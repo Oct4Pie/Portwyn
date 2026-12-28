@@ -1,0 +1,139 @@
+[package]
+name = "portwyn-app"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+developer-tools = ["portwyn-host-tools/developer-tools"]
+
+[[bin]]
+name = "Portwyn"
+path = "src/main.rs"
+
+[[bin]]
+name = "portwyn-app-helper"
+path = "src/bin/app_helper.rs"
+
+[[bin]]
+name = "portwyn-seed-index"
+path = "src/bin/seed_index.rs"
+
+[dependencies]
+anyhow.workspace = true
+rustix = { workspace = true, features = ["net", "process"] }
+portwyn-core = { path = "../portwyn-core" }
+portwyn-disk-lease = { path = "../portwyn-disk-lease" }
+portwyn-host-tools = { path = "../portwyn-host-tools" }
+portwyn-xpc = { path = "../portwyn-xpc" }
+portwyn-protocol = { path = "../portwyn-protocol" }
+tempfile.workspace = true
+# Runtime refresh verifies runtime archives and payloads; use the pinned library's
+# runtime-detected ARM SHA implementation, with its software fallback.
+sha2 = { workspace = true, features = ["asm-aarch64"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+base64.workspace = true
+unicode-general-category = "=1.1.0"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+  "NSApplication",
+  "NSAppearance",
+  "NSGraphics",
+  "NSGraphicsContext",
+  "NSBezierPath",
+  "NSAlert",
+  "NSButton",
+  "NSBox",
+  "NSScreen",
+  "NSScrollView",
+  "NSSearchField",
+  "NSClipView",
+  "NSColor",
+  "NSControl",
+  "NSCursor",
+  "NSEvent",
+  "NSFont",
+  "NSImage",
+  "NSImageView",
+  "NSBitmapImageRep",
+  "NSCell",
+  "NSMenu",
+  "NSMenuItem",
+  "NSOpenPanel",
+  "NSParagraphStyle",
+  "NSPanel",
+  "NSPasteboard",
+  "NSPopUpButton",
+  "NSProgressIndicator",
+  "NSResponder",
+  "NSSavePanel",
+  "NSSlider",
+  "NSStatusBar",
+  "NSStatusBarButton",
+  "NSStatusItem",
+  "NSStepper",
+  "NSSwitch",
+  "NSText",
+  "NSTableColumn",
+  "NSTableHeaderView",
+  "NSAccessibility",
+  "NSAccessibilityConstants",
+  "NSAccessibilityElement",
+  "NSTableView",
+  "NSTextField",
+  "NSTextView",
+  "NSTextContainer",
+  "NSLayoutManager",
+  "NSToolbar",
+  "NSToolbarItem",
+  "NSView",
+  "NSVisualEffectView",
+  "NSWindow",
+  "NSWorkspace",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSAppleEventDescriptor",
+    "NSAppleEventManager",
+    "NSProcessInfo",
+    "NSArray",
+    "NSBundle",
+    "NSDate",
+    "NSDateFormatter",
+  "NSDictionary",
+    "NSIndexSet",
+    "NSNotification",
+    "NSObject",
+    "NSRunLoop",
+    "NSRegularExpression",
+  "NSSet",
+    "NSString",
+    "NSTimer",
+    "NSUserDefaults",
+    "NSURL",
+    "std",
+] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-io-surface = "0.3"
+objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
+objc2-quartz-core = "0.3"
+block2 = "0.6"
+
+# Objective-C message declarations are isolated in macos_settings.rs.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

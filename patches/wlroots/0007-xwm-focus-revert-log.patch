@@ -1,0 +1,75 @@
+From: Portwyn contributors
+Subject: [LOCAL] xwayland: log cross-application focus revert storms
+Base: wlroots 0.20.3 with patches 0001-0006
+Upstream: none; xwm_handle_focus_in is unchanged in wlroots master as of
+2026-12-12.
+
+Steam's web helper once kept focusing its own hidden window; each revert
+gave the focused window a FocusOut/FocusIn pair (about 600 a second), so
+the terminal cursor flickered and keys went to Steam. Log the window when
+more than 50 reverts happen in 5 s, so the next occurrence names it.
+Same change as tools/wlroots-xwm-focus-revert-log.patch (wlroots 0.19.0).
+
+diff --git a/include/xwayland/xwm.h b/include/xwayland/xwm.h
+index c10d395..e491701 100644
+--- a/include/xwayland/xwm.h
++++ b/include/xwayland/xwm.h
+@@ -112,6 +112,9 @@ enum atom_name {
+ struct wlr_xwm {
+ 	struct wlr_xwayland *xwayland;
+ 	struct wl_event_source *event_source;
++	// Cross-application focus reverts since focus_log_msec
++	int64_t focus_log_msec;
++	uint32_t focus_reverts;
+ 	struct wlr_seat *seat;
+ 	uint32_t ping_timeout;
+ 
+diff --git a/xwayland/xwm.c b/xwayland/xwm.c
+index 0632049..fbbc858 100644
+--- a/xwayland/xwm.c
++++ b/xwayland/xwm.c
+@@ -18,6 +18,7 @@
+ #include <xcb/sync.h>
+ #include <xcb/xfixes.h>
+ #include "util/client_scale.h"
++#include "util/time.h"
+ #include "xwayland/xwm.h"
+ 
+ static int32_t x11_to_logical(int32_t value) {
+@@ -2040,6 +2041,28 @@ static bool validate_focus_serial(uint16_t last_focus_seq, uint16_t event_seq) {
+ 	return true;
+ }
+ 
++// A client that keeps taking focus back (Steam's web helper once did,
++// hundreds of times a second) makes every revert a FocusOut/FocusIn pair for
++// the focused window. Name it in the log; reverting stays immediate so keys
++// keep going to the focused window.
++static void xwm_log_focus_revert(struct wlr_xwm *xwm,
++		struct wlr_xwayland_surface *thief) {
++	int64_t now = get_current_time_msec();
++	xwm->focus_reverts++;
++	if (now - xwm->focus_log_msec < 5000) {
++		return;
++	}
++	if (xwm->focus_reverts > 50) {
++		wlr_log(WLR_INFO, "Reverted %" PRIu32 " X11 focus changes in %" PRId64
++			" ms; last by window %" PRIu32 " (pid %d, class %s)",
++			xwm->focus_reverts, now - xwm->focus_log_msec,
++			thief ? thief->window_id : 0, thief ? (int)thief->pid : 0,
++			thief && thief->class ? thief->class : "?");
++	}
++	xwm->focus_log_msec = now;
++	xwm->focus_reverts = 0;
++}
++
+ static void xwm_handle_focus_in(struct wlr_xwm *xwm,
+ 		xcb_focus_in_event_t *ev) {
+ 	// Ignore pointer focus change events
+@@ -2079,6 +2102,7 @@ static void xwm_handle_focus_in(struct wlr_xwm *xwm,
+ 	} else {
+ 		// Try to prevent clients from changing focus between
+ 		// applications, by refocusing the previous surface.
++		xwm_log_focus_revert(xwm, xsurface);
+ 		xwm_focus_window(xwm, xwm->focus_surface);
+ 	}
+ }

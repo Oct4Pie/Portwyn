@@ -1,0 +1,58 @@
+Take the topology class from the geometry shader.
+
+A pipeline that turns points into triangles was declared as one that draws
+points.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0067.
+Upstream: no report or fix found.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index af75fc7..30107a6 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -1454,7 +1454,9 @@ void MVKMetalGraphicsCommandEncoderState::bindState(
+ 			}
+ 		}
+ 		_primitiveType = prim;
+-		bool isTriangle = prim == MTLPrimitiveTypeTriangle || prim == MTLPrimitiveTypeTriangleStrip;
++		bool isTriangle = (pipeline->isGeometryPipeline()
++						   ? pipeline->getPrimitiveTopologyClass() == MTLPrimitiveTopologyClassTriangle
++						   : prim == MTLPrimitiveTypeTriangle || prim == MTLPrimitiveTypeTriangleStrip);
+ 		// Fill mode only affects triangles in Metal, might as well save a few API calls
+ 		if (isTriangle && fill != _polygonMode) {
+ 			_polygonMode = fill;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 960de40..9f5e530 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -772,6 +772,18 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 	return false;
+ }
+ 
++static MTLPrimitiveTopologyClass getGeometryOutputTopologyClass(const std::vector<uint32_t>& spirv) {
++	for (size_t i = 5; i + 2 < spirv.size() && (spirv[i] >> 16); i += spirv[i] >> 16) {
++		if ((spirv[i] & 0xffff) != spv::OpExecutionMode) { continue; }
++		switch (spirv[i + 2]) {
++			case spv::ExecutionModeOutputPoints:	return MTLPrimitiveTopologyClassPoint;
++			case spv::ExecutionModeOutputLineStrip:	return MTLPrimitiveTopologyClassLine;
++			default: break;
++		}
++	}
++	return MTLPrimitiveTopologyClassTriangle;
++}
++
+ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
+ 										 MVKPipelineCache* pipelineCache,
+ 										 MVKPipeline* parent,
+@@ -882,6 +894,11 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
+ 	_geometryModule = getOrCreateShaderModule(device, pGeometrySS, _ownsGeometryModule);
+ 	_fragmentModule = getOrCreateShaderModule(device, pFragmentSS, _ownsFragmentModule);
+ 
++	// What reaches the rasterizer is the geometry shader's output, not the input assembly's topology.
++	if (_isGeometryPipeline && _geometryModule) {
++		_primitiveTopologyClass = getGeometryOutputTopologyClass(_geometryModule->getSPIRV());
++	}
++
+ 	warnIfUnsupportedRobustnessEnabled(this, pVertexSS);
+ 	warnIfUnsupportedRobustnessEnabled(this, pTessCtlSS);
+ 	warnIfUnsupportedRobustnessEnabled(this, pTessEvalSS);

@@ -1,0 +1,58 @@
+Subject: kk: build unsafe wave operations as Metal text
+
+Under maximal reconvergence the Metal text path keeps threads from merging
+early (KK_WORKAROUND_9). DXIL cannot say that, and the converted shader merged
+them. Such shaders with subgroup or quad operations are built as Metal text.
+
+The converter aborts on 64-bit subgroup and quad operations other than a plain
+sum. The driver fell back after losing up to 14 compile workers. It no longer
+tries.
+
+Fixes dEQP-VK.reconvergence.maximal.compute.nesting*.
+
+The converter path is Portwyn's; upstream has no equivalent.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0311.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -2373,6 +2373,29 @@ msc_lower_unused_sparse_status(nir_builder *b, nir_instr *instr, void *data)
+    return true;
+ }
+ 
++static bool
++msc_refuse_wave_op(const nir_shader *nir, nir_instr *instr, const char **reason)
++{
++   if (instr->type != nir_instr_type_intrinsic) return false;
++   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   if (!nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP) &&
++       !nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_QUADGROUP))
++      return false;
++   /* DXIL has no counterpart of KK_WORKAROUND_9 in nir_to_msl.c. */
++   if (nir->info.maximally_reconverges) {
++      *reason = "maximal reconvergence unsupported by converter";
++      return true;
++   }
++   if (!nir_intrinsic_infos[intr->intrinsic].num_srcs || nir_src_bit_size(intr->src[0]) != 64)
++      return false;
++   /* The converter aborts on every other 64-bit wave operation. */
++   if (intr->intrinsic == nir_intrinsic_reduce && !nir_intrinsic_cluster_size(intr) &&
++       nir_intrinsic_reduction_op(intr) == nir_op_iadd)
++      return false;
++   *reason = "64-bit wave operation unsupported by converter";
++   return true;
++}
++
+ bool
+ kk_msc_preflight_resources(struct kk_device *dev, const struct vk_shader_compile_info *info,
+                           const char **reason)
+@@ -2380,6 +2403,8 @@ kk_msc_preflight_resources(struct kk_device *dev, const struct vk_shader_compile
+    nir_foreach_function_impl(impl, info->nir) {
+       nir_foreach_block(block, impl) {
+          nir_foreach_instr(instr, block) {
++            if (msc_refuse_wave_op(info->nir, instr, reason))
++               return false;
+             if (info->stage != MESA_SHADER_FRAGMENT && info->stage != MESA_SHADER_COMPUTE &&
+                 instr->type == nir_instr_type_intrinsic) {
+                switch (nir_instr_as_intrinsic(instr)->intrinsic) {

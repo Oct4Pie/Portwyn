@@ -1,0 +1,1533 @@
+#!/usr/bin/python3 -I
+"""Heroic's pinned package: request, verify, extract and switch versions.
+
+  portwyn-heroic-package serve   root: install on request from the player
+  portwyn-heroic-package sync    root, at boot: install, update or remove
+  portwyn-heroic-package gog-cache JSON       player: cache provider metadata
+  portwyn-heroic-package gog-preserve JSON    player: retain declared saves
+  portwyn-heroic-package gog-restore JSON     player: restore after setup
+
+The Mac downloads the `.deb` that /usr/local/share/portwyn/heroic.json pins,
+verifies it and publishes it on the read-only Settings share. The root
+service verifies it again and extracts it into the root-owned
+/var/lib/portwyn/heroic/<version>-<hash>-<edit>, then points `current` at it. Its
+only inputs are the image's pin and that share; the player's socket request
+carries no data. No package script runs: only opt/Heroic is taken from the
+package, as regular files and folders. The versioned edits below avoid
+unsolicited tool downloads and repair GOG setup. /var survives runtime refresh.
+"""
+import configparser
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import pwd
+import posixpath
+import re
+import secrets
+import shutil
+import socket
+import stat
+import struct
+import sys
+import tarfile
+import tempfile
+
+PIN = Path('/usr/local/share/portwyn/heroic.json')
+SHARED = Path('/mnt/mac/Shared')
+SETTINGS = SHARED / 'PortwynSettings/heroic'
+CONTROL = SHARED / 'PortwynControl'
+ROOT = Path('/var/lib/portwyn/heroic')
+SOCKET = Path('/run/portwyn/heroic.sock')
+REQUEST = 'heroic-request'
+MARKER = '.portwyn-package'
+PREFIX = 'opt/Heroic/'
+MAX_ENTRIES = 4096
+HEX64 = re.compile(r'[0-9a-f]{64}\Z')
+NONCE = re.compile(r'[0-9a-f]{32}\Z')
+VERSION = re.compile(r'[0-9A-Za-z][0-9A-Za-z.+~-]{0,31}\Z')
+ASAR = PurePosixPath('resources/app.asar')
+MAIN_JS = ('build', 'main', 'main.js')
+MAX_ASAR_HEADER = 4 << 20
+# Heroic 2.22.4 fetches DXVK, vkd3d-proton, dxvk-nvapi and Winetricks on
+# every start whatever its settings (src/backend/main.ts, issue 6016).
+# Upstream PR 6065, merged after 2.22.4, skips DXVK when every autoInstall
+# setting is off; this is that change for the Linux build, without the
+# Winetricks fetch Portwyn Proton has no use for. The edit keeps the file's
+# length, so the archive layout stays the same.
+# https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher/issues/6016
+# https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher/pull/6065
+STARTUP = {
+    '2.22.4': (
+        b'    let shouldDownloadWine = !availableWine.length;\n'
+        b'    if (isMac && !isIntelMac) {\n'
+        b'      const toolkitDownloaded = availableWine.some(\n'
+        b'        (wine) => wine.type === "toolkit"\n'
+        b'      );\n'
+        b'      if (!toolkitDownloaded) {\n'
+        b'        shouldDownloadWine = true;\n'
+        b'      }\n'
+        b'    }\n'
+        b'    void DXVK.getLatest();\n'
+        b'    Winetricks.download();\n'
+        b'    if (shouldDownloadWine) {\n'
+        b'      downloadDefaultWine();\n'
+        b'    }\n'
+        b'    if (isMac) {\n'
+        b'      checkRosettaInstall();\n'
+        b'    }\n',
+        b'    const shouldDownloadWine = !availableWine.length;\n'
+        b'    const settings = GlobalConfig.get().getSettings();\n'
+        b'    if (settings.autoInstallDxvk || settings.autoInstallVkd3d || settings.autoInstallDxvkNvapi) {\n'
+        b'      void DXVK.getLatest();\n'
+        b'    }\n'
+        b'    if (shouldDownloadWine) {\n'
+        b'      downloadDefaultWine();\n'
+        b'    }\n',
+    ),
+}
+
+
+# Heroic 2.22.4 (59fd6cc3), src/backend/launcher.ts, still present in 4bdc9e8b.
+# Keeping a prefix also keeps the setup marker after a GOG uninstall.
+# Ask Heroic to run its own setup on a bare ScummVM reinstall. Leave an
+# existing INI, saves and every ID in a shared prefix alone. Linux only.
+# https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher/issues/4398
+GOG_REINSTALL = {
+    '2.22.4': (
+        b'''  let hasUpdated = false;
+  let prefixOrBottleFolder = gameSettings.winePrefix;
+  if (isMac && gameSettings.wineVersion.type === "crossover") {
+    prefixOrBottleFolder = await getCrossoverBottleFolder(gameSettings);
+  }
+  if (prefixOrBottleFolder) {
+    const appsNamesPath = path.join(prefixOrBottleFolder, "installed_games");
+    if (!gracefulFs.existsSync(appsNamesPath)) {
+      gracefulFs.mkdirSync(prefixOrBottleFolder, { recursive: true });
+      fs.writeFileSync(appsNamesPath, JSON.stringify([gameInfo.app_name]), "utf-8");
+      hasUpdated = true;
+    } else {
+      const installedGames2 = JSON.parse(
+        fs.readFileSync(appsNamesPath, "utf-8")
+      );
+      if (!installedGames2.includes(gameInfo.app_name)) {
+        installedGames2.push(gameInfo.app_name);
+        fs.writeFileSync(appsNamesPath, JSON.stringify(installedGames2), "utf-8");
+        hasUpdated = true;
+      }
+    }
+  }
+''',
+        rb'''  let hasUpdated = false;
+  {
+    const dir = gameSettings.winePrefix, id = gameInfo.app_name;
+    if (dir) {
+      const file = path.join(dir, "installed_games");
+      const games = gracefulFs.existsSync(file) ? JSON.parse(fs.readFileSync(file,"utf8")) : [];
+      if (!games.includes(id)) {
+        gracefulFs.mkdirSync(dir,{recursive:true});
+        fs.writeFileSync(file,JSON.stringify([...games,id]));
+        hasUpdated = true;
+      } else if (gameInfo.runner === "gog" && /^\d+$/.test(id)) {
+        const d = gameInfo.install?.install_path;
+        if (d && fs.existsSync(path.join(d,"scummvm","scummvm.exe")) &&
+            fs.existsSync(path.join(d,"goggame-"+id+".script")) &&
+            !fs.existsSync(path.join(d,"goglog.ini")) &&
+            !gracefulFs.readdirSync(d).some(n=>/\.ini$/i.test(n))) hasUpdated = true;
+      }
+    }
+  }
+''',
+    ),
+}
+
+
+# Upstream GOG uninstall honors /KEEPSAVES in its vendor command but then
+# recursively deletes the entire installation. Protect declared local data.
+# The second hook runs only after GOG setup, before the executable starts.
+# Compress indentation to keep ASAR entry offsets identical.
+def _compact_edit(before, marker, addition):
+    assert before.count(marker) == 1
+    return before, b'\n'.join(line.strip() for line in
+                             before.replace(marker, addition + marker, 1).splitlines()) + b'\n'
+
+
+GOG_SAVE_PRESERVE = {
+    '2.22.4': _compact_edit(
+        rb'''    const [object] = array.splice(index, 1);
+    logInfo(["Removing", object.install_path], LogPrefix.Gog);
+    const uninstallerPath = path.join(object.install_path, "unins000.exe");
+    const res = { stdout: "", stderr: "" };
+    if (gracefulFs.existsSync(uninstallerPath)) {
+      const gameSettings = await this.getSettings();
+      const installDirectory = isWindows ? object.install_path : await getWinePath({
+        path: object.install_path,
+        gameSettings
+      });
+      const command = [
+        uninstallerPath,
+        "/VERYSILENT",
+        `/ProductId=${this.id}`,
+        "/galaxyclient",
+        "/KEEPSAVES"
+      ];
+      logInfo(["Executing uninstall command", command.join(" ")], LogPrefix.Gog);
+      if (!isWindows) {
+        if (gracefulFs.existsSync(gameSettings.winePrefix) && !shouldRemovePrefix) {
+          await runWineCommand({
+            gameSettings,
+            commandParts: command,
+            wait: true
+          });
+        }
+      } else {
+        const adminCommand = [
+          "-NoProfile",
+          "Start-Process",
+          "-FilePath",
+          uninstallerPath,
+          "-Verb",
+          "RunAs",
+          "-Wait",
+          "-ArgumentList"
+        ];
+        await spawnAsync("powershell", [
+          ...adminCommand,
+          `"/verysilent","\`"/dir=${installDirectory}\`""`,
+          ``
+        ]);
+      }
+    }
+''',
+        b'    logInfo(["Removing", object.install_path], LogPrefix.Gog);\n',
+        rb'''    if(!shouldRemovePrefix && object.platform==="windows"){
+      await require(path.join(process.resourcesPath,"portwyn-gog-saves.cjs")).preserve(this.id,object,await this.getSettings());
+    }
+''',
+    ),
+}
+
+GOG_SAVE_RESTORE = {
+    '2.22.4': _compact_edit(
+        rb'''  if (hasUpdated) {
+    logInfo(
+      ["Created/Updated Wineprefix at", gameSettings.winePrefix],
+      LogPrefix.Backend
+    );
+    if (gameInfo.runner === "gog") {
+      await setup$1(gameInfo.app_name);
+      sendFrontendMessage("gameStatusUpdate", {
+        appName: gameInfo.app_name,
+        runner: "gog",
+        status: "launching"
+      });
+    }
+    if (gameInfo.runner === "nile") {
+      await setup(gameInfo.app_name);
+    }
+    if (gameInfo.runner === "legendary") {
+      await legendarySetup(gameInfo.app_name, logWriter);
+    }
+    await installFixes(gameInfo.app_name, gameInfo.runner);
+  }
+  try {
+    if (gameInfo.runner === "gog" && experimentalFeatures?.cometSupport !== false) {
+      const galaxyCommWinePath = "C:\\ProgramData\\GOG.com\\Galaxy\\redists\\GalaxyCommunication.exe";
+      const communicationDest = await getWinePath({
+        path: galaxyCommWinePath,
+        gameSettings,
+        variant: "unix"
+      });
+      if (!gracefulFs.existsSync(communicationDest)) {
+        gracefulFs.mkdirSync(path.dirname(communicationDest), { recursive: true });
+        await fsPromises.copyFile(galaxyCommunicationExePath, communicationDest);
+        await runWineCommand({
+          commandParts: [
+            "sc",
+            "create",
+            "GalaxyCommunication",
+            `binpath=${galaxyCommWinePath}`
+          ],
+          gameSettings,
+          protonVerb: "run"
+        });
+      }
+      await runWineCommand({
+        commandParts: [
+          "reg",
+          "add",
+          "HKLM\\SOFTWARE\\WOW6432Node\\GOG.com\\GalaxyClient\\paths",
+          "/v",
+          "client",
+          "/t",
+          "REG_SZ",
+          "/d",
+          "C:\\Program Files\\GOG Galaxy",
+          "/f"
+        ],
+        gameSettings,
+        protonVerb: "run"
+      });
+    }
+  } catch (err) {
+    logError([
+      "Failed to install GalaxyCommunication dummy into the prefix:",
+      err
+    ]);
+  }
+''',
+        b'  try {\n    if (gameInfo.runner === "gog" && experimentalFeatures?',
+        rb'''  if(gameInfo.runner==="gog"&&gameInfo.install?.platform==="windows"){
+    try{
+      await require(path.join(process.resourcesPath,"portwyn-gog-saves.cjs")).restore(gameInfo,gameSettings);
+    }catch(err){logError(String(err),LogPrefix.Gog);return {success:false,failureReason:"Local save restore refused; recovery data is retained in the prefix."};}
+  }
+''',
+    ),
+}
+
+GOG_SAVE_CACHE = {
+    '2.22.4': _compact_edit(
+        rb'''  async getSaveSyncLocation(appName, install2) {
+    let syncPlatform = "Windows";
+    const platform2 = install2.platform;
+    switch (platform2) {
+      case "windows":
+        syncPlatform = "Windows";
+        break;
+      case "osx":
+        syncPlatform = "MacOS";
+        break;
+    }
+    let clientId;
+    const manifestPath = path$1.join(gogdlConfigPath, "manifests", appName);
+    if (gracefulFs.existsSync(manifestPath)) {
+      try {
+        const dataRaw = gracefulFs.readFileSync(manifestPath, { encoding: "utf-8" });
+        const data = JSON.parse(dataRaw);
+        if (data.version === 2) {
+          clientId = data.clientId;
+        }
+      } catch (err) {
+        clientId = void 0;
+        logWarning(
+          [
+            "Was not able to read clientId from manifest, falling back to info file:",
+            err
+          ],
+          LogPrefix.Gog
+        );
+        clientId = this.readInfoFile(appName, install2.install_path)?.clientId;
+      }
+    } else {
+      clientId = this.readInfoFile(appName, install2.install_path)?.clientId;
+    }
+    if (!clientId) {
+      logWarning(
+        `No clientId in goggame-${appName}.info file. Cannot resolve save path`
+      );
+      return;
+    }
+    let response2;
+    try {
+      response2 = (await axiosClient.get(
+        `https://remote-config.gog.com/components/galaxy_client/clients/${clientId}?component_version=2.0.45`
+      )).data;
+    } catch (error3) {
+      logError(
+        ["Failed to get remote config information for", appName, ":", error3],
+        LogPrefix.Gog
+      );
+    }
+    if (!response2) {
+      return;
+    }
+    const platformInfo = response2.content[syncPlatform];
+    const savesInfo = platformInfo.cloudStorage;
+    if (!savesInfo.enabled) {
+      return;
+    }
+    return savesInfo.locations;
+  }
+''',
+        b'    if (!savesInfo.enabled) {\n',
+        rb'''    if(install2.platform==="windows")require(path$1.join(process.resourcesPath,"portwyn-gog-saves.cjs")).cache(appName,install2,clientId,savesInfo);
+''',
+    ),
+}
+
+# Heroic 2.22.4 (59fd6cc3) asks to remove a Steam shortcut on all five
+# store uninstall paths, even when the game was never added to Steam.
+# The running-client error attempts to enable CEF debugging on next start
+# before checking if the shortcut exists. Automatic uninstall must not
+# probe the live API, change Steam settings, or block the completed uninstall.
+# Keep explicit Add to Steam and Remove from Steam calls, and the stopped
+# client's exact shortcut matching, unchanged.
+# src/backend/shortcuts/nonesteamgame/nonesteamgame.ts (941–956).
+def _compact_replacements(before, replacements):
+    after = before
+    for old, new in replacements:
+        assert after.count(old) == 1
+        after = after.replace(old, new, 1)
+    return before, b'\n'.join(line.strip() for line in after.splitlines()) + b'\n'
+
+
+STEAM_UNINSTALL_GUARD = {
+    '2.22.4': _compact_replacements(
+        rb'''async function removeNonSteamGame(game) {
+  const gameInfo = game.getGameInfo();
+  const steamPath = await getSteamPath();
+  const steamUserdataDir = path.join(steamPath, "userdata");
+  if (isSteamRunning(steamPath)) {
+    if (await isSteamClientApiAvailable()) {
+      return removeNonSteamGameViaSteamClient({ gameInfo, steamUserdataDir });
+    }
+    showSteamRunningError({
+      steamPath,
+      gameTitle: gameInfo.title,
+      adding: false
+    });
+    return false;
+  }
+  const { folders, error: error3 } = checkSteamUserDataDir(steamUserdataDir);
+  if (error3) {
+    logWarning(error3, LogPrefix.Shortcuts);
+    return true;
+  }
+  const errors2 = [];
+  let removed = false;
+  for (const folder of folders) {
+    const configDir = path.join(steamUserdataDir, folder, "config");
+    const shortcutsFile = path.join(configDir, "shortcuts.vdf");
+    if (!gracefulFs.existsSync(configDir) || !gracefulFs.existsSync(shortcutsFile)) {
+      continue;
+    }
+    const content = readShortcutFile(shortcutsFile);
+    const checkResult = checkIfShortcutObjectIsValid(content);
+    if (!checkResult.success) {
+      errors2.push(
+        `Can't remove "${gameInfo.title}" from Steam user "${folder}". "${shortcutsFile}" is corrupted!`,
+        ...checkResult.errors
+      );
+      continue;
+    }
+    content.shortcuts = content.shortcuts || [];
+    const index = checkIfAlreadyAdded(content, gameInfo);
+    if (index < 0) {
+      continue;
+    }
+    const shortcutObj = content.shortcuts.at(index);
+    const exe = shortcutObj.Exe;
+    const appName = getAppName(shortcutObj);
+    content.shortcuts.splice(index, 1);
+    const writeError = writeShortcutFile(shortcutsFile, content);
+    if (writeError) {
+      errors2.push(writeError);
+      continue;
+    }
+    removed = true;
+    removeImagesFromSteam({
+      steamUserConfigDir: configDir,
+      appID: typeof shortcutObj.appid === "number" ? gridAppIDsFromShortAppId(shortcutObj.appid >>> 0) : {
+        bigPictureAppID: generateAppId(exe, appName),
+        otherGridAppID: generateShortAppId(exe, appName)
+      },
+      gameInfo
+    });
+  }
+  if (removed) {
+    removeSteamShortcutWrapper(gameInfo);
+  }
+  if (errors2.length === 0) {
+    if (!removed) {
+      return true;
+    }
+    logInfo(
+      `${gameInfo.title} was successfully removed from Steam.`,
+      LogPrefix.Shortcuts
+    );
+    const message2 = instance.t("notify.finished.remove.steam.success", {
+      defaultValue: "{{game}} was successfully removed from Steam. A restart of Steam is required for changes to take effect.",
+      game: gameInfo.title
+    });
+    notifyFrontend({ message: message2, adding: false });
+    return true;
+  } else {
+    logWarning(
+      `${gameInfo.title} could not be removed from all found Steam users.`,
+      LogPrefix.Shortcuts
+    );
+    logError(errors2.join("\n"), LogPrefix.Shortcuts);
+    const message2 = instance.t("notify.finished.remove.steam.corrupt", {
+      defaultValue: "{{game}} could not be removed from all found Steam users. See logs for more info. A restart of Steam is required for changes to take effect.",
+      game: gameInfo.title
+    });
+    notifyFrontend({ message: message2, adding: false });
+    return false;
+  }
+}
+''',
+        (
+            (b'async function removeNonSteamGame(game) {',
+             b'async function removeNonSteamGame(game, automatic = false) {'),
+            (b'  if (isSteamRunning(steamPath)) {\n',
+             b'  if (isSteamRunning(steamPath)) {\n'
+             b'    if(automatic){try{notify({title:"Steam shortcut may remain",'
+             b'body:"If you added this game to Steam, remove its shortcut there manually."'
+             b'});}catch{}return false;}\n'),
+        ),
+    ),
+}
+
+# Only these pinned provider uninstall call sites opt into the automatic
+# path. Do not use a global replace or alter the explicit IPC handler.
+STEAM_UNINSTALL_CALLS = tuple(
+    {'2.22.4': _compact_replacements(block, ((b'removeNonSteamGame(this);',
+                                             b'removeNonSteamGame(this,true);'),))}
+    for block in (
+        rb'''    notify({ title, body: instance.t("notify.uninstalled") });
+    removeShortcuts(this);
+    removeRecentGame(this.id);
+    removeNonSteamGame(this);
+    sendGameStatusUpdate({
+      appName: this.id,
+''',
+        rb'''    gameInfo.install = { is_dlc: false };
+    await removeShortcuts(this);
+    syncStore.delete(this.id);
+    await removeNonSteamGame(this);
+    sendFrontendMessage("pushGameToLibrary", gameInfo);
+    return res;
+''',
+        rb'''    } else if (!res.abort) {
+      libraryManagerMap["legendary"].installState(this.appName, false);
+      await removeShortcuts(this);
+      await removeNonSteamGame(this);
+    }
+    sendFrontendMessage("refreshLibrary", "legendary");
+''',
+        rb'''      );
+    } else if (!res.abort) {
+      await removeShortcuts(this);
+      await removeNonSteamGame(this);
+      libraryManagerMap["nile"].installState(this.id, false);
+    }
+''',
+        rb'''    gameInfo.is_installed = false;
+    gameInfo.install = { is_dlc: false };
+    await removeShortcuts(this);
+    await removeNonSteamGame(this);
+    sendFrontendMessage("pushGameToLibrary", gameInfo);
+    return { stdout: "Uninstalled", stderr: "" };
+''',
+    )
+)
+
+ASAR_EDITS = (STARTUP, GOG_REINSTALL, GOG_SAVE_PRESERVE, GOG_SAVE_RESTORE,
+              GOG_SAVE_CACHE, STEAM_UNINSTALL_GUARD, *STEAM_UNINSTALL_CALLS)
+
+# The hooks call an adjacent root-owned Node module, kept outside ASAR so its
+# overall length and internal offset/integrity layout never need changing.
+GOG_SAVE_MODULE = br"""
+const fs=require("node:fs");
+const path=require("node:path");
+const {execFile}=require("node:child_process");
+const helper="/usr/local/bin/portwyn-heroic-package";
+const metadata=new Map();
+function run(action,record,timeout=60000) {
+  return new Promise((ok,fail)=>{
+    const payload=JSON.stringify(record);
+    if(Buffer.byteLength(payload)>65536)return fail(Error("Save metadata too large"));
+    execFile(helper,[action,payload],{timeout,maxBuffer:65536,encoding:"utf8"},(error,stdout,stderr)=>{
+      if(error)fail(Error(stderr.trim()||error.message));
+      else ok(stdout.trim());
+    });
+  });
+}
+function record(id,install,prefix) {
+  return {id:String(id),build:String(install.buildId),platform:install.platform,game:install.install_path,prefix};
+}
+exports.cache=(id,install,client,info)=>{
+  const r={...record(id,install),client:String(client),enabled:info.enabled,locations:info.locations??[]};
+  const key=r.id, payload=JSON.stringify(r);
+  const existing=/^\d{1,24}$/.test(r.id)&&/^\d{1,24}$/.test(r.build)&&fs.existsSync(path.join(require("node:os").homedir(),".cache","portwyn","gog-save-locations",r.id+"-"+r.build+".json"));
+  const relevant=r.enabled&&Array.isArray(r.locations)&&r.locations.some(entry=>typeof entry?.location==="string"&&/^<\?INSTALL\?>[\\/]/.test(entry.location));
+  // No subprocess for unrelated games, except to invalidate a previously
+  // cached install-local declaration after a successful provider refresh.
+  if(!relevant&&!metadata.has(key)&&!existing)return;
+  if(metadata.get(key)===payload)return;
+  metadata.set(key,payload);
+  // Reuse only a response Heroic normally fetched. Cache failure never blocks
+  // a library refresh or triggers another network request.
+  run("gog-cache",r,5000).catch(()=>{if(metadata.get(key)===payload)metadata.delete(key);});
+};
+exports.preserve=async(id,install,settings)=>{
+  const r=record(id,install,settings.winePrefix);
+  if(await run("gog-preserve",r)!=="PORTWYN_HEROIC_GOG_SAVES:unknown")return;
+  const dialog=require("electron").dialog;
+  const q=await dialog.showMessageBox({
+    type:"warning",buttons:["Cancel","Choose save folder","Uninstall anyway"],
+    defaultId:0,cancelId:0,message:"Local save location could not be verified.",
+    detail:"Keeping the Wine prefix does not retain files inside the game installation. Choose the save folder, back it up separately, or explicitly continue without verified preservation."
+  });
+  if(q.response===1){
+    const c=await dialog.showOpenDialog({defaultPath:r.game,properties:["openDirectory","multiSelections"]});
+    if(c.canceled||!c.filePaths.length)throw Error("Uninstall canceled");
+    r.selected=c.filePaths;
+    if(await run("gog-preserve",r)==="PORTWYN_HEROIC_GOG_SAVES:unknown")throw Error("Save location could not be verified; uninstall canceled");
+  }else if(q.response!==2)throw Error("Uninstall canceled");
+};
+exports.restore=async(info,settings)=>{
+  const r=record(info.app_name,info.install,settings.winePrefix);
+  if(typeof r.prefix!=="string")return;
+  if(!fs.existsSync(path.join(r.prefix,".portwyn-gog-"+r.id+"-recovery")))return;
+  await run("gog-restore",r);
+};
+"""
+GOG_SAVE_MODULE_NAME = 'portwyn-gog-saves.cjs'
+
+
+def read_pin(path=PIN):
+    """The pin the Mac app also reads (config/heroic.json)."""
+    pin = json.loads(Path(path).read_text())
+    if (not isinstance(pin, dict) or set(pin) != {'schema_version', 'version', 'url', 'sha256',
+                                                   'download_bytes', 'installed_bytes'}
+            or pin['schema_version'] != 1 or not isinstance(pin['version'], str)
+            or not VERSION.match(pin['version']) or not isinstance(pin['sha256'], str)
+            or not HEX64.match(pin['sha256'])
+            or not all(isinstance(pin[key], int) and pin[key] > 0 for key in ('download_bytes', 'installed_bytes'))):
+        raise ValueError('invalid Heroic pin')
+    return pin
+
+
+def install_name(pin):
+    # The .deb is unchanged when a runtime refresh updates our local edits.
+    edits = [table[pin['version']][1] for table in ASAR_EDITS if pin['version'] in table]
+    if pin['version'] in GOG_SAVE_PRESERVE:
+        edits.append(GOG_SAVE_MODULE)
+    revision = '-' + hashlib.sha256(b'\0'.join(edits)).hexdigest()[:12] if edits else ''
+    return pin['version'] + '-' + pin['sha256'][:12] + revision
+
+
+def package_path(pin, settings=SETTINGS):
+    return Path(settings) / (pin['sha256'] + '.deb')
+
+
+def published(settings=SETTINGS):
+    """Whether the Mac holds any Heroic package (it may be an older one)."""
+    try:
+        return any(entry.name.endswith('.deb') and HEX64.match(entry.name[:-4])
+                   for entry in Path(settings).iterdir())
+    except OSError:
+        return False
+
+
+def _complete(directory):
+    try:
+        marker = (directory / MARKER).read_text().strip()
+        return marker if HEX64.match(marker) and (directory / 'heroic').is_file() else None
+    except OSError:
+        return None
+
+
+def installed(root, pin):
+    """The pinned version's program, if it is completely installed."""
+    directory = Path(root) / install_name(pin)
+    if not directory.is_symlink() and _complete(directory) == pin['sha256']:
+        return directory / 'heroic'
+    return None
+
+
+def current(root):
+    """The version `current` points at, whatever its pin."""
+    link = Path(root) / 'current'
+    try:
+        name = os.readlink(link)
+    except OSError:
+        return None
+    directory = Path(root) / name
+    if '/' in name or name.startswith('.') or directory.is_symlink() or not _complete(directory):
+        return None
+    return directory / 'heroic'
+
+
+def in_use(directory, proc=Path('/proc')):
+    """Whether a running program was started from `directory`."""
+    directory = os.path.realpath(directory) + os.sep
+    try:
+        processes = list(proc.iterdir())
+    except OSError:
+        return False
+    for process in processes:
+        if not process.name.isdigit():
+            continue
+        try:
+            if os.readlink(process / 'exe').startswith(directory):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def switch(root, name):
+    """Point `current` at `name` atomically."""
+    root = Path(root)
+    temporary = root / ('.current-' + str(os.getpid()))
+    try:
+        temporary.unlink()
+    except FileNotFoundError:
+        pass
+    os.symlink(name, temporary)
+    os.replace(temporary, root / 'current')
+
+
+def prune(root, keep, proc=Path('/proc')):
+    """Remove other versions and leftovers no running program uses."""
+    for entry in Path(root).iterdir():
+        if entry.name in (keep, 'current', '.lock'):
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            entry.unlink()
+        elif not in_use(entry, proc):
+            shutil.rmtree(entry)
+
+
+class _Bounded:
+    """One ar member as a read-only stream."""
+    def __init__(self, stream, size):
+        self.stream, self.left = stream, size
+
+    def read(self, size=-1):
+        if size < 0 or size > self.left:
+            size = self.left
+        data = self.stream.read(size)
+        self.left -= len(data)
+        return data
+
+
+def _data_member(stream):
+    if stream.read(8) != b'!<arch>\n':
+        raise ValueError('not a Debian package')
+    while True:
+        header = stream.read(60)
+        if len(header) != 60 or header[58:60] != b'`\n':
+            raise ValueError('Heroic package has no data')
+        name = header[:16].decode('ascii', 'replace').strip().rstrip('/')
+        size = int(header[48:58].decode('ascii').strip())
+        if name == 'data.tar.xz':
+            return _Bounded(stream, size)
+        stream.seek(size + size % 2, os.SEEK_CUR)
+
+
+def verify(stream, pin):
+    """Hash the open package against the pin."""
+    digest, size = hashlib.sha256(), 0
+    while chunk := stream.read(1 << 20):
+        digest.update(chunk)
+        size += len(chunk)
+    return size == pin['download_bytes'] and digest.hexdigest() == pin['sha256']
+
+
+def extract(stream, pin, target, progress=None):
+    """Write opt/Heroic's regular files and folders into `target`."""
+    total = count = percent = 0
+    with tarfile.open(fileobj=_data_member(stream), mode='r|xz') as archive:
+        for member in archive:
+            name = member.name[2:] if member.name.startswith('./') else member.name
+            if not name.startswith(PREFIX):
+                continue
+            relative = PurePosixPath(name[len(PREFIX):])
+            if relative.is_absolute() or not relative.parts or any(part in ('', '.', '..') for part in relative.parts):
+                raise ValueError('unsafe path in Heroic package')
+            count += 1
+            if count > MAX_ENTRIES:
+                raise ValueError('Heroic package has too many files')
+            path = Path(target, *relative.parts)
+            if member.isdir():
+                path.mkdir(mode=0o755, parents=True, exist_ok=True)
+                continue
+            if not member.isfile():
+                raise ValueError('unsupported entry in Heroic package')
+            total += member.size
+            if total > pin['installed_bytes']:
+                raise ValueError('Heroic package is larger than pinned')
+            path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            source = archive.extractfile(member)
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, 'wb') as output:
+                written = total - member.size
+                while chunk := source.read(1 << 20):
+                    output.write(chunk)
+                    written += len(chunk)
+                    # Leave the last percent for adapting and switching.
+                    current = min(99, written * 100 // pin['installed_bytes'])
+                    if progress and current > percent:
+                        percent = current
+                        progress(percent)
+            # No setuid sandbox: Chromium uses its user-namespace sandbox.
+            os.chmod(path, 0o755 if member.mode & 0o111 else 0o644)
+    if not (Path(target) / 'heroic').is_file():
+        raise ValueError('Heroic package has no program')
+
+
+def adapt_launcher(target, version):
+    """Apply each expected edit exactly once without moving any archive entry."""
+    edits = [table[version] for table in ASAR_EDITS if version in table]
+    if not edits:
+        return False
+    path = Path(target, *ASAR.parts)
+    descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, 'r+b') as archive:
+        try:
+            # Chromium pickles: header size, then the JSON header's length.
+            _, header_size, _, length = struct.unpack('<4I', archive.read(16))
+            if length > min(header_size, MAX_ASAR_HEADER):
+                raise ValueError
+            raw = archive.read(length)
+            entry = json.loads(raw)
+            for name in MAIN_JS:
+                entry = entry['files'][name]
+            size, offset = entry['size'], int(entry['offset'])
+            archive.seek(8 + header_size + offset)
+            data = archive.read(size)
+            if len(data) != size:
+                raise ValueError
+            edited = data
+            for old, new in edits:
+                if len(new) > len(old) or edited.count(old) != 1:
+                    raise ValueError
+                edited = edited.replace(old, new[:-1].ljust(len(old) - 1) + b'\n')
+            hashes = []
+            if 'integrity' in entry:
+                integrity = entry['integrity']
+                block = integrity['blockSize']
+                hashes.append((integrity['hash'], edited))
+                hashes += [(digest, edited[i * block:(i + 1) * block])
+                           for i, digest in enumerate(integrity['blocks'])]
+            for digest, content in hashes:
+                before, after = digest.encode(), hashlib.sha256(content).hexdigest().encode()
+                if before != after:
+                    if len(before) != len(after) or raw.count(before) != 1:
+                        raise ValueError
+                    raw = raw.replace(before, after)
+        except (KeyError, TypeError, ValueError, struct.error) as error:
+            raise ValueError('unexpected Heroic ' + version + ' launcher code') from error
+        archive.seek(8 + header_size + offset)
+        archive.write(edited)
+        archive.seek(16)
+        archive.write(raw)
+    if version in GOG_SAVE_PRESERVE:
+        module_path = Path(target, 'resources', GOG_SAVE_MODULE_NAME)
+        descriptor = os.open(module_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(descriptor, 'wb') as module:
+            module.write(GOG_SAVE_MODULE)
+    return True
+
+
+def install(package, pin, root, proc=Path('/proc'), progress=None):
+    """Verify, extract, switch and clean up. Returns the program path."""
+    root = Path(root)
+    root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with open(root / '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        name = install_name(pin)
+        program = installed(root, pin)
+        if program is None:
+            descriptor = os.open(package, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise ValueError('Heroic package is not a file')
+                if not verify(stream, pin):
+                    raise ValueError('Heroic package checksum mismatch')
+                stream.seek(0)
+                staging = Path(tempfile.mkdtemp(prefix='.install-', dir=root))
+                try:
+                    extract(stream, pin, staging, progress)
+                    adapt_launcher(staging, pin['version'])
+                    (staging / MARKER).write_text(pin['sha256'] + '\n')
+                    staging.chmod(0o755)
+                    os.sync()  # A hard stop must not leave empty files behind a valid marker.
+                    destination = root / name
+                    if destination.is_symlink() or destination.is_file():
+                        destination.unlink()
+                    elif destination.exists():
+                        shutil.rmtree(destination)
+                    staging.rename(destination)
+                except BaseException:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    raise
+            program = root / name / 'heroic'
+        switch(root, name)
+        prune(root, name, proc)
+        return program
+
+
+def remove(root, proc=Path('/proc')):
+    """Remove every version unless one is running."""
+    root = Path(root)
+    if not root.is_dir() or root.is_symlink():
+        return False
+    entries = [entry for entry in root.iterdir() if entry.name not in ('.lock',)]
+    if not entries or any(in_use(entry, proc) for entry in entries
+                          if entry.is_dir() and not entry.is_symlink()):
+        return False
+    for entry in entries:
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    return True
+
+
+def request(control=CONTROL):
+    """Ask the Mac for the package; returns the nonce its status will carry."""
+    nonce = secrets.token_hex(16)
+    control = Path(control)
+    temporary = control / ('.' + REQUEST + '-' + str(os.getpid()))
+    temporary.write_text(nonce + '\n')
+    os.replace(temporary, control / REQUEST)
+    return nonce
+
+
+def read_status(nonce, settings=SETTINGS):
+    """(state, done, total) from the Mac for this request, or None."""
+    try:
+        words = (Path(settings) / 'status').read_text()[:256].split()
+    except OSError:
+        return None
+    if len(words) < 2 or words[0] != nonce or not NONCE.match(nonce):
+        return None
+    if words[1] == 'downloading' and len(words) == 4 and words[2].isdigit() and words[3].isdigit():
+        done, total = int(words[2]), int(words[3])
+        return ('downloading', min(done, total), total) if total else None
+    if words[1] in ('ready', 'offline', 'failed') and len(words) == 2:
+        return (words[1], 0, 0)
+    return None
+
+
+def ask_install(path=SOCKET, timeout=600, progress=None):
+    """Ask the root service to install the published package."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(timeout)
+        client.connect(str(path))
+        client.sendall(b'monitor\n' if progress else b'install\n')
+        with client.makefile('rb') as stream:
+            last = 0
+            while True:
+                line = stream.readline(16)
+                if line in (b'ready\n', b'missing\n', b'failed\n'):
+                    return line.decode('ascii').strip()
+                if not progress or not line.endswith(b'\n') or not line[:-1].isdigit():
+                    return 'failed'
+                percent = int(line[:-1])
+                if not last < percent < 100:
+                    return 'failed'
+                progress(percent)
+                last = percent
+
+
+def install_published(pin, settings=SETTINGS, root=ROOT, shared=SHARED, proc=Path('/proc'), progress=None):
+    """Root: install the pinned package if the Mac published it."""
+    if not os.path.ismount(shared):
+        return 'failed'
+    package = package_path(pin, settings)
+    if not package.is_file():
+        return 'missing'
+    try:
+        install(package, pin, root, proc, progress)
+    except Exception as error:  # A damaged package is reported, never half-installed.
+        print('PORTWYN_HEROIC_INSTALL_FAILED:' + type(error).__name__ + ':' + str(error)[:200],
+              file=sys.stderr, flush=True)
+        return 'failed'
+    return 'ready'
+
+
+def sync(pin, settings=SETTINGS, root=ROOT, shared=SHARED, proc=Path('/proc')):
+    """Root, at boot: follow the Mac. Remove Heroic if it holds no package;
+    install a newly pinned one it already holds."""
+    if not os.path.ismount(shared) or not Path(settings).parent.is_dir():
+        return 'unknown'
+    if not published(settings):
+        return 'removed' if remove(root, proc) else 'absent'
+    if installed(root, pin) is None and package_path(pin, settings).is_file():
+        return install_published(pin, settings, root, shared, proc)
+    return 'kept'
+
+
+def serve_install(connection, pin, **paths):
+    """Older launchers expect a single reply. Only send progress on request."""
+    connection.settimeout(5)
+    with connection.makefile('rb') as stream:
+        request = stream.readline(16)
+    if request not in (b'install\n', b'monitor\n'):
+        return
+    watching = request == b'monitor\n'
+
+    def report(percent):
+        nonlocal watching
+        if watching:
+            try:
+                connection.sendall(f'{percent}\n'.encode())
+            except OSError:
+                # Closing the window shouldn't interrupt an atomic install.
+                watching = False
+
+    reply = install_published(pin, progress=report if watching else None, **paths)
+    connection.sendall((reply + '\n').encode())
+
+
+def listen(path=SOCKET, user='portwyn'):
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    os.chown(path, 0, pwd.getpwnam(user).pw_gid)
+    os.chmod(path, 0o660)
+    server.listen(4)
+    return server
+
+
+def serve(server, pin, **paths):
+    """Root: one install at a time for whoever may connect (the player)."""
+    while True:
+        connection, _ = server.accept()
+        with connection:
+            try:
+                serve_install(connection, pin, **paths)
+            except OSError:
+                continue
+
+
+# Open path components in the player's filesystem without following links.
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _open_directory(path):
+    """Open every directory component without following symlinks.
+
+    Callers pass absolute native Linux paths from the player's own settings.
+    Refuse ambiguous, relative or traversing paths rather than guessing.
+    """
+    path = Path(path)
+    if not path.is_absolute() or path.anchor != '/' or '..' in path.parts:
+        raise ValueError('invalid save directory path')
+    fd = os.open('/', DIR_FLAGS)
+    try:
+        for part in path.parts[1:]:
+            next_fd = os.open(part, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _folder_at(fd, name):
+    try:
+        return os.open(name, DIR_FLAGS, dir_fd=fd)
+    except FileNotFoundError:
+        return None
+
+
+# General GOG save declarations: bound to the actual installed game/build and
+# client (for cloud metadata), never fetched during uninstall/restore. Keep
+# directory paths relative to the installation; never follow symbolic links.
+GOG_NUMBER = re.compile(r'[0-9]{1,24}\Z')
+GOG_LIMIT = 65536
+GOG_MAX_PATHS = 64
+GOG_MAX_ENTRIES = 10000
+GOG_JOURNAL = 'paths.json'
+
+
+def _gog_key(value):
+    if not isinstance(value, str) or not GOG_NUMBER.fullmatch(value):
+        raise ValueError('invalid GOG product or build identifier')
+    return value
+
+
+def _read_json_at(fd, name, limit=GOG_LIMIT):
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                          dir_fd=fd), 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError('invalid GOG metadata file')
+        data = stream.read(limit+1)
+    if len(data)>limit:
+        raise ValueError('oversized GOG metadata')
+    return json.loads(data)
+
+
+def _write_json_at(fd, name, data):
+    raw = json.dumps(data, sort_keys=True, separators=(',', ':')).encode()
+    if len(raw)>GOG_LIMIT:
+        raise ValueError('oversized recovery metadata')
+    temporary = '.metadata-' + secrets.token_hex(12)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=fd)
+    try:
+        with os.fdopen(descriptor, 'wb') as output:
+            output.write(raw)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+        os.fsync(fd)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+
+
+def _gog_relative(value):
+    if not isinstance(value, str) or not value or len(value)>2048:
+        raise ValueError('invalid GOG save declaration')
+    parts = value.replace('\\', '/').split('/')
+    if (len(parts)>16 or any(not part or part in ('.','..') or ':' in part or
+                             '\x00' in part or len(part)>255 for part in parts)):
+        raise ValueError('invalid or ambiguous GOG save declaration')
+    return '/'.join(parts)
+
+
+def _declared_relative(value, token):
+    if not isinstance(value, str):
+        raise ValueError('invalid GOG save declaration')
+    value = value.replace('\\', '/')
+    if value == token or value == token+'/':
+        raise ValueError('refusing entire game installation as a save folder')
+    if not value.startswith(token+'/'):
+        return None  # Never touch external or unrecognized provider paths.
+    return _gog_relative(value[len(token)+1:])
+
+
+def _gog_paths(values):
+    paths = sorted(set(_gog_relative(value) for value in values))
+    if len(paths)>GOG_MAX_PATHS:
+        raise ValueError('too many GOG save paths')
+    folded = [tuple(part.casefold() for part in path.split('/')) for path in paths]
+    for i,left in enumerate(folded):
+        for right in folded[i+1:]:
+            if left[:len(right)] == right or right[:len(left)] == left:
+                raise ValueError('overlapping or case-ambiguous GOG save paths')
+    return paths
+
+
+def _gog_info(record, gamefd):
+    appid, build = _gog_key(record.get('id')), _gog_key(record.get('build'))
+    if record.get('platform') != 'windows':
+        raise ValueError('unsupported GOG save platform')
+    data = _read_json_at(gamefd, 'goggame-'+appid+'.info', 262144)
+    if str(data.get('gameId'))!=appid or str(data.get('buildId'))!=build:
+        raise ValueError('installed GOG game/build does not match metadata')
+    client = data.get('clientId')
+    return {'id':appid,'build':build,'platform':'windows','client':_gog_key(str(client)) if client else ''}
+
+
+def _gog_cache_dir(path=None, create=False):
+    """Owner-only state for small official path declarations, not saves."""
+    path=Path(path or Path.home()/'.cache'/'portwyn'/'gog-save-locations')
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('invalid GOG metadata directory')
+    fd=os.open('/', DIR_FLAGS)
+    try:
+        for part in path.parts[1:]:
+            if create:
+                try: os.mkdir(part, mode=0o700, dir_fd=fd)
+                except FileExistsError: pass
+            new=os.open(part, DIR_FLAGS, dir_fd=fd)
+            os.close(fd); fd=new
+        st=os.fstat(fd)
+        if st.st_uid!=os.getuid() or st.st_mode&0o022:
+            raise ValueError('unsafe GOG metadata directory')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _gog_cache_name(info):
+    return info['id']+'-'+info['build']+'.json'
+
+
+def _gog_cloud_locations(record):
+    if not isinstance(record.get('enabled'),bool):
+        raise ValueError('invalid cloud metadata')
+    entries=record.get('locations')
+    if not isinstance(entries,list) or len(entries)>GOG_MAX_PATHS:
+        raise ValueError('invalid cloud save locations')
+    paths=[]
+    if record['enabled']:
+        for item in entries:
+            if not isinstance(item,dict):
+                raise ValueError('invalid cloud save location')
+            relative=_declared_relative(item.get('location'), '<?INSTALL?>')
+            if relative is not None: paths.append(relative)
+    return _gog_paths(paths)
+
+
+def gog_cache(record, cache=None):
+    """Called only after Heroic's ordinary successful provider response."""
+    game=Path(record['game'])
+    gamefd=_open_directory(game)
+    try:
+        info=_gog_info(record,gamefd)
+        if not info['client'] or record.get('client')!=info['client']:
+            raise ValueError('GOG client does not match installed build')
+        paths=_gog_cloud_locations(record)
+    finally:
+        os.close(gamefd)
+    cachefd=_gog_cache_dir(cache, create=True)
+    try:
+        _write_json_at(cachefd,_gog_cache_name(info),dict(info, paths=paths))
+    finally:
+        os.close(cachefd)
+    return 'cached'
+
+
+def _gog_provider_paths(info,gamefd,cache=None):
+    """Only documented publisher-declared local directories, no scripts run."""
+    paths=[]
+    try:
+        script=_read_json_at(gamefd,'goggame-'+info['id']+'.script',262144)
+    except FileNotFoundError:
+        script={}
+    # Installed scripts use actions; do not interpret setIni, commands or
+    # arbitrary parameters. The documented offline savePath action declares
+    # the precise folder whose content is considered local user data.
+    actions=script.get('actions',[]) if isinstance(script,dict) else []
+    if not isinstance(actions,list) or len(actions)>4096:
+        raise ValueError('invalid GOG setup metadata')
+    for action in actions:
+        install=action.get('install') if isinstance(action,dict) else None
+        if isinstance(install,dict) and install.get('action')=='savePath':
+            args=install.get('arguments')
+            if not isinstance(args,dict) or args.get('type')!='folder':
+                raise ValueError('unsupported local GOG save declaration')
+            relative=_declared_relative(args.get('savePath'), '{app}')
+            if relative is not None: paths.append(relative)
+    # A cached provider record is valid only for the identical product, build,
+    # platform and client in the current local .info. It contains no credentials.
+    try:
+        cachefd=_gog_cache_dir(cache)
+    except FileNotFoundError:
+        cachefd=None
+    if cachefd is not None:
+        try:
+            try: cached=_read_json_at(cachefd,_gog_cache_name(info))
+            except FileNotFoundError: cached=None
+            if (isinstance(cached,dict) and info['client'] and
+                    all(cached.get(key)==value for key,value in info.items())):
+                saved=cached.get('paths')
+                if not isinstance(saved,list): raise ValueError('invalid cached GOG paths')
+                paths.extend(_gog_paths(saved))
+        finally:
+            os.close(cachefd)
+    return _gog_paths(paths)
+
+
+SCUMMVM_TASK = re.compile(
+    r'\s*(?:-c\s+|--config=)(?:"([^"\r\n]+)"|([^\s"\r\n]+))\s+([A-Za-z0-9_.:-]{1,128})\s*\Z')
+
+
+def _scummvm_declared_path(info,game,gamefd):
+    """One known explicit engine declaration when provider data is absent."""
+    package=_read_json_at(gamefd,'goggame-'+info['id']+'.info',262144)
+    tasks=package.get('playTasks')
+    if not isinstance(tasks,list) or len(tasks)>256: return []
+    primary=[task for task in tasks if isinstance(task,dict) and
+             task.get('type')=='FileTask' and task.get('isPrimary') is True and
+             task.get('category')=='game']
+    if len(primary)!=1: return []
+    task=primary[0]
+    executable=_gog_relative(task.get('path',''))
+    if executable.split('/')[-1].casefold()!='scummvm.exe': return []
+    args=task.get('arguments')
+    if not isinstance(args,str) or len(args)>2048: return []
+    parsed=SCUMMVM_TASK.fullmatch(args)
+    if not parsed: return []
+    config_path=(parsed[1] or parsed[2]).replace('\\','/')
+    working=task.get('workingDir') or ''
+    if working: working=_gog_relative(working)
+    # Unlike save destinations, the official -c argument may point to the
+    # config in the *parent of its working directory*. Normalize lexically
+    # then reject escapes before any descriptor opens.
+    if config_path.startswith('/') or ':' in config_path: return []
+    relative=_gog_relative(posixpath.normpath(posixpath.join(working,config_path)))
+    # Establish the actual in-install executable and config. Open only bounded
+    # explicit paths, with no directory search except case-insensitive matching.
+    ep=executable.split('/')
+    parent=_gog_parent(gamefd,ep[:-1])
+    try:
+        name=_gog_child(parent,ep[-1])
+        if name is None or not stat.S_ISREG(os.stat(name,dir_fd=parent,follow_symlinks=False).st_mode):
+            return []
+    finally: os.close(parent)
+    cp=relative.split('/')
+    parent=_gog_parent(gamefd,cp[:-1])
+    try:
+        name=_gog_child(parent,cp[-1])
+        if name is None: return []
+        with os.fdopen(os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent),'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode): return []
+            raw=stream.read(GOG_LIMIT+1)
+    finally: os.close(parent)
+    if len(raw)>GOG_LIMIT: return []
+    ini=configparser.ConfigParser(interpolation=None)
+    ini.read_string(raw.decode('utf-8-sig'))
+    target=parsed[3]
+    if not ini.has_section(target): return []
+    save=ini.get(target,'savepath',fallback=ini.get('scummvm','savepath',fallback=''))
+    if not save: return []
+    path=Path(save.replace('\\','/'))
+    if not path.is_absolute() or '..' in path.parts or game not in path.parents: return []
+    return [_gog_relative(path.relative_to(game).as_posix())]
+
+
+def _gog_manual_paths(game, selected):
+    if not isinstance(selected,list) or not selected or len(selected)>GOG_MAX_PATHS:
+        raise ValueError('invalid selected save folders')
+    paths=[]
+    for item in selected:
+        if not isinstance(item,str): raise ValueError('invalid selected save folder')
+        path=Path(item)
+        if not path.is_absolute() or '..' in path.parts or game not in path.parents:
+            raise ValueError('save folder must be strictly inside this game installation')
+        paths.append(_gog_relative(path.relative_to(game).as_posix()))
+    return _gog_paths(paths)
+
+
+def _gog_child(fd,name):
+    # Wine's Windows save path may differ in case from the Linux install.
+    # Refuse ambiguous casing; bounded metadata-only listing, not a game scan.
+    matches=[]
+    with os.scandir(fd) as entries:
+        for count,entry in enumerate(entries):
+            if count>=65536: raise ValueError('ambiguous oversized GOG path parent')
+            if entry.name.casefold()==name.casefold(): matches.append(entry.name)
+            if len(matches)>1: raise ValueError('ambiguous GOG path casing')
+    return matches[0] if matches else None
+
+
+def _gog_parent(root, parts, create=False):
+    fd=os.dup(root)
+    try:
+        for part in parts:
+            name=_gog_child(fd,part)
+            if name is None:
+                if not create: raise FileNotFoundError(part)
+                os.mkdir(part, mode=0o700,dir_fd=fd)
+                os.fsync(fd)
+                name=part
+            new=os.open(name,DIR_FLAGS,dir_fd=fd)
+            os.close(fd); fd=new
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _gog_scan(fd, budget, depth=0, device=None):
+    """Validate only declared user directories, not arbitrary game files."""
+    if depth>32: raise ValueError('GOG save tree is too deep')
+    has_files=False
+    own=os.fstat(fd)
+    if own.st_uid!=os.getuid():
+        raise ValueError('unexpected GOG save folder owner')
+    if device is None: device=own.st_dev
+    if own.st_dev!=device: raise ValueError('mount inside declared GOG save folder')
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            budget[0]-=1
+            if budget[0]<0: raise ValueError('GOG save tree exceeds safe inspection budget')
+            st=entry.stat(follow_symlinks=False)
+            if st.st_dev!=device: raise ValueError('mount inside declared GOG save folder')
+            if stat.S_ISDIR(st.st_mode):
+                child=os.open(entry.name,DIR_FLAGS,dir_fd=fd)
+                try: has_files |= _gog_scan(child,budget,depth+1,device)
+                finally: os.close(child)
+            elif stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_uid==os.getuid():
+                filefd=os.open(entry.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+                try:
+                    current=os.fstat(filefd)
+                    if (current.st_dev,current.st_ino,current.st_mode,current.st_nlink)!=(st.st_dev,st.st_ino,st.st_mode,st.st_nlink):
+                        raise ValueError('GOG save file changed during inspection')
+                    os.fsync(filefd)
+                finally: os.close(filefd)
+                has_files=True
+            else:
+                raise ValueError('linked or non-regular file in declared GOG save folder')
+    os.fsync(fd)
+    return bool(has_files)
+
+
+def _gog_move(src,srcname,dst,dstname):
+    # With directory FDs and an atomic same-device rename, an existing
+    # non-empty destination is never replaced even in a race.
+    if os.fstat(src).st_dev!=os.fstat(dst).st_dev:
+        raise ValueError('save recovery requires the same filesystem; data retained')
+    os.fsync(src); os.fsync(dst)
+    os.rename(srcname,dstname,src_dir_fd=src,dst_dir_fd=dst)
+    os.fsync(src); os.fsync(dst)
+
+
+def gog_saves(mode,record,cache=None):
+    """Journaled same-FS moves; the uninstall must not proceed on failure."""
+    appid=_gog_key(record.get('id'))
+    game,prefix=Path(record['game']),Path(record['prefix'])
+    name='.portwyn-gog-'+appid+'-recovery'
+    try:
+        prefixfd=_open_directory(prefix)
+    except FileNotFoundError:
+        if mode=='gog-restore': return 'none'
+        return 'unknown'
+    try:
+        vault=_folder_at(prefixfd,name)
+        if vault is not None and not os.listdir(vault):
+            # A process interrupted between mkdir and journal creation has
+            # moved no data. Acquire the lock before retiring this empty vault.
+            fcntl.flock(vault,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            if not os.listdir(vault):
+                os.rmdir(name,dir_fd=prefixfd)
+                os.close(vault)
+                vault=None
+        if mode=='gog-restore' and vault is None:
+            return 'none'
+        try:
+            gamefd=_open_directory(game)
+        except OSError:
+            if vault is not None: os.close(vault); raise
+            return 'unknown'
+        try:
+            if game==prefix or game in prefix.parents or prefix in game.parents:
+                raise ValueError('overlapping GOG install and prefix')
+            if os.fstat(prefixfd).st_uid!=os.getuid() or os.fstat(gamefd).st_uid!=os.getuid():
+                raise ValueError('unexpected GOG install or prefix owner')
+            try:
+                info=_gog_info(record,gamefd)
+            except (ValueError,OSError,TypeError):
+                if vault is not None: raise
+                return 'unknown'
+            if vault is None:
+                try:
+                    paths=(_gog_manual_paths(game,record['selected']) if 'selected' in record else
+                           _gog_provider_paths(info,gamefd,cache))
+                    if not paths and 'selected' not in record:
+                        paths=_scummvm_declared_path(info,game,gamefd)
+                except (ValueError,OSError,TypeError,configparser.Error):
+                    if 'selected' in record: raise
+                    paths=[]
+                if not paths:
+                    return 'unknown'
+                # Journal before moving any declared folder. Empty or absent
+                # folders leave no recovery payload; the journal is retired.
+                os.mkdir(name,mode=0o700,dir_fd=prefixfd)
+                vault=os.open(name,DIR_FLAGS,dir_fd=prefixfd)
+                fcntl.flock(vault,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                _write_json_at(vault,GOG_JOURNAL,dict(info,paths=paths))
+                os.fsync(prefixfd)
+            else:
+                fcntl.flock(vault,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                journal=_read_json_at(vault,GOG_JOURNAL)
+                if not isinstance(journal,dict) or any(journal.get(key)!=value for key,value in info.items()):
+                    raise ValueError('recovery belongs to a different GOG game/build; data retained')
+                declared=journal.get('paths')
+                if not isinstance(declared,list) or not declared:
+                    raise ValueError('invalid GOG recovery path journal')
+                paths=_gog_paths(declared)
+            if os.fstat(vault).st_uid!=os.getuid():
+                raise ValueError('unexpected GOG recovery ownership')
+            expected={GOG_JOURNAL}|{str(i) for i in range(len(paths))}
+            if not set(os.listdir(vault))<=expected:
+                raise ValueError('unexpected files in recovery vault; data retained')
+            # Prevalidate every move before touching slots. A crash or I/O
+            # error in the following moves leaves a journal and data in either
+            # the original install or its recovery slot; no uninstall proceeds.
+            operations=[]; descriptors=[]; budget=[GOG_MAX_ENTRIES]
+            try:
+                for number,relative in enumerate(paths):
+                    parts=relative.split('/'); slot=str(number)
+                    saved=_folder_at(vault,slot)
+                    if saved is not None:
+                        descriptors.append(saved)
+                        _gog_scan(saved,budget)
+                    if mode=='gog-restore' and saved is None: continue
+                    try:
+                        parent=_gog_parent(gamefd,parts[:-1], create=mode=='gog-restore')
+                    except FileNotFoundError:
+                        continue
+                    descriptors.append(parent)
+                    original_name=_gog_child(parent,parts[-1])
+                    original=None
+                    if original_name is not None:
+                        original=os.open(original_name,DIR_FLAGS,dir_fd=parent)
+                        descriptors.append(original)
+                    if mode=='gog-preserve':
+                        if original is None: continue
+                        present=_gog_scan(original,budget)
+                        if not present: continue
+                        if saved is not None:
+                            raise ValueError('both original and recovery saves exist; no files replaced')
+                        if os.fstat(original).st_dev!=os.fstat(vault).st_dev:
+                            raise ValueError('save folder is on another filesystem; original retained')
+                        operations.append((parent,original_name,vault,slot,original))
+                    else:
+                        if original is not None and os.listdir(original):
+                            raise ValueError('new local saves exist; recovery retained without overwrite')
+                        if os.fstat(saved).st_dev!=os.fstat(parent).st_dev:
+                            raise ValueError('recovery is on another filesystem; data retained')
+                        operations.append((vault,slot,parent,original_name or parts[-1],saved))
+                for src,srcname,dst,dstname,fd in operations:
+                    # Do not move a replaced directory after validation.
+                    st=os.stat(srcname,dir_fd=src,follow_symlinks=False)
+                    before=os.fstat(fd)
+                    if not stat.S_ISDIR(st.st_mode) or (st.st_dev,st.st_ino)!=(before.st_dev,before.st_ino):
+                        raise ValueError('GOG save folder changed during inspection')
+                    _gog_move(src,srcname,dst,dstname)
+            finally:
+                for fd in descriptors: os.close(fd)
+            if set(os.listdir(vault))=={GOG_JOURNAL}:
+                os.unlink(GOG_JOURNAL,dir_fd=vault)
+                os.fsync(vault)
+                os.rmdir(name,dir_fd=prefixfd)
+                os.fsync(prefixfd)
+                return 'restored' if mode=='gog-restore' else 'known-empty'
+            return 'preserved' if mode=='gog-preserve' else 'restored'
+        finally:
+            os.close(gamefd)
+            if vault is not None: os.close(vault)
+    finally:
+        os.close(prefixfd)
+
+
+
+def main(argv):
+    if len(argv)==3 and argv[1] in ('gog-cache','gog-preserve','gog-restore'):
+        if os.getuid()==0: return 2
+        try:
+            if len(argv[2].encode())>GOG_LIMIT: raise ValueError('oversized GOG metadata')
+            record=json.loads(argv[2])
+            if not isinstance(record,dict): raise ValueError('invalid GOG record')
+            result=gog_cache(record) if argv[1]=='gog-cache' else gog_saves(argv[1],record)
+            print('PORTWYN_HEROIC_GOG_SAVES:'+result,flush=True)
+        except (OSError,ValueError,KeyError,TypeError,UnicodeError,configparser.Error) as error:
+            print('PORTWYN_HEROIC_GOG_SAVES_FAILED:'+str(error)[:300],file=sys.stderr,flush=True)
+            return 1
+        return 0
+    command = argv[1] if len(argv) == 2 else ''
+    if os.getuid() != 0 or command not in ('serve', 'sync'):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    pin = read_pin()
+    ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
+    # Heroic opened during a long sync waits here instead of failing.
+    server = listen() if command == 'serve' else None
+    print('PORTWYN_HEROIC_SYNC:' + sync(pin), file=sys.stderr, flush=True)
+    if server is not None:
+        serve(server, pin)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

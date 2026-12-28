@@ -1,0 +1,262 @@
+Subject: ntdll: Scan imports for the D3D route with a list
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0056
+Upstream: local code
+
+The scan followed imports by recursion and ended the process at depth 64. A
+game with a chain of about 50 of its own DLLs reached that, because Windows
+DLLs add up to 26 levels. Unreadable import headers, which packed DLLs can
+have, ended the process too. Scan from a list, and choose the route from what
+was found when something can't be read.
+
+Assisted-by: LLM
+
+diff --git a/dlls/ntdll/portwyn_d3d_routes.h b/dlls/ntdll/portwyn_d3d_routes.h
+index c8ee90b..2a9308d 100644
+--- a/dlls/ntdll/portwyn_d3d_routes.h
++++ b/dlls/ntdll/portwyn_d3d_routes.h
+@@ -2,8 +2,12 @@
+  * No DLL entrypoints or imports are executed by the classification pass. */
+ static WCHAR portwyn_route[1024];
+ static unsigned int portwyn_apis;
+-static WCHAR *portwyn_seen[4096];  /* import names and full paths */
+-static unsigned int portwyn_seen_count;
++static struct portwyn_list
++{
++    unsigned int count;
++    WCHAR *items[2048];
++} portwyn_names, portwyn_paths;  /* imports found so far, files already scanned */
++static BOOL portwyn_scan_incomplete;
+ 
+ static void portwyn_set_env( const WCHAR *name, const WCHAR *value, const char *unix_name,
+                            const char *unix_value )
+@@ -29,24 +33,28 @@ static const WCHAR *portwyn_choose_route( unsigned int apis, const WCHAR *route1
+     return route11;
+ }
+ 
+-/* Returns FALSE if the string is already in the list. */
+-static BOOL portwyn_add_seen( const WCHAR *str )
++/* Returns FALSE if the string is already in the list or can't be added. */
++static BOOL portwyn_add( struct portwyn_list *list, const WCHAR *str )
+ {
+     WCHAR *copy;
+     unsigned int i;
+ 
+-    for (i = 0; i < portwyn_seen_count; i++) if (!_wcsicmp( str, portwyn_seen[i] )) return FALSE;
+-    if (portwyn_seen_count == ARRAY_SIZE(portwyn_seen))
++    for (i = 0; i < list->count; i++) if (!_wcsicmp( str, list->items[i] )) return FALSE;
++    if (list->count == ARRAY_SIZE(list->items) ||
++        !(copy = RtlAllocateHeap( GetProcessHeap(), 0, (wcslen(str) + 1) * sizeof(WCHAR) )))
+     {
+-        MESSAGE("PORTWYN_PROCESS_ROUTE_REJECTED:reason=import-closure-limit\n");
+-        NtTerminateProcess(GetCurrentProcess(), STATUS_INVALID_IMAGE_FORMAT);
++        portwyn_scan_incomplete = TRUE;
++        return FALSE;
+     }
+-    if (!(copy = RtlAllocateHeap(GetProcessHeap(), 0, (wcslen(str) + 1) * sizeof(WCHAR))))
+-        NtTerminateProcess(GetCurrentProcess(), STATUS_NO_MEMORY);
+-    portwyn_seen[portwyn_seen_count++] = wcscpy( copy, str );
++    list->items[list->count++] = wcscpy( copy, str );
+     return TRUE;
+ }
+ 
++static void portwyn_free( struct portwyn_list *list )
++{
++    while (list->count) RtlFreeHeap( GetProcessHeap(), 0, list->items[--list->count] );
++}
++
+ static BOOL portwyn_graphics_name( const WCHAR *name )
+ {
+     return !_wcsicmp( name, L"dxgi.dll" ) || !_wcsicmp( name, L"d3d11.dll" ) ||
+@@ -54,26 +62,12 @@ static BOOL portwyn_graphics_name( const WCHAR *name )
+            !_wcsicmp( name, L"d3d10_1.dll" );
+ }
+ 
+-static void portwyn_scan_image( void *base, BOOL image, unsigned int depth );
+-
+-static void portwyn_scan_name( const char *name, unsigned int depth )
++static void portwyn_add_import( const char *name )
+ {
+     WCHAR dll[256];
+-    UNICODE_STRING nt_name = {0};
+-    SECTION_IMAGE_INFORMATION info;
+-    struct file_id id;
+-    WINE_MODREF *wm;
+-    HANDLE mapping = 0;
+-    void *base = NULL;
+-    SIZE_T size = 0;
+-    BOOL redirected;
+     unsigned int i;
+-    NTSTATUS status;
+-    OBJECT_ATTRIBUTES attr;
+-    IO_STATUS_BLOCK io;
+-    HANDLE file;
+ 
+-    if (strlen(name) >= ARRAY_SIZE(dll)) return;
++    if (!name || strlen(name) >= ARRAY_SIZE(dll)) return;
+     for (i = 0; name[i]; i++) dll[i] = (unsigned char)name[i];
+     dll[i] = 0;
+     if (!_wcsicmp(dll, L"d3d10.dll") || !_wcsicmp(dll, L"d3d10_1.dll") ||
+@@ -86,26 +80,81 @@ static void portwyn_scan_name( const char *name, unsigned int depth )
+     if (portwyn_graphics_name(dll) || !_wcsicmp(dll, L"d3d12.dll") ||
+         !_wcsicmp(dll, L"d3d12core.dll")) return;
+     /* The search path is the same for every importer, so look up each name once. */
+-    if (!portwyn_add_seen(dll)) return;
+-    if (depth >= 64)
++    portwyn_add( &portwyn_names, dll );
++}
++
++static const char *portwyn_import_rva( void *base, BOOL image, DWORD rva )
++{
++    return image ? (char *)base + rva : RtlImageRvaToVa(RtlImageNtHeader(base), base, rva, NULL);
++}
++
++static void portwyn_scan_image( void *base, BOOL image )
++{
++    ULONG size;
++    IMAGE_IMPORT_DESCRIPTOR *imports;
++    IMAGE_DELAYLOAD_DESCRIPTOR *delay;
++    unsigned int i;
++
++    __TRY
++    {
++        imports = RtlImageDirectoryEntryToData(base, image, IMAGE_DIRECTORY_ENTRY_IMPORT, &size);
++        if (imports) for (i = 0; i < size / sizeof(*imports) && imports[i].Name; i++)
++            portwyn_add_import(portwyn_import_rva(base, image, imports[i].Name));
++        delay = RtlImageDirectoryEntryToData(base, image, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, &size);
++        if (delay) for (i = 0; i < size / sizeof(*delay) && delay[i].DllNameRVA; i++)
++        {
++            const char *name;
++            DWORD rva = delay[i].DllNameRVA;
++            if (!delay[i].Attributes.RvaBased && !image)
++            {
++                IMAGE_NT_HEADERS32 *nt = (IMAGE_NT_HEADERS32 *)RtlImageNtHeader(base);
++                rva -= nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC ?
++                       nt->OptionalHeader.ImageBase : ((IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.ImageBase;
++            }
++            name = !delay[i].Attributes.RvaBased && image ? (const char *)(ULONG_PTR)rva :
++                   portwyn_import_rva(base, image, rva);
++            portwyn_add_import(name);
++        }
++    }
++    __EXCEPT_PAGE_FAULT
+     {
+-        MESSAGE("PORTWYN_PROCESS_ROUTE_REJECTED:reason=import-closure-limit\n");
+-        NtTerminateProcess(GetCurrentProcess(), STATUS_INVALID_IMAGE_FORMAT);
++        portwyn_scan_incomplete = TRUE;
+     }
++    __ENDTRY
++}
++
++static void portwyn_scan_dll( const WCHAR *dll )
++{
++    UNICODE_STRING nt_name = {0};
++    SECTION_IMAGE_INFORMATION info;
++    struct file_id id;
++    WINE_MODREF *wm;
++    HANDLE mapping = 0;
++    void *base = NULL;
++    SIZE_T size = 0;
++    BOOL redirected;
++    NTSTATUS status;
++    OBJECT_ATTRIBUTES attr;
++    IO_STATUS_BLOCK io;
++    HANDLE file;
++
+     status = find_dll_file(default_load_path, dll, &nt_name, &wm, &mapping, &info, &id, &redirected, FALSE);
+     if (!status && wm && !nt_name.Buffer)
+     {
+         nt_name.Length = wm->ldr.FullDllName.Length;
+         nt_name.MaximumLength = nt_name.Length + sizeof(WCHAR);
+         if (!(nt_name.Buffer = RtlAllocateHeap(GetProcessHeap(), 0, nt_name.MaximumLength)))
+-            NtTerminateProcess(GetCurrentProcess(), STATUS_NO_MEMORY);
++        {
++            portwyn_scan_incomplete = TRUE;
++            goto done;
++        }
+         memcpy(nt_name.Buffer, wm->ldr.FullDllName.Buffer, nt_name.Length);
+         nt_name.Buffer[nt_name.Length / sizeof(WCHAR)] = 0;
+     }
+     if (!status && nt_name.Buffer)
+     {
+-        if (!portwyn_add_seen(nt_name.Buffer)) goto done;
+-        if (wm) portwyn_scan_image(wm->ldr.DllBase, TRUE, depth + 1);
++        if (!portwyn_add( &portwyn_paths, nt_name.Buffer )) goto done;
++        if (wm) portwyn_scan_image(wm->ldr.DllBase, TRUE);
+         else
+         {
+             /* Map file data, never an executable image: Wine's SEC_IMAGE
+@@ -124,7 +173,7 @@ static void portwyn_scan_name( const char *name, unsigned int depth )
+                 if (!status) status = NtMapViewOfSection(mapping, GetCurrentProcess(), &base,
+                                       0, 0, NULL, &size, ViewShare, 0, PAGE_READONLY);
+             }
+-            if (NT_SUCCESS(status)) portwyn_scan_image(base, FALSE, depth + 1);
++            if (NT_SUCCESS(status)) portwyn_scan_image(base, FALSE);
+             if (base) NtUnmapViewOfSection(GetCurrentProcess(), base);
+         }
+     }
+@@ -133,45 +182,17 @@ done:
+     RtlFreeUnicodeString(&nt_name);
+ }
+ 
+-static const char *portwyn_import_rva( void *base, BOOL image, DWORD rva )
+-{
+-    return image ? (char *)base + rva : RtlImageRvaToVa(RtlImageNtHeader(base), base, rva, NULL);
+-}
+-
+-static void portwyn_scan_image( void *base, BOOL image, unsigned int depth )
++/* Finds the Direct3D APIs in the import closure. A list instead of recursion:
++ * games split into many DLLs have import chains of any length. */
++static void portwyn_scan_process( void *image )
+ {
+-    ULONG size;
+-    IMAGE_IMPORT_DESCRIPTOR *imports;
+-    IMAGE_DELAYLOAD_DESCRIPTOR *delay;
+     unsigned int i;
+ 
+-    __TRY
+-    {
+-        imports = RtlImageDirectoryEntryToData(base, image, IMAGE_DIRECTORY_ENTRY_IMPORT, &size);
+-        if (imports) for (i = 0; i < size / sizeof(*imports) && imports[i].Name; i++)
+-            portwyn_scan_name(portwyn_import_rva(base, image, imports[i].Name), depth);
+-        delay = RtlImageDirectoryEntryToData(base, image, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, &size);
+-        if (delay) for (i = 0; i < size / sizeof(*delay) && delay[i].DllNameRVA; i++)
+-        {
+-            const char *name;
+-            DWORD rva = delay[i].DllNameRVA;
+-            if (!delay[i].Attributes.RvaBased && !image)
+-            {
+-                IMAGE_NT_HEADERS32 *nt = (IMAGE_NT_HEADERS32 *)RtlImageNtHeader(base);
+-                rva -= nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC ?
+-                       nt->OptionalHeader.ImageBase : ((IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.ImageBase;
+-            }
+-            name = !delay[i].Attributes.RvaBased && image ? (const char *)(ULONG_PTR)rva :
+-                   portwyn_import_rva(base, image, rva);
+-            portwyn_scan_name(name, depth);
+-        }
+-    }
+-    __EXCEPT_PAGE_FAULT
+-    {
+-        MESSAGE("PORTWYN_PROCESS_ROUTE_REJECTED:reason=invalid-import-headers\n");
+-        NtTerminateProcess(GetCurrentProcess(), STATUS_INVALID_IMAGE_FORMAT);
+-    }
+-    __ENDTRY
++    portwyn_scan_image( image, TRUE );
++    for (i = 0; i < portwyn_names.count; i++) portwyn_scan_dll( portwyn_names.items[i] );
++    if (portwyn_scan_incomplete) MESSAGE("PORTWYN_PROCESS_ROUTE_SCAN:incomplete:dlls=%u\n", portwyn_paths.count);
++    portwyn_free( &portwyn_names );
++    portwyn_free( &portwyn_paths );
+ }
+ 
+ /* Ask before changing either shared API route for a mixed-API process. No reply means
+@@ -277,9 +298,7 @@ static void portwyn_route_init( void *image )
+     if (!get_env(L"PORTWYN_D3D10_ROUTE", route10, sizeof(route10)) ||
+         !get_env(L"PORTWYN_D3D11_ROUTE", route11, sizeof(route11)) ||
+         !get_env(L"PORTWYN_D3D12_ROUTE", route12, sizeof(route12))) return;
+-    portwyn_scan_image(image, TRUE, 0);
+-    for (i = 0; i < portwyn_seen_count; i++) RtlFreeHeap(GetProcessHeap(), 0, portwyn_seen[i]);
+-    portwyn_seen_count = 0;
++    portwyn_scan_process(image);
+     chosen = portwyn_choose_route(portwyn_apis, route10, route11, route12, &reason);
+     device[0] = 0;
+     if (portwyn_apis & 31)

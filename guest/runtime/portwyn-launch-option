@@ -1,0 +1,24 @@
+#!/bin/sh
+# Installed as gamemoderun, mangohud and gamescope. Guides tell players to put
+# these before a game's command. The desktop does their work or has no use for
+# them, so start the game itself.
+name=${0##*/}
+case "$name" in
+    gamescope)
+        # Its own options end at --, or at the game when -- was left out.
+        while test "$#" -gt 0; do
+            case "$1" in
+                --) shift; break ;;
+                /*) if test -f "$1" && test -x "$1"; then break; fi ;;
+            esac
+            shift
+        done ;;
+    *)
+        while case "${1:-}" in -*) true ;; *) false ;; esac; do shift; done ;;
+esac
+if test "$#" -eq 0; then
+    echo "$name isn't part of Portwyn." >&2
+    exit 1
+fi
+echo "PORTWYN_LAUNCH_OPTION_SKIPPED:$name" >&2
+exec "$@"

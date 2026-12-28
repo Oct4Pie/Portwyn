@@ -1,0 +1,207 @@
+#!/usr/bin/python3 -I
+"""Game identity for the guest's launchers, routes, caches and reports.
+
+A title ID is `<prefix>-<store app ID>`: steam-570, epic-Sugar,
+gog-1207658924, amazon-<id>, or exe-<sha256> for a program with no store.
+Store rules live in STORES; how a launch or an install names its game lives
+in one adapter module per launcher (portwyn-store-steam, portwyn-store-heroic).
+The rules match portwyn-core's title_key and config/title-key-cases.json.
+
+Usage: portwyn-title-key launch PROGRAM   the launch's title ID
+       portwyn-title-key shell ID PROGRAM sh assignments: title_id, title_storage_id
+       portwyn-title-key build TITLE_ID   the installed build, or nothing
+       portwyn-title-key check TITLE_ID   exit status only
+       portwyn-title-key normalize ID     title ID of a title ID or bare Steam app ID
+"""
+import hashlib
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import sys
+
+VERSION = r'[A-Za-z0-9+][A-Za-z0-9._+-]{0,63}'
+
+
+def opaque(maximum):
+    return r'(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,%d}' % (maximum - 1)
+
+
+class Store:
+    def __init__(self, token, prefix, id_pattern, build_pattern, private=(), window=None):
+        self.token, self.prefix = token, prefix
+        self.id_pattern = re.compile(id_pattern)
+        self.build_pattern = re.compile(build_pattern) if build_pattern else None
+        self.private, self.window = frozenset(private), window
+
+    def valid_id(self, value):
+        if not isinstance(value, str) or not self.id_pattern.fullmatch(value):
+            return False
+        return self.token != 'steam' or int(value) <= 0xffffffff
+
+    def valid_build(self, value):
+        return bool(self.build_pattern and isinstance(value, str) and self.build_pattern.fullmatch(value))
+
+
+STORES = {store.token: store for store in (
+    Store('steam', 'steam', r'[1-9][0-9]{0,9}', r'[0-9]{1,24}', private=('480',),
+          window=lambda app: 'steam_app_' + app),
+    Store('epic', 'epic', opaque(64), VERSION),
+    Store('gog', 'gog', r'[1-9][0-9]{0,19}', VERSION),
+    Store('amazon', 'amazon', opaque(96), VERSION),
+    Store('local', 'exe', r'[0-9a-f]{64}', None),
+)}
+LOCAL = STORES['local']
+ADAPTERS = ('portwyn-store-heroic', 'portwyn-store-steam')
+
+
+def parse(title_id):
+    """(store token, store app ID) of a valid title ID, else None."""
+    if not isinstance(title_id, str) or '-' not in title_id:
+        return None
+    prefix, app = title_id.split('-', 1)
+    for store in STORES.values():
+        if store.prefix == prefix and store.valid_id(app):
+            return store.token, app
+    return None
+
+
+def make(token, app):
+    store = STORES.get(token)
+    return store.prefix + '-' + app if store and store.valid_id(app) else None
+
+
+def valid(title_id):
+    return parse(title_id) is not None
+
+
+def store_of(title_id):
+    parsed = parse(title_id)
+    return parsed[0] if parsed else None
+
+
+def steam_app_id(title_id):
+    parsed = parse(title_id)
+    return parsed[1] if parsed and parsed[0] == 'steam' else None
+
+
+def shareable(title_id):
+    """Privacy rule: local programs and Steam's 480 stand-in stay on the Mac."""
+    parsed = parse(title_id)
+    return bool(parsed) and parsed[0] != 'local' and parsed[1] not in STORES[parsed[0]].private
+
+
+def window_class(title_id):
+    parsed = parse(title_id)
+    if not parsed:
+        return None
+    window = STORES[parsed[0]].window
+    if window:
+        return window(parsed[1])
+    return 'steam_app_portwyn-' + hashlib.sha256(title_id.encode()).hexdigest()
+
+
+def legacy_app_id(title_id):
+    """The form older Steam-only storage used: a bare Steam app ID. Other
+    titles use their title ID, which is already one safe path component."""
+    return steam_app_id(title_id) or (title_id if valid(title_id) else None)
+
+
+def from_legacy(value):
+    """Accept a bare Steam app ID or a title ID."""
+    if isinstance(value, str) and STORES['steam'].valid_id(value):
+        return 'steam-' + value
+    return value if valid(value) else None
+
+
+def file_name(title_id):
+    """The title ID spelled for a file on a Mac share, which usually ignores
+    case: each capital becomes '+' and its lowercase letter (epic-Sugar is
+    epic-+sugar). IDs without capitals, such as Steam's, are unchanged. Same
+    rule as portwyn-core's title_key::file_name_for."""
+    return ''.join('+' + c.lower() if 'A' <= c <= 'Z' else c for c in title_id)
+
+
+def from_file_name(name):
+    """The title ID file_name spelled as name, or None."""
+    match = re.fullmatch(r'(?:[^A-Z+]|\+[a-z])*', name)
+    if not match:
+        return None
+    return re.sub(r'\+([a-z])', lambda m: m[1].upper(), name)
+
+
+def executable_id(program):
+    return 'exe-' + hashlib.sha256(os.fsencode(os.path.realpath(program))).hexdigest()
+
+
+def adapters():
+    here = Path(__file__).resolve().parent
+    for name in ADAPTERS:
+        path = here / name
+        if path.is_file():
+            yield runpy.run_path(str(path))
+
+
+def store_title(env):
+    """The store game this launch is for, from its launcher's environment."""
+    for adapter in adapters():
+        if env.get('PORTWYN_HEROIC') == '1' and 'steam' in adapter['STORES']:
+            continue  # Heroic can inherit a Steam shortcut's app ID.
+        found = adapter['launch_title'](env)
+        if found and make(*found):
+            return make(*found)
+    return None
+
+
+def launch(env, program):
+    return store_title(env) or executable_id(program)
+
+
+def build(title_id, home=None):
+    parsed = parse(title_id)
+    if not parsed:
+        return None
+    home = Path(home or os.environ.get('HOME') or Path.home())
+    for adapter in adapters():
+        if parsed[0] in adapter['STORES']:
+            value = adapter['installed_build'](parsed[0], parsed[1], home)
+            return value if STORES[parsed[0]].valid_build(value) else None
+    return None
+
+
+def storage_id(title_id):
+    """Key for per-title files that predate other stores (bare Steam app ID,
+    else the title ID); none for local programs."""
+    return '' if store_of(title_id) in (None, 'local') else legacy_app_id(title_id)
+
+
+def main(argv):
+    if len(argv) == 3 and argv[1] == 'launch':
+        print(launch(os.environ, argv[2]))
+    elif len(argv) == 4 and argv[1] == 'shell':
+        # ID is a title ID or bare Steam app ID (a replay); empty: this launch.
+        title = from_legacy(argv[2]) if argv[2] else launch(os.environ, argv[3])
+        if not title:
+            return 1
+        print('title_id=%s title_storage_id=%s title_window_class=%s' % (
+            shlex.quote(title), shlex.quote(storage_id(title)), shlex.quote(window_class(title))))
+    elif len(argv) == 3 and argv[1] == 'build':
+        value = build(argv[2])
+        if value:
+            print(value)
+    elif len(argv) == 3 and argv[1] == 'check':
+        return 0 if valid(argv[2]) else 1
+    elif len(argv) == 3 and argv[1] == 'normalize':
+        value = from_legacy(argv[2])
+        if not value:
+            return 1
+        print(value)
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

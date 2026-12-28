@@ -1,0 +1,57 @@
+#!/bin/sh
+# Build the liblzma that the bundled zstd tool links, for the app's oldest
+# supported macOS. Homebrew's bottle targets the build Mac's macOS.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
+version=5.8.5
+source_sha=7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789
+minimum_macos=26.0
+archive="$project_dir/build/upstream/xz-$version.tar.gz"
+work="$project_dir/build/build/xz-host"
+output="$project_dir/build/runtime/xz-host"
+test "$(uname -s):$(uname -m)" = Darwin:arm64 || { echo 'build-xz-host requires an ARM64 Mac' >&2; exit 2; }
+command -v cmake >/dev/null 2>&1 && command -v ninja >/dev/null 2>&1 || { echo 'build-xz-host requires cmake and ninja' >&2; exit 2; }
+mkdir -p "$(dirname -- "$archive")" "$work"
+if ! test -f "$archive"; then
+    curl --fail --location --retry 4 --retry-all-errors --output "$archive.download" \
+        "https://github.com/tukaani-project/xz/releases/download/v$version/xz-$version.tar.gz"
+    mv "$archive.download" "$archive"
+fi
+test "$(shasum -a 256 "$archive" | awk '{print $1}')" = "$source_sha" || { echo 'xz source checksum mismatch' >&2; exit 1; }
+# These generated directories never contain user files.
+rm -rf "$work/source" "$work/build" "$output"
+mkdir "$work/source"
+tar -xf "$archive" -C "$work/source" --strip-components=1
+export MACOSX_DEPLOYMENT_TARGET="$minimum_macos"
+cmake -G Ninja -S "$work/source" -B "$work/build" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$minimum_macos" \
+    "-DCMAKE_C_FLAGS=-Werror=unguarded-availability-new -ffile-prefix-map=$work/source=/build/source" \
+    -DCMAKE_INSTALL_NAME_DIR=@rpath -DBUILD_SHARED_LIBS=ON -DXZ_NLS=OFF -DXZ_DOC=OFF \
+    -DXZ_TOOL_XZ=OFF -DXZ_TOOL_XZDEC=OFF -DXZ_TOOL_LZMADEC=OFF -DXZ_TOOL_LZMAINFO=OFF \
+    -DXZ_TOOL_SCRIPTS=OFF
+cmake --build "$work/build" --target liblzma
+mkdir -p "$output/lib"
+cp "$work/build/liblzma.5.dylib" "$output/lib/"
+cp "$work/source/COPYING" "$output/LICENSE"
+library="$output/lib/liblzma.5.dylib"
+test "$(otool -D "$library" | sed -n 2p)" = '@rpath/liblzma.5.dylib' || { echo 'liblzma install name is not @rpath' >&2; exit 1; }
+# The zstd tool records compatibility version 14.0.0.
+otool -L "$library" | sed -n 2p | grep -q 'compatibility version 14\.0\.0' || { echo 'liblzma compatibility version changed' >&2; exit 1; }
+minos=$(otool -l "$library" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}')
+test "$minos" = "$minimum_macos" || { echo "liblzma targets macOS $minos, not $minimum_macos" >&2; exit 1; }
+! otool -l "$library" | grep -q LC_RPATH || { echo 'liblzma keeps an rpath' >&2; exit 1; }
+if strings -a "$library" | grep -E -q "$project_dir|/Users/"; then
+    echo 'liblzma embeds a build-machine path' >&2
+    exit 1
+fi
+python3 - "$output" "$version" "$source_sha" "$project_dir" "$minimum_macos" <<'PY'
+import hashlib,json,sys
+from pathlib import Path
+out,version,digest,root,minimum=Path(sys.argv[1]),sys.argv[2],sys.argv[3],Path(sys.argv[4]),sys.argv[5]
+sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+(out/'build.lock').write_text(json.dumps({'version':version,'source_sha256':digest,
+    'minimum_macos':minimum,'builder_sha256':sha(root/'scripts/build/host/build-xz-host'),
+    'library_sha256':sha(out/'lib/liblzma.5.dylib')},sort_keys=True)+'\n')
+PY
+echo "built $library for macOS $minimum_macos"

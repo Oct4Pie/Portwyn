@@ -1,0 +1,105 @@
+#!/bin/sh
+set -eu
+# Chromium's unattended flag disables crash uploads without removing local
+# Crashpad dumps. Managed policy separately locks metrics/reporting off.
+export CHROME_HEADLESS=1
+if test "${1:-}" = --check-sandbox; then
+    test "$(id -u)" = 1000 || exit 1
+    # Its answer can only change with Chromium or the kernel.
+    checked="${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/portwyn/chromium-sandbox"
+    versions=$(uname -rv; cat /opt/portwyn/chromium/portwyn-bundle.lock 2>/dev/null) || versions=
+    if test -n "$versions" && test "$(cat "$checked" 2>/dev/null)" = "$versions"; then
+        exit 0
+    fi
+    profile=$(mktemp -d "${XDG_RUNTIME_DIR:?}/chromium-sandbox.XXXXXXXX")
+    trap 'rm -rf -- "$profile"' EXIT
+    if ! sandbox=$(timeout -k 2 12 /opt/portwyn/chromium/chromium \
+        --headless --allow-chrome-scheme-url --dump-dom --disable-gpu \
+        --disable-background-networking --disable-component-update --no-first-run \
+        --no-default-browser-check --user-data-dir="$profile" chrome://sandbox 2>/dev/null); then
+        exit 1
+    fi
+    for layer in 'PID namespaces' 'Seccomp-BPF sandbox'; do
+        printf '%s\n' "$sandbox" |
+            grep -Eq ">$layer</td>[[:space:]]*<td[^>]*>Yes</td>" || exit 1
+    done
+    if test -n "$versions" && mkdir -p "${checked%/*}" 2>/dev/null; then
+        printf '%s\n' "$versions" > "$checked" 2>/dev/null || :
+    fi
+    exit 0
+fi
+export BREAKPAD_DUMP_LOCATION="${XDG_CACHE_HOME:-$HOME/.cache}/portwyn/browser-crashes"
+mkdir -p "$BREAKPAD_DUMP_LOCATION"
+# Links opened from Steam inherit its runtime library path and overlay
+# preload. Firefox crashed loading Steam's private libEGL/libGLESv2 this way;
+# never hand Steam's libraries to the browser.
+strip_steam() {
+    printf '%s' "$1" | tr "$2" '\n' |
+        grep -v -e '/Steam/' -e '/steamrt' -e '/ubuntu12_' -e 'gameoverlayrenderer' |
+        paste -sd "$2" -
+}
+if test -n "${LD_LIBRARY_PATH:-}"; then
+    LD_LIBRARY_PATH=$(strip_steam "$LD_LIBRARY_PATH" :)
+    test -n "$LD_LIBRARY_PATH" && export LD_LIBRARY_PATH || unset LD_LIBRARY_PATH
+fi
+if test -n "${LD_PRELOAD:-}"; then
+    LD_PRELOAD=$(strip_steam "$(printf '%s' "$LD_PRELOAD" | tr ' ' :)" :)
+    test -n "$LD_PRELOAD" && export LD_PRELOAD || unset LD_PRELOAD
+fi
+# A Windows game can launch a native URL handler with its own selected Vulkan
+# lane and GL loader (including the Steam container ICD). The browser is a
+# separate desktop application, not a Wine helper in that game's process.
+# Use the desktop's boot profile for these inherited title launches only.
+# Direct browser launches keep explicit flags and caller graphics options.
+browser_title=0
+if test -n "${PORTWYN_ROUTE_TITLE_ID:-}${STEAM_COMPAT_APP_ID:-}${SteamAppId:-}"; then
+    browser_title=1
+else
+    case "${PORTWYN_GRAPHICS_PROFILE:-}" in
+        composed|dxvk-*|dxmt|vkd3d-*|wine-vkd3d-*|wined3d-*|venus-*|vulkan-software)
+            browser_title=1 ;;
+    esac
+fi
+if test "$browser_title" = 1; then
+    browser_desktop=${PORTWYN_DESKTOP_PROFILE:-}
+    if test -r /proc/cmdline; then
+        IFS= read -r browser_boot < /proc/cmdline || :
+        for word in $browser_boot; do
+            case "$word" in
+                portwyn.desktop_profile=*) browser_desktop=${word#*=} ;;
+            esac
+        done
+    fi
+    case "$browser_desktop" in
+        opengl-zink-kosmickrisp|opengl-zink-moltenvk|opengl-virgl|opengl-software)
+            zink_lib=/opt/portwyn/zink/lib/aarch64-linux-gnu
+            if test -n "${LD_LIBRARY_PATH:-}"; then
+                LD_LIBRARY_PATH=$(printf '%s' "$LD_LIBRARY_PATH" | tr ':' '\n' |
+                    awk -v zink="$zink_lib" 'length && $0 != zink' | paste -sd ':' -)
+                if test -n "$LD_LIBRARY_PATH"; then export LD_LIBRARY_PATH; else unset LD_LIBRARY_PATH; fi
+            fi
+            unset VN_PORTWYN_HOST_LANE LIBGL_ALWAYS_SOFTWARE LIBGL_DRIVERS_PATH VK_ICD_FILENAMES
+            export PORTWYN_GRAPHICS_PROFILE="$browser_desktop"
+            # portwyn-runtime-init selects this manifest for the desktop.
+            export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
+            case "$browser_desktop" in
+                opengl-zink-*)
+                    export VN_PORTWYN_HOST_LANE="${browser_desktop#opengl-zink-}"
+                    export LD_LIBRARY_PATH="$zink_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+                    export LIBGL_DRIVERS_PATH="$zink_lib/dri"
+                    export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink ;;
+                opengl-virgl)
+                    export MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu GALLIUM_DRIVER=virgl ;;
+                opengl-software)
+                    export LIBGL_ALWAYS_SOFTWARE=true
+                    export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe GALLIUM_DRIVER=llvmpipe ;;
+            esac
+            printf 'PORTWYN_BROWSER_GRAPHICS_PROFILE:%s:reason=inherited-title-route\n' "$browser_desktop" >&2 ;;
+    esac
+fi
+unset browser_desktop browser_title browser_boot zink_lib
+case "${XDG_SESSION_TYPE:-x11}" in
+    wayland) ozone=wayland ;;
+    *) ozone=x11 ;;
+esac
+exec /opt/portwyn/chromium/chromium --ozone-platform="$ozone" --disable-background-networking --no-first-run --no-default-browser-check "$@"

@@ -1,0 +1,32 @@
+From: Johan Malm <jgm323@gmail.com>
+Subject: [BACKPORT] desktop: fix abort() due to missing layer-surface on button press
+Base: labwc 6ab9d3fe464b, after labwc-capture-xwayland-focus.patch.
+Upstream: 7ca09c6b70522ec18af92a66eff0e1db65d0bc0a, unchanged apart from context
+https://github.com/labwc/labwc/issues/3821
+
+A click on a panel whose surface is being rebuilt aborted the compositor.
+
+diff --git a/src/desktop.c b/src/desktop.c
+index f9d496ae44..ba0946a65f 100644
+--- a/src/desktop.c
++++ b/src/desktop.c
+@@ -373,7 +373,18 @@ get_cursor_context(void)
+ 				}
+ 				return ret;
+ 			case LAB_NODE_LAYER_SURFACE:
+-				ret.type = LAB_NODE_LAYER_SURFACE;
++				/*
++				 * The scene node and its wlr_surface are not
++				 * created and destroyed atomically with respect
++				 * to input.  The layer-surface can be NULL
++				 * while it is being committed, reconfigured,
++				 * resized or destroyed.
++				 */
++				if (ret.surface) {
++					ret.type = LAB_NODE_LAYER_SURFACE;
++				} else {
++					ret.type = LAB_NODE_NONE;
++				}
+ 				return ret;
+ 			case LAB_NODE_LAYER_POPUP:
+ 			case LAB_NODE_SESSION_LOCK_SURFACE:

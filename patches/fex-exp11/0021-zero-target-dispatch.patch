@@ -1,0 +1,28 @@
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0
+Upstream: https://github.com/FEX-Emu/FEX/issues/1912
+Related: https://github.com/FEX-Emu/FEX/pull/5856
+
+A zero guest target matches an empty return or L1 entry. Branching to
+the empty host pointer faults outside translated code with the wrong
+stack. Send zero through the existing dispatcher miss path so the guest
+can catch the exception. CBZ preserves the guest flags.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -195,4 +195,8 @@
+     ARMEmitter::ForwardLabel SkipFullLookup;
+     auto RipReg = GetReg(Op->NewRIP);
+-
++    // Zero matches an empty cache entry. Let the dispatcher handle
++    // the guest fault instead of branching to host address zero.
++    ARMEmitter::ForwardLabel ForceLookup;
++    (void)cbz(ARMEmitter::Size::i64Bit, RipReg.X(), &ForceLookup);
++
+     if (Op->Hint == IR::BranchHint::Return) {
+@@ -216,4 +220,5 @@
+     sub(TMP1, TMP1, RipReg.X());
+     (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++    (void)Bind(&ForceLookup);
+     ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+     str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));

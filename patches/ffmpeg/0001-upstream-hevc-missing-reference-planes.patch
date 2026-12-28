@@ -1,0 +1,23 @@
+From: James Almer <jamrial@gmail.com>
+Subject: avcodec/hevc_refs: don't use the frame's AVBufferRef sizes when
+ initializing planes
+
+Seeking in an H.265 video crashes when the caller keeps all planes in one
+buffer, as gst-libav does.
+Base: FFmpeg 4.4.9 (35a9fd4a68). Backport of 3aeeee1597, in 5.1 and later but
+not on release/4.4. https://github.com/FFmpeg/FFmpeg/commit/3aeeee1597abd6c12308fbc2f4087d7c943166df
+
+diff --git a/libavcodec/hevc_refs.c b/libavcodec/hevc_refs.c
+--- a/libavcodec/hevc_refs.c
++++ b/libavcodec/hevc_refs.c
+@@ -396,8 +396,8 @@ static HEVCFrame *generate_missing_ref(HEVCContext *s, int poc)
+         int nb_planes = s->ps.sps->chroma_format_idc ? 3 : 1;
+         if (!s->ps.sps->pixel_shift) {
+             for (i = 0; i < nb_planes; i++)
+-                memset(frame->frame->buf[i]->data, 1 << (s->ps.sps->bit_depth - 1),
+-                       frame->frame->buf[i]->size);
++                memset(frame->frame->data[i], 1 << (s->ps.sps->bit_depth - 1),
++                       frame->frame->linesize[i] * AV_CEIL_RSHIFT(s->ps.sps->height, s->ps.sps->vshift[i]));
+         } else {
+             for (i = 0; i < nb_planes; i++)
+                 for (y = 0; y < (s->ps.sps->height >> s->ps.sps->vshift[i]); y++) {

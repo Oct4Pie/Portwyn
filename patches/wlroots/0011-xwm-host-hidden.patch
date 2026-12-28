@@ -1,0 +1,86 @@
+From: Portwyn contributors
+Subject: [LOCAL] xwm: expose temporary host occlusion separately from minimize
+
+Base: wlroots 0.20.3 after Portwyn 0010.
+Let the compositor report _NET_WM_STATE_HIDDEN while the host window
+is invisible. Do not change WM_STATE, focus or the client's minimize
+request. The XWM reads its own property writes back on PropertyNotify.
+
+Checked at f72f25fc3662. Minimized games and captured
+surfaces can stop updating. The compositor selects the clients here.
+https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/4094
+https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/4083
+https://github.com/labwc/labwc/pull/3787
+
+diff --git a/include/wlr/xwayland/xwayland.h b/include/wlr/xwayland/xwayland.h
+index 8741416..c5ec3b6 100644
+--- a/include/wlr/xwayland/xwayland.h
++++ b/include/wlr/xwayland/xwayland.h
+@@ -202,6 +202,7 @@ struct wlr_xwayland_surface {
+ 	bool fullscreen;
+ 	bool maximized_vert, maximized_horz;
+ 	bool minimized;
++	bool portwyn_host_hidden;
+ 	bool withdrawn;
+ 	bool sticky;
+ 	bool shaded;
+@@ -329,6 +330,9 @@ void wlr_xwayland_surface_set_withdrawn(struct wlr_xwayland_surface *surface,
+ void wlr_xwayland_surface_set_minimized(struct wlr_xwayland_surface *surface,
+ 	bool minimized);
+ 
++void wlr_xwayland_surface_set_host_hidden(struct wlr_xwayland_surface *surface,
++	bool hidden);
++
+ void wlr_xwayland_surface_set_maximized(struct wlr_xwayland_surface *surface,
+ 	bool maximized_horz, bool maximized_vert);
+ 
+diff --git a/xwayland/xwm.c b/xwayland/xwm.c
+index 27dc4a9..c4144ad 100644
+--- a/xwayland/xwm.c
++++ b/xwayland/xwm.c
+@@ -607,7 +607,7 @@ static void xsurface_set_net_wm_state(struct wlr_xwayland_surface *xsurface) {
+ 	if (xsurface->maximized_horz) {
+ 		property[i++] = xwm->atoms[NET_WM_STATE_MAXIMIZED_HORZ];
+ 	}
+-	if (xsurface->minimized) {
++	if (xsurface->minimized || xsurface->portwyn_host_hidden) {
+ 		property[i++] = xwm->atoms[NET_WM_STATE_HIDDEN];
+ 	}
+ 	if (xsurface->sticky) {
+@@ -1209,7 +1209,8 @@ static void read_surface_net_wm_state(struct wlr_xwm *xwm,
+ 			xsurface->maximized_vert = true;
+ 		} else if (atoms[i] == xwm->atoms[NET_WM_STATE_MAXIMIZED_HORZ]) {
+ 			xsurface->maximized_horz = true;
+-		} else if (atoms[i] == xwm->atoms[NET_WM_STATE_HIDDEN]) {
++		} else if (atoms[i] == xwm->atoms[NET_WM_STATE_HIDDEN] &&
++				!xsurface->portwyn_host_hidden) {
+ 			xsurface->minimized = true;
+ 		} else if (atoms[i] == xwm->atoms[NET_WM_STATE_STICKY]) {
+ 			xsurface->sticky = true;
+@@ -3151,11 +3152,26 @@ struct wlr_xwm *xwm_create(struct wlr_xwayland *xwayland, int wm_fd) {
+ void wlr_xwayland_surface_set_withdrawn(struct wlr_xwayland_surface *surface,
+ 		bool withdrawn) {
+ 	surface->withdrawn = withdrawn;
++	if (withdrawn) {
++		surface->portwyn_host_hidden = false;
++	}
+ 	xsurface_set_wm_state(surface);
+ 	xsurface_set_net_wm_state(surface);
+ 	xwm_schedule_flush(surface->xwm);
+ }
+ 
++void wlr_xwayland_surface_set_host_hidden(struct wlr_xwayland_surface *surface,
++		bool hidden) {
++	if (surface->portwyn_host_hidden == hidden || surface->withdrawn) {
++		return;
++	}
++	surface->portwyn_host_hidden = hidden;
++	if (!surface->minimized) {
++		xsurface_set_net_wm_state(surface);
++		xwm_schedule_flush(surface->xwm);
++	}
++}
++
+ void wlr_xwayland_surface_set_minimized(struct wlr_xwayland_surface *surface,
+ 		bool minimized) {
+ 	surface->minimized = minimized;

@@ -1,0 +1,166 @@
+Subject: kk: separate mapping updates of different sparse textures
+
+Metal (macOS 27) dereferences NULL when the queue updates tiles of a texture
+that shaders can't write, then of one that they can, then of one that they
+can't, with nothing in between. A game that updates two such images in turn
+crashed. 0052 separated only updates with a buffer in between; its event now
+covers both, and updates of writable textures don't need it.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0342.
+Upstream: main has no sparse images. No request found.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -55,8 +55,9 @@ struct kk_queue {
+       mtl_event *separator;
+       uint64_t separator_value;
+       simple_mtx_t lock;
+-      bool texture_mapped;
+-      bool buffer_after_texture;
++      /* Mapping updates since the separator, see kk_sparse_update_texture */
++      bool read_only_mapped;
++      bool other_after_read_only;
+    } sparse;
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -284,28 +284,38 @@ kk_sparse_range_valid(uint64_t pages, uint64_t first, uint64_t count,
+    return false;
+ }
+ 
+-/* Mapping updates on the Metal queue. Metal (macOS 27.0.1, M1 Max) crashes in
+- * MTL4CommandQueue updateTextureMappings (a NULL dereference in the AGX
+- * compute context) when a mapping update of a texture follows one of a buffer
+- * or texture buffer that followed one of a texture, with no other operation
+- * on the queue in between. An event signal in between avoids the crash, but
+- * alone it let later buffer mapping updates overtake earlier ones (vkd3d-
+- * proton's remap stress lost unmaps); the queue also waits for it. */
++static void
++kk_sparse_separate_updates(struct kk_queue *queue)
++{
++   mtl_signal_event(queue->mtl_handle, queue->sparse.separator,
++                    ++queue->sparse.separator_value);
++   mtl_wait_for_event(queue->mtl_handle, queue->sparse.separator,
++                      queue->sparse.separator_value);
++   queue->sparse.read_only_mapped = false;
++   queue->sparse.other_after_read_only = false;
++}
++
++/* Mapping updates on the Metal queue. Metal (macOS 27, M1 Max and M5) crashes
++ * in MTL4CommandQueue updateTextureMappings (a NULL dereference in the AGX
++ * compute context) when updates of two textures without shader write usage
++ * have one of a writable texture, buffer or texture buffer between them, with
++ * no other operation on the queue. An event signal in between avoids the
++ * crash, but alone it let later buffer mapping updates overtake earlier ones
++ * (vkd3d-proton's remap stress lost unmaps); the queue also waits for it. */
+ static void
+ kk_sparse_update_texture(struct kk_queue *queue, mtl_texture *texture,
+-                         mtl_heap *heap,
++                         bool writable, mtl_heap *heap,
+                          const struct mtl_sparse_texture_mapping *mappings,
+                          uint32_t count)
+ {
+    simple_mtx_lock(&queue->sparse.lock);
+-   if (queue->sparse.buffer_after_texture) {
+-      mtl_signal_event(queue->mtl_handle, queue->sparse.separator,
+-                       ++queue->sparse.separator_value);
+-      mtl_wait_for_event(queue->mtl_handle, queue->sparse.separator,
+-                         queue->sparse.separator_value);
+-      queue->sparse.buffer_after_texture = false;
++   if (writable) {
++      queue->sparse.other_after_read_only |= queue->sparse.read_only_mapped;
++   } else {
++      if (queue->sparse.other_after_read_only)
++         kk_sparse_separate_updates(queue);
++      queue->sparse.read_only_mapped = true;
+    }
+-   queue->sparse.texture_mapped = true;
+    mtl_command_queue_update_texture_mappings(queue->mtl_handle, texture, heap,
+                                              mappings, count);
+    simple_mtx_unlock(&queue->sparse.lock);
+@@ -317,7 +327,7 @@ kk_sparse_update_texture_buffer(
+    const struct mtl_sparse_texture_mapping *mappings, uint32_t count)
+ {
+    simple_mtx_lock(&queue->sparse.lock);
+-   queue->sparse.buffer_after_texture |= queue->sparse.texture_mapped;
++   queue->sparse.other_after_read_only |= queue->sparse.read_only_mapped;
+    mtl_command_queue_update_texture_mappings(queue->mtl_handle, texture, heap,
+                                              mappings, count);
+    simple_mtx_unlock(&queue->sparse.lock);
+@@ -330,7 +340,7 @@ kk_sparse_update_buffer(struct kk_queue *queue, mtl_buffer *buffer,
+                         uint32_t count)
+ {
+    simple_mtx_lock(&queue->sparse.lock);
+-   queue->sparse.buffer_after_texture |= queue->sparse.texture_mapped;
++   queue->sparse.other_after_read_only |= queue->sparse.read_only_mapped;
+    mtl_command_queue_update_buffer_mappings(queue->mtl_handle, buffer, heap,
+                                             mappings, count);
+    simple_mtx_unlock(&queue->sparse.lock);
+@@ -467,7 +477,8 @@ kk_sparse_buffer_map_msc_residency(struct kk_queue *queue,
+          .slice = layer, .heap_offset = 0,
+       };
+       if (n == ARRAY_SIZE(mappings) || page + 1 == first + count) {
+-         kk_sparse_update_texture(queue, sparse->msc_residency, ones, mappings, n);
++         kk_sparse_update_texture(queue, sparse->msc_residency, false, ones,
++                                  mappings, n);
+          n = 0;
+       }
+    }
+@@ -502,7 +513,8 @@ kk_sparse_buffer_map_residency(struct kk_queue *queue,
+       };
+       p += len;
+       if (n == ARRAY_SIZE(mappings) || p == first + count) {
+-         kk_sparse_update_texture(queue, sparse->residency, heap, mappings, n);
++         kk_sparse_update_texture(queue, sparse->residency, false, heap,
++                                  mappings, n);
+          n = 0u;
+       }
+    }
+@@ -879,6 +891,12 @@ kk_sparse_image_hold_heap(struct kk_image *image, uint64_t first,
+    }
+ }
+ 
++static bool
++kk_sparse_image_writable(const struct kk_image *image)
++{
++   return image->planes[0].layout.usage & MTL_TEXTURE_USAGE_SHADER_WRITE;
++}
++
+ static void
+ kk_sparse_bind_image_opaque(struct kk_queue *queue,
+                             const VkSparseImageOpaqueMemoryBindInfo *info,
+@@ -911,7 +929,8 @@ kk_sparse_bind_image_opaque(struct kk_queue *queue,
+       }
+ 
+       kk_sparse_update_texture(
+-         queue, image->planes[0].mtl_handle, kk_sparse_memory_heap(mem),
++         queue, image->planes[0].mtl_handle, kk_sparse_image_writable(image),
++         kk_sparse_memory_heap(mem),
+          util_dynarray_begin(mappings),
+          util_dynarray_num_elements(mappings,
+                                     struct mtl_sparse_texture_mapping));
+@@ -961,6 +980,7 @@ kk_sparse_bind_image(struct kk_queue *queue,
+       if (!kk_sparse_range_valid(pages, 0, pages, mem, bind->memoryOffset))
+          continue;
+       kk_sparse_update_texture(queue, image->planes[0].mtl_handle,
++                               kk_sparse_image_writable(image),
+                                kk_sparse_memory_heap(mem), &mapping, 1u);
+ 
+       const uint64_t level_page =
+@@ -1037,11 +1057,7 @@ kk_queue_bind_sparse(struct kk_queue *queue,
+    if (kk_sparse_queue_order()) {
+       /* Later command buffers on this queue start after the updates. */
+       simple_mtx_lock(&queue->sparse.lock);
+-      mtl_signal_event(queue->mtl_handle, queue->sparse.separator,
+-                       ++queue->sparse.separator_value);
+-      mtl_wait_for_event(queue->mtl_handle, queue->sparse.separator,
+-                         queue->sparse.separator_value);
+-      queue->sparse.buffer_after_texture = false;
++      kk_sparse_separate_updates(queue);
+       simple_mtx_unlock(&queue->sparse.lock);
+    }
+ 

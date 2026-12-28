@@ -1,0 +1,249 @@
+Subject: Keep the call-return stack balanced across native calls
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0041
+Upstream: no report or fix found
+
+x64 code called from native code popped an entry that nothing had pushed. Push
+one for the call. If the x64 code jumps to other native code, as ntdll's
+stubs do, that code's return pops it. The 32-bit module restores the stack
+pointer after a system call, and a return from one pops its entry.
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 950e7ac..c77e219 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -124,17 +124,34 @@ void Dispatcher::EmitDispatcher() {
+ 
+   FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
+ 
+-  // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
+-  // using the call-ret stack to avoid unbalancing it.
++  // A return uses the call-ret stack to avoid unbalancing it. A call to the address there can too: it reaches the right code.
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
+   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
+   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
+-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  ARMEmitter::ForwardLabel NoMatch;
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NoMatch);
+ 
+   // If the entry at the TOS is for the target address, pop it and return to the JIT code
+   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
+   ret(TMP2);
+ 
++  {
++    // Push an entry for the RET of the called function, which always pops one. LR is still the native return address.
++    // The BL lets the CPU predict that RET.
++    ARMEmitter::ForwardLabel NativeReturn;
++    (void)Bind(&NoMatch);
++    // TMP3 is nonzero for a call from native code, zero for a return from it.
++    (void)cbz(ARMEmitter::Size::i32Bit, TMP3, &LoopTop);
++    (void)adr(TMP1, &NativeReturn);
++    stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, TMP1, REG_CALLRET_SP, -0x10);
++    (void)bl(&LoopTop);
++
++    // The entry can be old, so let the loop top check again that this is native code.
++    (void)Bind(&NativeReturn);
++    str(TMP3, STATE_PTR(CpuStateFrame, State.rip));
++    (void)b(&LoopTop);
++  }
++
+   // Enter JIT
+ #endif
+ 
+@@ -559,7 +576,7 @@ void Dispatcher::EmitDispatcher() {
+     (void)b(&LoopTop);
+   }
+ 
+-  auto EmitL1Lookup = [&](int rip_offset = 0) {
++  auto EmitL1Lookup = [&](int rip_offset = 0, bool PopReturn = false) {
+     // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
+     // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
+     ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
+@@ -570,6 +587,18 @@ void Dispatcher::EmitDispatcher() {
+     ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+     (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
+ 
++    if (PopReturn) {
++      // The guest called the bridge, and the handler returned for it. Zero matches a cleared entry.
++      ARMEmitter::ForwardLabel NoMatch;
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &NoMatch);
++      ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
++      sub(TMP1, TMP1, TMP3);
++      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NoMatch);
++      add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
++      ret(TMP2);
++      (void)Bind(&NoMatch);
++    }
++
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+     if (rip_offset) {
+@@ -622,7 +651,11 @@ void Dispatcher::EmitDispatcher() {
+     // We can safely claim we are no longer in a syscall
+     str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
+ 
++#if defined(_WIN32) && !defined(ARCHITECTURE_arm64ec)
++    EmitL1Lookup(0, true);
++#else
+     EmitL1Lookup();
++#endif
+   }
+ 
+   {
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index fd1c78f..7a27c71 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -211,8 +211,9 @@ DEF_OP(ExitFunction) {
+ 
+     if (Op->Hint == IR::BranchHint::Return) {
+       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
+-      ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
+-      sub(TMP1, TMP1, RipReg.X());
++      // The dispatcher's return to native code takes RIP from TMP3.
++      ldp<ARMEmitter::IndexType::POST>(TMP3, TMP2, REG_CALLRET_SP, 0x10);
++      sub(TMP1, TMP3, RipReg.X());
+       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+     }
+ 
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 8826b36..3d675da 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -1,4 +1,5 @@
+ .set CPU_STATE_AH_READY, 1203 // Checked in Module.cpp
++.set CPU_STATE_CALLRET_SP, 176 // Checked in Module.cpp
+ .text
+ .balign 16
+ 
+@@ -7,6 +8,7 @@
+ .globl DispatchJump
+ DispatchJump:
+   str lr, [sp, #-8]! // Push return address to stack, this will be popped by the x86 RET instr.
++  mov w12, #1 // A call
+   b check_target_ec
+ 
+   // __os_arm64x_dispatch_ret in ARM64EC docs
+@@ -14,6 +16,7 @@ DispatchJump:
+ .globl RetToEntryThunk
+ RetToEntryThunk:
+   mov x9, lr
++  mov w12, #0 // A return
+ 
+ check_target_ec:
+   // Check if target is in fact x86 code
+@@ -23,7 +26,19 @@ check_target_ec:
+   ldr x16, [x16, x17, lsl #3]
+   lsr x17, x9, #12
+   lsr x16, x16, x17
+-  tbnz x16, #0, ExitFunctionEC
++  tbz x16, #0, enter_jit
++  cbnz w12, ExitFunctionEC
++
++  // Native code called x64 code that jumped to other native code, such as ntdll's x64 stubs. That one is returning, and no
++  // x64 RET has used the call-ret entry of the call. Let the dispatcher do it.
++  ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
++  ldr x17, [x17, #0x30] // ChpeV2CpuAreaInfo->EmulatorData[0] - CpuStateFrame
++  cbz x17, ExitFunctionEC
++  ldr x17, [x17, #CPU_STATE_CALLRET_SP]
++  ldr x17, [x17]
++  cmp x17, x9
++  b.ne ExitFunctionEC
++  mov x12, x9 // Where the dispatcher's return to native code takes the RIP from
+   b enter_jit
+ 
+   // __os_arm64x_dispatch_call_no_redirect in ARM64EC docs
+@@ -31,6 +46,7 @@ check_target_ec:
+ .globl ExitToX64
+ ExitToX64:
+   str lr, [sp, #-8]! // Push return address to stack, this will be popped by the x86 RET instr.
++  mov w12, #1 // A call
+ 
+ enter_jit:
+   adrp x17, KernelWrites
+@@ -42,7 +58,7 @@ enter_jit:
+   mov w16, #1
+   strb w16, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x16, [x17, #0x40] // ChpeV2CpuAreaInfo->EmulatorData[2] - DispatcherLoopTopEnterEC
+-  br x16 // DispatcherLoopTopEnterEC(RIP:x9, CPUArea:x17)
++  br x16 // DispatcherLoopTopEnterEC(RIP:x9, IsCall:w12, CPUArea:x17)
+ 
+ 2:
+   // Keep everything x64 code can see. sp may only be 8-byte aligned here.
+@@ -149,7 +165,7 @@ ExitFunctionSuspendResumePoint:
+   movk w16, #0xd63f, lsl 16 // blr x16
+   ldursw x23, [x17, #-0x4] // Load either the entry thunk offset or the calling instruction.
+   cmp w23, w16
+-  beq ret_sp_aligned
++  beq ret_native
+ 
+   and x23, x23, #-0x4
+   add x17, x17, x23 // Resolve entry thunk address.
+@@ -162,6 +178,9 @@ ExitFunctionSuspendResumePoint:
+ ret_sp_aligned:
+   br x17
+ 
++ret_native:
++  ret x17 // Pairs with the 'blr x16'
++
+ ret_sp_misaligned:
+   // In the case of the x64 caller leaving sp only 8-byte aligned, leave the return address on the stack to keep 16-byte
+   // alignment and have the callee return to an x86 ret instruction. FEX can then return to the actual caller keeping
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 276e5d4..dbda97e 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -67,6 +67,7 @@ $end_info$
+ #include <wine/debug.h>
+ 
+ static_assert(offsetof(FEXCore::Core::CpuStateFrame, State.AHReady) == 1203, "Update CPU_STATE_AH_READY in Module.S");
++static_assert(offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp) == 176, "Update CPU_STATE_CALLRET_SP in Module.S");
+ 
+ namespace Exception {
+ class ECSyscallHandler;
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index fbe929d..1c105ba 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -69,7 +69,6 @@ struct TLS {
+     ENTRY_CONTEXT = WOW64_TLS_MAX_NUMBER - 1,
+     CONTROL_WORD = WOW64_TLS_MAX_NUMBER - 2,
+     THREAD_STATE = WOW64_TLS_MAX_NUMBER - 3,
+-    CACHED_CALLRET_SP = WOW64_TLS_MAX_NUMBER - 4,
+   };
+ 
+   _TEB* TEB;
+@@ -98,12 +97,6 @@ struct TLS {
+     return reinterpret_cast<FEXCore::Core::InternalThreadState*&>(TEB->TlsSlots[FEXCore::ToUnderlying(Slot::THREAD_STATE)]);
+   }
+ 
+-  // This is used to work around user callback handling (see Wow64KiUserCallbackDispatcher in wine) unbalancing the
+-  // call-ret stace since user callbacks are returned from using a syscall that we can't really intercept.
+-  uint64_t& CachedCallRetSp() const {
+-    return reinterpret_cast<uint64_t&>(TEB->TlsSlots[FEXCore::ToUnderlying(Slot::CACHED_CALLRET_SP)]);
+-  }
+-
+   CHPE_V2_CPU_AREA_INFO*& CpuArea() const {
+     return reinterpret_cast<__TEB*>(TEB)->ChpeV2CpuAreaInfo;
+   }
+@@ -603,9 +596,12 @@ public:
+     const auto TLS = GetTLS();
+     // Stash the the context pointer on the stack, as Simulate can be called from this syscall handler which would overwrite it
+     CONTEXT* EntryContext = TLS.EntryContext();
++    // User callbacks leave through a syscall, so their calls never return
++    const auto CallRetSp = Frame->State.callret_sp;
+     // Call the syscall handler with unwind information pointing to Simulate as its caller
+     SEHFrameTrampoline1Args(reinterpret_cast<void*>(Frame), reinterpret_cast<void*>(&HandleSyscallImpl), EntryContext->Sp, EntryContext->Pc);
+     TLS.EntryContext() = EntryContext;
++    Frame->State.callret_sp = CallRetSp;
+   }
+ 
+   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
+@@ -944,7 +940,6 @@ __attribute__((naked)) void BTCpuSimulate() {
+ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
+   const auto TLS = GetTLS();
+   TLS.EntryContext() = entry_context;
+-  TLS.CachedCallRetSp() = TLS.ThreadState()->CurrentFrame->State.callret_sp;
+ 
+   ProcessKernelWrites();
+   Context::LockJITContext();

@@ -1,0 +1,120 @@
+# Exceptions for tools/validation/run_all_tests.py. Take a line off when its test runs again.
+
+# Programs with their own arguments. scripts/check/check-driver-tests runs them on a built driver.
+script tools/tests/desktop/test_wlroots_cursor_disable.py
+script tools/tests/desktop/test_wlroots_resize_hold.py
+script tools/tests/graphics/test_kk_depth16_clear.py
+script tools/tests/graphics/test_kk_descriptor_writes.py
+script tools/tests/graphics/test_kk_device_destroy.py
+script tools/tests/graphics/test_kk_emulated_stages.py
+script tools/tests/graphics/test_kk_converter_results.py
+script tools/tests/graphics/test_kk_geometry_points.py
+script tools/tests/graphics/test_kk_geometry_provoking.py
+script tools/tests/graphics/test_kk_image_copies.py
+script tools/tests/graphics/test_kk_index_clamp.py
+script tools/tests/graphics/test_kk_no_attachments.py
+script tools/tests/graphics/test_kk_occlusion_split.py
+script tools/tests/graphics/test_kk_pass_restart.py
+script tools/tests/graphics/test_kk_query_wait.py
+script tools/tests/graphics/test_kk_root_addresses.py
+script tools/tests/graphics/test_kk_same_queue_wait.py
+script tools/tests/graphics/test_kk_shadow_border.py
+script tools/tests/graphics/test_kk_sparse_freed_memory.py
+script tools/tests/graphics/test_kk_sparse_residency.py
+script tools/tests/graphics/test_kk_storage_bounds.py
+script tools/tests/graphics/test_kk_timestamps.py
+script tools/tests/graphics/test_kk_wave_gradients.py
+script tools/tests/graphics/test_neptune_feedback_pool.py
+script tools/tests/graphics/test_tc_failed_map.py
+script tools/tests/msc/test_msc_address_vectors.py
+script tools/tests/msc/test_msc_buffer_pointer_shapes.py
+script tools/tests/msc/test_msc_cache_abi_upgrade.py
+script tools/tests/msc/test_msc_cache_codec.py
+script tools/tests/msc/test_msc_cache_outer.py
+script tools/tests/msc/test_msc_cache_singleflight.py
+script tools/tests/msc/test_msc_capture_launch_cpu.py
+script tools/tests/msc/test_msc_capture_loader_cpu.py
+script tools/tests/msc/test_msc_cube_gradients.py
+script tools/tests/msc/test_msc_device_import_cpu.py
+script tools/tests/msc/test_msc_device_recording_cpu.py
+script tools/tests/msc/test_msc_failure_capture.py
+script tools/tests/msc/test_msc_graphics_cache.py
+script tools/tests/msc/test_msc_lean_upgrade.py
+script tools/tests/msc/test_msc_min_lod.py
+script tools/tests/msc/test_msc_no_converter.py
+script tools/tests/msc/test_msc_persistent_cache.py
+script tools/tests/msc/test_msc_pipeline_cache_export.py
+script tools/tests/msc/test_msc_push_ranges.py
+script tools/tests/msc/test_msc_recent_air.py
+script tools/tests/msc/test_msc_runtime_replay_cpu.py
+script tools/tests/msc/test_msc_sampler_sparse_minlod.py
+script tools/tests/msc/test_msc_sdk.py
+script tools/tests/msc/test_msc_software_reduction.py
+script tools/tests/msc/test_msc_sparse_texel_rebind.py
+script tools/tests/msc/test_msc_transform_feedback.py
+script tools/tests/msc/test_msc_vertex_clamp.py
+script tools/tests/msc/test_msc_vertex_edges.py
+script tools/tests/msc/test_msc_vertex_input.py
+script tools/tests/msc/test_msc_vertex_packed_float.py
+script tools/tests/msc/test_msc_worker_converter_hash.py
+script tools/tests/msc/test_msc_worker_idle.py
+script tools/tests/msc/test_msc_worker_recovery.py
+script tools/tests/msc/test_msc_worker_survival.py
+script tools/tests/msc/test_msc_worker_transport.py
+script tools/tests/msc/test_msc_worker_warm.py
+
+# Run in this image when Docker has it, and otherwise by themselves: MODULE IMAGE # reason.
+container tools.tests.guest.test_steam_launcher portwyn-runtime-arm64:debian-trixie # writes to /opt and /usr/local
+container tools.tests.guest.test_steam_compat_routing portwyn-runtime-arm64:debian-trixie # writes to /opt and /usr/local
+
+# Skipped tests: MODULE COUNTS # reason. 0,45 is none or all, 0-3 any number up to 3.
+skip tools.tests.msc.test_msc_runtime_profile 0,45 # needs the Fossilize and Vulkan-Headers checkouts
+skip tools.tests.guest.test_steam_launcher 1-40 # no container: Docker is off or lacks the image
+skip tools.tests.msc.test_msc_guest_profile 0-10 # needs native test programs and the host replay harness
+skip tools.tests.graphics.test_metal4_persistent_cache 0,2 # needs the Metal Toolchain: xcodebuild -downloadComponent MetalToolchain
+skip tools.tests.build.test_step_inputs 0,2 # needs the script that builds the whole product
+skip tools.tests.guest.test_window_control 0-3 # needs scripts/check/check-guest-container
+skip tools.tests.guest.test_labwc_frame 1 # needs scripts/check/check-guest-container
+skip tools.tests.graphics.test_neptune_present_telemetry 1-2 # timing test; the other needs a patched source tree
+skip tools.tests.graphics.test_venus_present_telemetry 1 # timing test
+skip tools.tests.graphics.test_neptune_nullable_command_size 0-1 # needs the built source tree
+skip tools.tests.guest.test_steam_compat_routing 1 # no container: Docker is off or lacks the image
+skip tools.tests.guest.test_graphics_prefix 0-1 # needs Linux with /proc; CI runs it
+skip tools.tests.guest.test_app_data 0,2 # needs Linux with /proc
+skip tools.tests.guest.test_run_logged 0-1 # needs Linux
+skip tools.tests.graphics.test_zink_fence_wait 0,2 # needs the guest Mesa source
+skip tools.tests.validation.test_run_proton_game 0-2 # needs a built portwyn-render-sandbox
+skip tools.tests.graphics.test_renderer_limits 0-6 # needs the host renderers built with the newest patches
+
+# Need more than the usual time on a busy Mac: MODULE SECONDS # reason.
+slow tools.tests.build.test_build_product 7200 # runs the build script many times
+slow tools.tests.guest.test_desktop_game_profiles 1200 # runs the game launcher about 100 times
+
+# Read a pinned checkout or a component record in .cache.
+needs-cache tools.tests.build.test_prewarm_completion
+needs-cache tools.tests.build.test_runtime_package_seed_name
+needs-cache tools.tests.graphics.test_dxvk_cache_lifetime
+needs-cache tools.tests.graphics.test_dxvk_compute_at_load
+needs-cache tools.tests.graphics.test_kk_timeline_allocation
+needs-cache tools.tests.graphics.test_mvk_compilation_policy
+needs-cache tools.tests.graphics.test_steamac_driver_adoption
+needs-cache tools.tests.graphics.test_venus_context_name
+needs-cache tools.tests.graphics.test_venus_descriptor_decode
+needs-cache tools.tests.graphics.test_venus_failed_pipelines
+needs-cache tools.tests.graphics.test_venus_pipeline_errors
+needs-cache tools.tests.graphics.test_venus_resource_errors
+needs-cache tools.tests.graphics.test_venus_shm_import
+needs-cache tools.tests.graphics.test_venus_upstream_backports
+needs-cache tools.tests.graphics.test_virgl_invalid_import
+needs-cache tools.tests.graphics.test_virgl_shm_import_fd
+needs-cache tools.tests.graphics.test_virgl_socket_framing
+needs-cache tools.tests.graphics.test_vkd3d_cache_flush
+needs-cache tools.tests.graphics.test_zink_import_size
+needs-cache tools.tests.lib.test_ext4_tools
+needs-cache tools.tests.lib.test_ext4_verdict
+needs-cache tools.tests.release.test_github_runtime
+needs-cache tools.tests.validation.test_recover_disk
+needs-cache tools.tests.validation.test_run_proton_game
+
+# Need a built disk, a GPU or a live session.
+rust-ignored 21

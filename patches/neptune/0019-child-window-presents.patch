@@ -1,0 +1,286 @@
+Subject: neptune: present into child windows
+
+Base: osy/virtio-win-mesa 9af316b3d8690c6f8a3026e4e88bd8035362d0b1 after 0018.
+Upstream: osy/virtio-win-mesa main looks at the swapchain's own window only.
+
+Only a top-level window has an X11 window. A swapchain on a child window found
+none and dropped every frame. Use the top-level window's, and present at the
+child's place in it. A menu bar is part of that X11 window too, so a game window
+that has one now draws below it.
+
+diff --git a/src/virtio/neptune/npt_renderer.h b/src/virtio/neptune/npt_renderer.h
+index cf20aaf..616a06c 100644
+--- a/src/virtio/neptune/npt_renderer.h
++++ b/src/virtio/neptune/npt_renderer.h
+@@ -174,6 +174,7 @@ struct npt_renderer_ops {
+    void (*wsi_present)(struct npt_renderer *renderer,
+                        uint64_t session_id,
+                        uint32_t image_index,
++                       int32_t x, int32_t y, /* in the X11 window */
+                        int wait_fence_fd);
+ 
+    void (*wsi_destroy)(struct npt_renderer *renderer,
+@@ -438,11 +439,12 @@ static inline void
+ npt_renderer_wsi_present(struct npt_renderer *renderer,
+                          uint64_t session_id,
+                          uint32_t image_index,
++                         int32_t x, int32_t y,
+                          int wait_fence_fd)
+ {
+    if (renderer->ops.wsi_present) {
+       renderer->ops.wsi_present(renderer, session_id,
+-                                image_index, wait_fence_fd);
++                                image_index, x, y, wait_fence_fd);
+       return;
+    }
+    /* No backend: drop the fence fd so it doesn't leak. */
+diff --git a/src/virtio/neptune/npt_renderer_wine_common.c b/src/virtio/neptune/npt_renderer_wine_common.c
+index 2c1ccb1..f7c0cf7 100644
+--- a/src/virtio/neptune/npt_renderer_wine_common.c
++++ b/src/virtio/neptune/npt_renderer_wine_common.c
+@@ -44,6 +44,37 @@ void npt_wine_unixlib_munmap(void *addr, size_t size)
+    npt_wine_unix_call(npt_unix_munmap, &p);
+ }
+ 
++/* winex11.drv publishes the X11 window of each top-level HWND under this
++ * property (window.c: whole_window_prop).  A child window has none; it is
++ * part of its top-level window's. */
++static uint32_t npt_wine_x11_window(HWND hwnd)
++{
++   static const WCHAR prop[] = L"__wine_x11_whole_window";
++   HANDLE window = GetPropW(hwnd, prop);
++   if (!window)
++      window = GetPropW(GetAncestor(hwnd, GA_ROOT), prop);
++   return (uint32_t)(uintptr_t)window;
++}
++
++/* Where hwnd's client area starts in that X11 window, which begins at the
++ * top-level window's menu bar: the window manager draws the frame. */
++void npt_wine_x11_client_origin(HWND hwnd, int32_t *x, int32_t *y)
++{
++   HWND root = GetAncestor(hwnd, GA_ROOT);
++   POINT origin = { 0, 0 };
++   if (root && root != hwnd)
++      MapWindowPoints(hwnd, root, &origin, 1);
++   if (root && GetMenu(root)) {
++      MENUBARINFO menu;
++      memset(&menu, 0, sizeof(menu));
++      menu.cbSize = sizeof(menu);
++      if (GetMenuBarInfo(root, OBJID_MENU, 0, &menu))
++         origin.y += menu.rcBar.bottom - menu.rcBar.top;
++   }
++   *x = origin.x;
++   *y = origin.y;
++}
++
+ static int unixlib_wsi_init(uint64_t session_id,
+                              uint32_t num_images, const int *fds,
+                             const uint32_t *strides, uint32_t virgl_format,
+@@ -55,16 +86,9 @@ static int unixlib_wsi_init(uint64_t session_id,
+       return -1;
+    }
+ 
+-   /* Wine's winex11.drv publishes the X11 Window XID for every Wine
+-    * HWND under this property (set in winex11 window.c: NtUserSetProp
+-    * with whole_window_prop).  Returns NULL for HWNDs without a backing
+-    * X11 window (composition swapchains, message-only windows, drivers
+-    * other than winex11). */
+-   uint32_t x11_window = 0;
+-   if (hwnd) {
+-      HANDLE prop = GetPropW(hwnd, L"__wine_x11_whole_window");
+-      x11_window = (uint32_t)(uintptr_t)prop;
+-   }
++   /* 0 for composition swapchains, message-only windows and drivers other
++    * than winex11. */
++   const uint32_t x11_window = hwnd ? npt_wine_x11_window(hwnd) : 0;
+    if (!x11_window) {
+       npt_log("unixlib_wsi_init: no X11 window for hwnd %p", (void *)hwnd);
+       return -1;
+@@ -87,12 +111,15 @@ static int unixlib_wsi_init(uint64_t session_id,
+ }
+ 
+ static void unixlib_wsi_present(uint64_t session_id,
+-                                uint32_t image_index, int wait_fence_fd)
++                                uint32_t image_index, int32_t x, int32_t y,
++                                int wait_fence_fd)
+ {
+    struct npt_unix_wsi_present_params p;
+    memset(&p, 0, sizeof(p));
+    p.session_id = session_id;
+    p.image_index = image_index;
++   p.x = x;
++   p.y = y;
+    p.wait_fence_fd = wait_fence_fd;
+    npt_wine_unix_call(npt_unix_wsi_present, &p);
+    /* Close the fd unless xcb took it via SCM_RIGHTS. */
+@@ -138,11 +165,11 @@ wine_wsi_init(struct npt_renderer *r, uint64_t session_id,
+ 
+ static void
+ wine_wsi_present(struct npt_renderer *r, uint64_t session_id,
+-                 uint32_t image_index,
++                 uint32_t image_index, int32_t x, int32_t y,
+                  int wait_fence_fd)
+ {
+    (void)r;
+-   unixlib_wsi_present(session_id, image_index, wait_fence_fd);
++   unixlib_wsi_present(session_id, image_index, x, y, wait_fence_fd);
+ }
+ 
+ static void
+diff --git a/src/virtio/neptune/npt_renderer_wine_common.h b/src/virtio/neptune/npt_renderer_wine_common.h
+index 0ff1c4d..58aabb7 100644
+--- a/src/virtio/neptune/npt_renderer_wine_common.h
++++ b/src/virtio/neptune/npt_renderer_wine_common.h
+@@ -11,6 +11,7 @@
+ 
+ #include <stddef.h>
+ #include <stdint.h>
++#include <windows.h>
+ 
+ #include "nptunix/npt_unixlib.h"
+ 
+@@ -21,6 +22,9 @@ void npt_wine_unixlib_close(int fd);
+ int  npt_wine_unixlib_dup(int fd);
+ void npt_wine_unixlib_munmap(void *addr, size_t size);
+ 
++/* Where hwnd's client area starts in the X11 window it is shown in. */
++void npt_wine_x11_client_origin(HWND hwnd, int32_t *x, int32_t *y);
++
+ /* wait_fence_fd ownership: closed here unless the unixlib reports
+  * wait_fence_consumed=1 (xcb took it via SCM_RIGHTS). */
+ void npt_wine_install_wsi_ops(struct npt_renderer_ops *ops);
+diff --git a/src/virtio/neptune/npt_swapchain_common.c b/src/virtio/neptune/npt_swapchain_common.c
+index 3e89e82..187cde4 100644
+--- a/src/virtio/neptune/npt_swapchain_common.c
++++ b/src/virtio/neptune/npt_swapchain_common.c
+@@ -211,7 +211,7 @@ npt_gsc_wsi_thread(LPVOID arg)
+ 
+       /* Owned by entry now; the backend closes/consumes the fd. */
+       npt_renderer_wsi_present(renderer, c->wsi_session_id,
+-                               entry.image_index,
++                               entry.image_index, entry.x, entry.y,
+                                entry.wait_fence_fd);
+       if (entry.token)
+          npt_event_release_token(dev, entry.token);
+@@ -261,6 +261,8 @@ void
+ npt_gsc_wsi_push(struct npt_guest_swapchain_common *c, uint32_t image_index,
+                  int wait_fence_fd, uint64_t token)
+ {
++   int32_t x, y;
++   npt_wine_x11_client_origin(c->hwnd, &x, &y);
+    mtx_lock(&c->wsi_mutex);
+    /* The latency ring caps in-flight presents below the queue size;
+     * blocking here is defensive (resize transitions). */
+@@ -269,6 +271,8 @@ npt_gsc_wsi_push(struct npt_guest_swapchain_common *c, uint32_t image_index,
+    c->wsi_queue[c->wsi_tail % NPT_SC_WSI_QUEUE_SIZE] =
+       (struct npt_gsc_present_entry){
+          .image_index = image_index,
++         .x = x,
++         .y = y,
+          .wait_fence_fd = wait_fence_fd,
+          .token = token,
+       };
+diff --git a/src/virtio/neptune/npt_swapchain_common.h b/src/virtio/neptune/npt_swapchain_common.h
+index b0c36e9..129d9bd 100644
+--- a/src/virtio/neptune/npt_swapchain_common.h
++++ b/src/virtio/neptune/npt_swapchain_common.h
+@@ -59,6 +59,7 @@
+ 
+ struct npt_gsc_present_entry {
+    uint32_t image_index;
++   int32_t  x, y;            /* client area in the X11 window */
+    int      wait_fence_fd;   /* -1 = unfenced; ownership -> worker */
+    uint64_t token;           /* event token to release after present */
+ };
+diff --git a/src/virtio/neptune/nptunix/npt_unix_wow64.c b/src/virtio/neptune/nptunix/npt_unix_wow64.c
+index fa523b4..5e79b8d 100644
+--- a/src/virtio/neptune/nptunix/npt_unix_wow64.c
++++ b/src/virtio/neptune/nptunix/npt_unix_wow64.c
+@@ -224,6 +224,8 @@ wow64_npt_do_wsi_present(void *args)
+       .result = p32->result,
+       .wait_fence_fd = p32->wait_fence_fd,
+       .wait_fence_consumed = p32->wait_fence_consumed,
++      .x = p32->x,
++      .y = p32->y,
+    };
+    NTSTATUS status = npt_do_wsi_present(&p);
+    if (status)
+diff --git a/src/virtio/neptune/nptunix/npt_unix_wow64.h b/src/virtio/neptune/nptunix/npt_unix_wow64.h
+index 7eeb13c..b8b67ed 100644
+--- a/src/virtio/neptune/nptunix/npt_unix_wow64.h
++++ b/src/virtio/neptune/nptunix/npt_unix_wow64.h
+@@ -74,6 +74,7 @@ struct npt_unix_wsi_present_params32 {
+    int32_t result;
+    int32_t wait_fence_fd;
+    uint32_t wait_fence_consumed;
++   int32_t x, y;
+ };
+ 
+ struct npt_unix_wsi_destroy_params32 {
+@@ -211,7 +212,7 @@ NPT_ASSERT_LAYOUT(npt_unix_mmap_params32, 16, 8);
+ NPT_ASSERT_LAYOUT(npt_unix_munmap_params32, 16, 8);
+ NPT_ASSERT_LAYOUT(npt_unix_wait_fd_params32, 12, 4);
+ NPT_ASSERT_LAYOUT(npt_unix_wsi_init_params32, 64, 8);
+-NPT_ASSERT_LAYOUT(npt_unix_wsi_present_params32, 24, 8);
++NPT_ASSERT_LAYOUT(npt_unix_wsi_present_params32, 32, 8);
+ NPT_ASSERT_LAYOUT(npt_unix_wsi_destroy_params32, 16, 8);
+ NPT_ASSERT_LAYOUT(npt_unix_wsi_drain_params32, 40, 8);
+ NPT_ASSERT_LAYOUT(npt_unix_virtgpu_open_params32, 4, 4);
+diff --git a/src/virtio/neptune/nptunix/npt_unix_wsi.c b/src/virtio/neptune/nptunix/npt_unix_wsi.c
+index 0a4f280..c7ac979 100644
+--- a/src/virtio/neptune/nptunix/npt_unix_wsi.c
++++ b/src/virtio/neptune/nptunix/npt_unix_wsi.c
+@@ -573,6 +573,7 @@ NTSTATUS npt_do_wsi_present(void *args)
+       goto out;
+ 
+    const uint32_t this_serial = ++session->serial;
++   const int16_t x = (int16_t)p->x, y = (int16_t)p->y;
+ 
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+    if (session->dri3_has_explicit_sync &&
+@@ -624,7 +625,7 @@ NTSTATUS npt_do_wsi_present(void *args)
+          xcb_void_cookie_t present_cookie =
+             xcb_present_pixmap_synced_checked(
+                session->conn, session->window, pixmap, this_serial,
+-               0, 0, 0, 0, XCB_NONE, acquire_xid, release_xid,
++               0, 0, x, y, XCB_NONE, acquire_xid, release_xid,
+                point, point,
+                kPresentOptions, 0, 0, 0, 0, NULL);
+          if (!npt_wsi_request_succeeded(session, "PresentPixmapSynced",
+@@ -633,7 +634,7 @@ NTSTATUS npt_do_wsi_present(void *args)
+       } else {
+          xcb_present_pixmap_synced(
+             session->conn, session->window, pixmap, this_serial,
+-            0, 0, 0, 0, XCB_NONE, acquire_xid, release_xid,
++            0, 0, x, y, XCB_NONE, acquire_xid, release_xid,
+             point, point,
+             kPresentOptions, 0, 0, 0, 0, NULL);
+       }
+@@ -668,13 +669,13 @@ NTSTATUS npt_do_wsi_present(void *args)
+    if (this_serial == 1) {
+       xcb_void_cookie_t present_cookie = xcb_present_pixmap_checked(
+          session->conn, session->window, pixmap, this_serial,
+-         0, 0, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
++         0, 0, x, y, XCB_NONE, XCB_NONE, XCB_NONE,
+          kPresentOptions, 0, 0, 0, 0, NULL);
+       if (!npt_wsi_request_succeeded(session, "PresentPixmap", present_cookie))
+          goto out;
+    } else {
+       xcb_present_pixmap(session->conn, session->window, pixmap, this_serial,
+-                         0, 0, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
++                         0, 0, x, y, XCB_NONE, XCB_NONE, XCB_NONE,
+                          kPresentOptions, 0, 0, 0, 0, NULL);
+    }
+    if (xcb_flush(session->conn) <= 0 ||
+diff --git a/src/virtio/neptune/nptunix/npt_unixlib.h b/src/virtio/neptune/nptunix/npt_unixlib.h
+index 27a2ef7..feda2fb 100644
+--- a/src/virtio/neptune/nptunix/npt_unixlib.h
++++ b/src/virtio/neptune/nptunix/npt_unixlib.h
+@@ -87,6 +87,7 @@ struct npt_unix_wsi_present_params {
+    int result;
+    int wait_fence_fd;
+    uint32_t wait_fence_consumed;
++   int32_t x, y;
+ };
+ 
+ /*

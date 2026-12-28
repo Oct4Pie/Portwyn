@@ -1,0 +1,102 @@
+Capture and draw in one render pass.
+
+Beginning and ending a capture splits the render pass, which lost its
+attachments. Later draws with the same pipeline wrote into the buffer after
+the capture ended.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0074.
+Upstream: no report or fix found.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index 37d1b9a..54c02a3 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -222,6 +222,20 @@ static NSUInteger meshPrimitiveCount(VkPrimitiveTopology topology, NSUInteger co
+ 
+ #if MVK_XCODE_14
+ static void bindGeometryTransformFeedback(MVKCommandEncoder* cmdEncoder) {
++	if (!cmdEncoder->getGraphicsPipeline()->hasTransformFeedback()) { return; }
++	if (!cmdEncoder->_transformFeedbackEnabled) {
++		// The mesh function captures on every draw. A capacity of 0 keeps it from writing.
++		const uint32_t noCapture[4] = {};
++		auto* allocation = cmdEncoder->copyToTempMTLBufferAllocation(noCapture, sizeof(noCapture));
++		for (uint32_t index : { cmdEncoder->_transformFeedbackBufferIndex, cmdEncoder->_transformFeedbackCounterBufferIndex,
++								cmdEncoder->_transformFeedbackCapacityBufferIndex, cmdEncoder->_transformFeedbackBaseBufferIndex }) {
++			MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder, allocation->_mtlBuffer, allocation->_offset, index);
++		}
++		[cmdEncoder->_mtlRenderEncoder useResource: allocation->_mtlBuffer
++											 usage: MTLResourceUsageRead | MTLResourceUsageWrite
++											stages: MTLRenderStageMesh];
++		return;
++	}
+ 	if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
+ 		const auto& xfb = cmdEncoder->_transformFeedbackBinding;
+ 		MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+index 5bf3ede..8400614 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+@@ -644,6 +644,7 @@ void MVKCmdBeginTransformFeedback::encode(MVKCommandEncoder* cmdEncoder) {
+ 	counterBinding.size = sizeof(uint32_t);
+ 	if (_counterBuffers.size() && _counterBuffers[0]) {
+ 		MVKBuffer* source = _counterBuffers[0];
++		cmdEncoder->encodeStoreActions(true);
+ 		id<MTLBlitCommandEncoder> mtlBlitEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseCopyBuffer);
+ 		[mtlBlitEnc copyFromBuffer: source->getMTLBuffer()
+ 					  sourceOffset: source->getMTLBufferOffset() + _counterBufferOffsets[0]
+@@ -698,6 +699,7 @@ void MVKCmdEndTransformFeedback::encode(MVKCommandEncoder* cmdEncoder) {
+ 	if (_counterBuffers.size() && _counterBuffers[0] && cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) {
+ 		const auto& counter = cmdEncoder->_transformFeedbackCounterBinding;
+ 		MVKBuffer* destination = _counterBuffers[0];
++		cmdEncoder->encodeStoreActions(true);
+ 		id<MTLBlitCommandEncoder> mtlBlitEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseCopyBuffer);
+ 		[mtlBlitEnc copyFromBuffer: counter.mtlBuffer
+ 					  sourceOffset: counter.offset
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index 935ccfc..261aa50 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -265,6 +265,9 @@ public:
+     /** Returns whether this pipeline has geometry shaders. */
+     bool isGeometryPipeline() { return _isGeometryPipeline; }
+ 
++	/** Returns whether the geometry shader writes transform feedback buffers. */
++	bool hasTransformFeedback() const { return _hasTransformFeedback; }
++
+ 	/** Returns the MTLComputePipelineState object for the vertex stage of a tessellated draw with no indices. */
+ 	id<MTLComputePipelineState> getTessVertexStageState() { return _mtlTessVertexStageState; }
+ 
+@@ -445,6 +448,7 @@ protected:
+ 	bool _ownsFragmentModule = false;
+ 
+ 	uint8_t _primitiveTopologyClass;
++	bool _hasTransformFeedback = false;
+ 	bool _isRasterizing = false;
+ 	bool _isRasterizingColor = false;
+ 	bool _isTessellationPipeline = false;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 6402ac1..3a50636 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -772,6 +772,13 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 	return false;
+ }
+ 
++static bool declaresTransformFeedback(const std::vector<uint32_t>& spirv) {
++	for (size_t i = 5; i + 2 < spirv.size() && (spirv[i] >> 16); i += spirv[i] >> 16) {
++		if ((spirv[i] & 0xffff) == spv::OpExecutionMode && spirv[i + 2] == spv::ExecutionModeXfb) { return true; }
++	}
++	return false;
++}
++
+ static MTLPrimitiveTopologyClass getGeometryOutputTopologyClass(const std::vector<uint32_t>& spirv) {
+ 	for (size_t i = 5; i + 2 < spirv.size() && (spirv[i] >> 16); i += spirv[i] >> 16) {
+ 		if ((spirv[i] & 0xffff) != spv::OpExecutionMode) { continue; }
+@@ -897,6 +904,7 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
+ 	// What reaches the rasterizer is the geometry shader's output, not the input assembly's topology.
+ 	if (_isGeometryPipeline && _geometryModule) {
+ 		_primitiveTopologyClass = getGeometryOutputTopologyClass(_geometryModule->getSPIRV());
++		_hasTransformFeedback = declaresTransformFeedback(_geometryModule->getSPIRV());
+ 	}
+ 
+ 	warnIfUnsupportedRobustnessEnabled(this, pVertexSS);

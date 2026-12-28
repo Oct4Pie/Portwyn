@@ -1,0 +1,455 @@
+Subject: venus: backport nine fixes from Mesa 26.3
+
+Base: Mesa 26.2.4 7b5c29eef7a7508d368153b5cc187ac9f73e5f7b after 0040.
+Upstream (Yiwei Zhang), merge requests !45503, !45577, !45600 and !45788:
+  4eac957b venus: image format and reqs cache to hash sType of pNext chain
+  db257917 venus: fill image mem reqs with cache locked
+  d6d112e1 venus: amend a missing state in async set alloc
+  6a7df676 venus: push set template shall grab a ref on the desc set
+  ae9e17fc venus: terminate pNext properly in vn_fix_command_buffer_begin_info
+  5c607aaf venus: always chain dedicated reqs for buffer cache init
+  77a3e365 venus: respect descriptor template entry stride for accel struct
+  01b2e007 venus: properly fail mutable descriptor alloc
+  393bf0d1 venus: descriptor size cache to only query supported types
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45600
+
+4eac957b and ae9e17fc are adapted to the older vk_foreach_struct_const.
+
+diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
+index 86c08787eee6..80f4a0b14db9 100644
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -540,10 +540,17 @@ vn_GetDeviceBufferMemoryRequirements(
+    }
+ 
+    /* Make the host call if not found in cache or not cacheable */
+-   vn_call_vkGetDeviceBufferMemoryRequirements(dev->primary_ring, device,
+-                                               pInfo, pMemoryRequirements);
++   if (entry) {
++      reqs.memory.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
++      reqs.memory.pNext = &reqs.dedicated;
++      reqs.dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
++      vn_call_vkGetDeviceBufferMemoryRequirements(dev->primary_ring, device,
++                                                  pInfo, &reqs.memory);
+ 
+-   /* If cacheable, store mem requirements from the host call */
+-   if (entry)
+-      vn_buffer_reqs_cache_entry_init(cache, entry, pMemoryRequirements);
++      vn_buffer_reqs_cache_entry_init(cache, entry, &reqs.memory);
++      vn_copy_cached_memory_requirements(&reqs, pMemoryRequirements);
++   } else {
++      vn_call_vkGetDeviceBufferMemoryRequirements(dev->primary_ring, device,
++                                                  pInfo, pMemoryRequirements);
++   }
+ }
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index 46625ccf5353..7960fef1e9fe 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1012,8 +1012,7 @@ vn_fix_command_buffer_begin_info(struct vn_command_buffer *cmd,
+     * VkCommandBufferBeginInfo::flags, parameters of this structure are
+     * ignored.
+     */
+-   VkBaseOutStructure *head = NULL;
+-   VkBaseOutStructure *tail = NULL;
++   VkBaseOutStructure *cur = (VkBaseOutStructure *)&local->inheritance;
+    vk_foreach_struct_const(src, local->inheritance.pNext) {
+       void *pnext = NULL;
+       switch (src->sType) {
+@@ -1039,15 +1038,11 @@ vn_fix_command_buffer_begin_info(struct vn_command_buffer *cmd,
+       }
+ 
+       if (pnext) {
+-         if (!head)
+-            head = pnext;
+-         else
+-            tail->pNext = pnext;
+-
+-         tail = pnext;
++         cur->pNext = pnext;
++         cur = pnext;
+       }
+    }
+-   local->inheritance.pNext = head;
++   cur->pNext = NULL;
+ 
+    return &local->begin;
+ }
+@@ -2337,6 +2332,8 @@ vn_CmdPushDescriptorSetWithTemplate(
+                templ->iub_count);
+    STACK_ARRAY(VkWriteDescriptorSetAccelerationStructureKHR, accels,
+                templ->accel_count);
++   STACK_ARRAY(VkAccelerationStructureKHR, accel_handles,
++               templ->accel_handle_count);
+    struct vn_descriptor_set_update update = {
+       .writes = writes,
+       .img_infos = img_infos,
+@@ -2344,6 +2341,7 @@ vn_CmdPushDescriptorSetWithTemplate(
+       .bview_handles = bview_handles,
+       .iubs = iubs,
+       .accels = accels,
++      .accel_handles = accel_handles,
+    };
+    vn_descriptor_set_fill_update_with_template(templ, VK_NULL_HANDLE, pData,
+                                                &update);
+@@ -2358,6 +2356,7 @@ vn_CmdPushDescriptorSetWithTemplate(
+    STACK_ARRAY_FINISH(bview_handles);
+    STACK_ARRAY_FINISH(iubs);
+    STACK_ARRAY_FINISH(accels);
++   STACK_ARRAY_FINISH(accel_handles);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2377,6 +2376,8 @@ vn_CmdPushDescriptorSetWithTemplate2(VkCommandBuffer commandBuffer,
+                templ->iub_count);
+    STACK_ARRAY(VkWriteDescriptorSetAccelerationStructureKHR, accels,
+                templ->accel_count);
++   STACK_ARRAY(VkAccelerationStructureKHR, accel_handles,
++               templ->accel_handle_count);
+    struct vn_descriptor_set_update update = {
+       .writes = writes,
+       .img_infos = img_infos,
+@@ -2384,6 +2385,7 @@ vn_CmdPushDescriptorSetWithTemplate2(VkCommandBuffer commandBuffer,
+       .bview_handles = bview_handles,
+       .iubs = iubs,
+       .accels = accels,
++      .accel_handles = accel_handles,
+    };
+    vn_descriptor_set_fill_update_with_template(
+       templ, VK_NULL_HANDLE, pPushDescriptorSetWithTemplateInfo->pData,
+@@ -2431,6 +2433,7 @@ vn_CmdPushDescriptorSetWithTemplate2(VkCommandBuffer commandBuffer,
+    STACK_ARRAY_FINISH(bview_handles);
+    STACK_ARRAY_FINISH(iubs);
+    STACK_ARRAY_FINISH(accels);
++   STACK_ARRAY_FINISH(accel_handles);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/virtio/vulkan/vn_descriptor_set.c b/src/virtio/vulkan/vn_descriptor_set.c
+index a44edb7b5e9b..1c0a20964f4c 100644
+--- a/src/virtio/vulkan/vn_descriptor_set.c
++++ b/src/virtio/vulkan/vn_descriptor_set.c
+@@ -242,6 +242,13 @@ vn_DestroyDescriptorSetLayout(VkDevice device,
+ 
+ /* descriptor pool commands */
+ 
++static inline bool
++is_any_same_alloc_state(enum vn_async_set_alloc_state s)
++{
++   return s == VN_ASYNC_SET_ALLOC_SAME_ALLOC_BEFORE_FREE ||
++          s == VN_ASYNC_SET_ALLOC_SAME_ALLOC;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_CreateDescriptorPool(VkDevice device,
+                         const VkDescriptorPoolCreateInfo *pCreateInfo,
+@@ -299,7 +306,7 @@ vn_CreateDescriptorPool(VkDevice device,
+    pool->initial_state = pool->current_state =
+       VN_PERF(NO_ASYNC_SET_ALLOC) ? VN_ASYNC_SET_ALLOC_NONE
+       : pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT
+-         ? VN_ASYNC_SET_ALLOC_SAME_ALLOC
++         ? VN_ASYNC_SET_ALLOC_SAME_ALLOC_BEFORE_FREE
+          : VN_ASYNC_SET_ALLOC_ALWAYS;
+ 
+    pool->last_layout = VK_NULL_HANDLE;
+@@ -396,7 +403,7 @@ vn_DestroyDescriptorPool(VkDevice device,
+       vn_descriptor_set_destroy(dev, set, alloc);
+ 
+    if (pool->last_layout != VK_NULL_HANDLE) {
+-      assert(pool->current_state == VN_ASYNC_SET_ALLOC_SAME_ALLOC);
++      assert(is_any_same_alloc_state(pool->current_state));
+       vn_descriptor_set_layout_unref(dev, pool->last_layout);
+    }
+ 
+@@ -421,7 +428,7 @@ vn_get_mutable_state(const struct vn_descriptor_pool *pool,
+       if (BITSET_EQUAL(shared_types, binding->mutable_descriptor_types))
+          return mutable_state;
+    }
+-   UNREACHABLE("bad mutable descriptor binding");
++   return NULL;
+ }
+ 
+ static inline void
+@@ -477,8 +484,8 @@ vn_descriptor_pool_alloc_descriptors(
+           */
+          struct vn_descriptor_pool_state_mutable *mutable_state =
+             vn_get_mutable_state(pool, binding);
+-         assert(mutable_state);
+-         if (mutable_state->used + count > mutable_state->max)
++         if (!mutable_state ||
++             mutable_state->used + count > mutable_state->max)
+             goto restore;
+ 
+          mutable_state->used += count;
+@@ -566,7 +573,7 @@ vn_ResetDescriptorPool(VkDevice device,
+       vn_descriptor_set_destroy(dev, set, alloc);
+ 
+    if (pool->last_layout != VK_NULL_HANDLE) {
+-      assert(pool->current_state == VN_ASYNC_SET_ALLOC_SAME_ALLOC);
++      assert(is_any_same_alloc_state(pool->current_state));
+       vn_descriptor_set_layout_unref(dev, pool->last_layout);
+       pool->last_layout = VK_NULL_HANDLE;
+    }
+@@ -610,7 +617,7 @@ vn_AllocateDescriptorSets(VkDevice device,
+          vn_descriptor_set_layout_from_handle(pAllocateInfo->pSetLayouts[i]);
+       bool same_alloc = true;
+ 
+-      if (pool->current_state == VN_ASYNC_SET_ALLOC_SAME_ALLOC) {
++      if (is_any_same_alloc_state(pool->current_state)) {
+          if (pool->last_layout == VK_NULL_HANDLE)
+             pool->last_layout = vn_descriptor_set_layout_ref(dev, layout);
+ 
+@@ -639,15 +646,18 @@ vn_AllocateDescriptorSets(VkDevice device,
+           * considered to be the same alloc for simplicity, though we could
+           * also track the last_binding_descriptor_count used.
+           */
+-         if (pool->current_state == VN_ASYNC_SET_ALLOC_SAME_ALLOC)
++         if (is_any_same_alloc_state(pool->current_state))
+             same_alloc = false;
+       }
+ 
+       if (!same_alloc) {
+-         assert(pool->current_state == VN_ASYNC_SET_ALLOC_SAME_ALLOC &&
++         assert(is_any_same_alloc_state(pool->current_state) &&
+                 pool->last_layout != VK_NULL_HANDLE);
+ 
+-         pool->current_state = VN_ASYNC_SET_ALLOC_BEFORE_FREE;
++         pool->current_state =
++            pool->current_state == VN_ASYNC_SET_ALLOC_SAME_ALLOC_BEFORE_FREE
++               ? VN_ASYNC_SET_ALLOC_BEFORE_FREE
++               : VN_ASYNC_SET_ALLOC_NONE;
+          vn_descriptor_set_layout_unref(dev, pool->last_layout);
+          pool->last_layout = VK_NULL_HANDLE;
+       }
+@@ -752,7 +762,8 @@ vn_FreeDescriptorSets(VkDevice device,
+       if (!set)
+          continue;
+ 
+-      if (pool->current_state == VN_ASYNC_SET_ALLOC_SAME_ALLOC) {
++      if (is_any_same_alloc_state(pool->current_state)) {
++         pool->current_state = VN_ASYNC_SET_ALLOC_SAME_ALLOC;
+          vn_descriptor_pool_free_descriptors(
+             pool, set->layout, set->last_binding_descriptor_count);
+       } else if (pool->current_state == VN_ASYNC_SET_ALLOC_BEFORE_FREE) {
+@@ -978,6 +989,7 @@ vn_descriptor_update_template_init(
+          break;
+       case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+          templ->accel_count += 1;
++         templ->accel_handle_count += entry->descriptorCount;
+          break;
+       case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+          break;
+@@ -1016,7 +1028,8 @@ vn_CreateDescriptorUpdateTemplate(
+       struct vn_pipeline_layout *pipeline_layout =
+          vn_pipeline_layout_from_handle(pCreateInfo->pipelineLayout);
+       templ->push.pipeline_bind_point = pCreateInfo->pipelineBindPoint;
+-      templ->push.set_layout = pipeline_layout->push_descriptor_set_layout;
++      templ->push.set_layout = vn_descriptor_set_layout_ref(
++         dev, pipeline_layout->push_descriptor_set_layout);
+    }
+ 
+    vn_descriptor_update_template_init(templ, pCreateInfo);
+@@ -1044,6 +1057,9 @@ vn_DestroyDescriptorUpdateTemplate(
+    if (!templ)
+       return;
+ 
++   if (templ->push.set_layout)
++      vn_descriptor_set_layout_unref(dev, templ->push.set_layout);
++
+    /* no host object */
+    vn_object_base_fini(&templ->base);
+    vk_free(alloc, templ);
+@@ -1067,6 +1083,7 @@ vn_descriptor_set_fill_update_with_template(
+    uint32_t bview_offset = 0;
+    uint32_t iub_offset = 0;
+    uint32_t accel_offset = 0;
++   uint32_t accel_handle_offset = 0;
+ 
+    for (uint32_t i = 0; i < templ->entry_count; i++) {
+       const VkDescriptorUpdateTemplateEntry *entry = &templ->entries[i];
+@@ -1079,6 +1096,7 @@ vn_descriptor_set_fill_update_with_template(
+       VkBufferView *bview_handles = NULL;
+       VkWriteDescriptorSetInlineUniformBlock *iub = NULL;
+       VkWriteDescriptorSetAccelerationStructureKHR *accel = NULL;
++      VkAccelerationStructureKHR *accel_handles = NULL;
+ 
+       switch (entry->descriptorType) {
+       case VK_DESCRIPTOR_TYPE_SAMPLER:
+@@ -1136,15 +1154,20 @@ vn_descriptor_set_fill_update_with_template(
+          break;
+       case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+          accel = &update->accels[accel_offset];
++         accel_handles = &update->accel_handles[accel_handle_offset];
++         for (uint32_t j = 0; j < entry->descriptorCount; j++) {
++            accel_handles[j] = *(const VkAccelerationStructureKHR *)ptr;
++            ptr += entry->stride;
++         }
+          *accel = (VkWriteDescriptorSetAccelerationStructureKHR){
+             .sType =
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+             .accelerationStructureCount = entry->descriptorCount,
+-            .pAccelerationStructures =
+-               (const VkAccelerationStructureKHR *)ptr,
++            .pAccelerationStructures = accel_handles,
+          };
+          pnext = accel;
+          accel_offset++;
++         accel_handle_offset += entry->descriptorCount;
+          break;
+       case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+          break;
+@@ -1186,6 +1209,8 @@ vn_UpdateDescriptorSetWithTemplate(
+                templ->iub_count);
+    STACK_ARRAY(VkWriteDescriptorSetAccelerationStructureKHR, accels,
+                templ->accel_count);
++   STACK_ARRAY(VkAccelerationStructureKHR, accel_handles,
++               templ->accel_handle_count);
+    struct vn_descriptor_set_update update = {
+       .writes = writes,
+       .img_infos = img_infos,
+@@ -1193,6 +1218,7 @@ vn_UpdateDescriptorSetWithTemplate(
+       .bview_handles = bview_handles,
+       .iubs = iubs,
+       .accels = accels,
++      .accel_handles = accel_handles,
+    };
+    vn_descriptor_set_fill_update_with_template(templ, descriptorSet, pData,
+                                                &update);
+@@ -1206,4 +1232,5 @@ vn_UpdateDescriptorSetWithTemplate(
+    STACK_ARRAY_FINISH(bview_handles);
+    STACK_ARRAY_FINISH(iubs);
+    STACK_ARRAY_FINISH(accels);
++   STACK_ARRAY_FINISH(accel_handles);
+ }
+diff --git a/src/virtio/vulkan/vn_descriptor_set.h b/src/virtio/vulkan/vn_descriptor_set.h
+index d692473ac166..b4ed70715df6 100644
+--- a/src/virtio/vulkan/vn_descriptor_set.h
++++ b/src/virtio/vulkan/vn_descriptor_set.h
+@@ -58,11 +58,17 @@ enum vn_async_set_alloc_state {
+     * freeing up any descriptor set and that will change the state to NONE.
+     */
+    VN_ASYNC_SET_ALLOC_BEFORE_FREE,
+-   /* Can still do async set alloc, and the sets allocated are with the same
+-    * number of descriptors and types. Allocating a set with different number
+-    * of descriptors or types will change the state to BEFORE_FREE.
++   /* Can still do async set alloc with the same layout, but the pool might
++    * have become fragmented already. Requesting to allocate a different set
++    * will change the state to NONE before making the allocation.
+     */
+    VN_ASYNC_SET_ALLOC_SAME_ALLOC,
++   /* Can still do async set alloc, and the sets allocated are with the same
++    * number of descriptors and types without any sets freed yet.
++    * - Allocating a different set will change the state to BEFORE_FREE.
++    * - Freeing a set will change the state to SAME_ALLOC.
++    */
++   VN_ASYNC_SET_ALLOC_SAME_ALLOC_BEFORE_FREE,
+    /* Will always do async set alloc, since the pool is not created with
+     * VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT.
+     */
+@@ -118,6 +124,7 @@ struct vn_descriptor_update_template {
+    uint32_t bview_count;
+    uint32_t iub_count;
+    uint32_t accel_count;
++   uint32_t accel_handle_count;
+    VkDescriptorUpdateTemplateEntry entries[];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_descriptor_update_template,
+@@ -138,6 +145,7 @@ struct vn_descriptor_set_update {
+    VkBufferView *bview_handles;
+    VkWriteDescriptorSetInlineUniformBlock *iubs;
+    VkWriteDescriptorSetAccelerationStructureKHR *accels;
++   VkAccelerationStructureKHR *accel_handles;
+ };
+ 
+ uint32_t
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+index 3b484ec87cb4..cb8498ee93a4 100644
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -101,6 +101,7 @@ vn_image_get_image_reqs_key(struct vn_device *dev,
+ 
+    /* Hash relevant fields in the pNext chain */
+    vk_foreach_struct_const(src, create_info->pNext) {
++      _mesa_blake3_update(&blake3_ctx, &src->sType, sizeof(src->sType));
+       switch (src->sType) {
+       case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: {
+          struct VkExternalMemoryImageCreateInfo *ext_mem =
+@@ -247,29 +248,32 @@ vn_image_init_reqs_from_cache(struct vn_device *dev,
+    return !!hash_entry;
+ }
+ 
+-static struct vn_image_memory_requirements *
+-vn_image_get_reqs_from_cache(struct vn_device *dev,
+-                             uint8_t *key,
+-                             uint32_t plane)
++static bool
++vn_image_fill_reqs_from_cache(struct vn_device *dev,
++                              uint8_t *key,
++                              uint32_t plane,
++                              VkMemoryRequirements2 *out_reqs)
+ {
+-   struct vn_image_memory_requirements *requirements = NULL;
+    struct vn_image_reqs_cache *cache = &dev->image_reqs_cache;
++   bool cache_hit;
+ 
+    assert(cache->ht);
+ 
+    simple_mtx_lock(&cache->mutex);
+    struct hash_entry *hash_entry = _mesa_hash_table_search(cache->ht, key);
+    if (hash_entry) {
++      cache_hit = true;
+       struct vn_image_reqs_cache_entry *cache_entry = hash_entry->data;
+-      requirements = &cache_entry->requirements[plane];
++      vn_image_fill_reqs(&cache_entry->requirements[plane], out_reqs);
+       list_move_to(&cache_entry->head, &dev->image_reqs_cache.lru);
+       p_atomic_inc(&cache->debug.cache_hit_count);
+    } else {
++      cache_hit = false;
+       p_atomic_inc(&cache->debug.cache_miss_count);
+    }
+    simple_mtx_unlock(&cache->mutex);
+ 
+-   return requirements;
++   return cache_hit;
+ }
+ 
+ static void
+@@ -1008,12 +1012,8 @@ vn_GetDeviceImageMemoryRequirements(
+       if (pInfo->pCreateInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT)
+          plane = vn_image_get_plane(pInfo->planeAspect);
+ 
+-      const struct vn_image_memory_requirements *cached_reqs =
+-         vn_image_get_reqs_from_cache(dev, key, plane);
+-      if (cached_reqs) {
+-         vn_image_fill_reqs(cached_reqs, pMemoryRequirements);
++      if (vn_image_fill_reqs_from_cache(dev, key, plane, pMemoryRequirements))
+          return;
+-      }
+ 
+       const uint32_t plane_count =
+          vn_image_get_plane_count(pInfo->pCreateInfo);
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index 37f087419a79..29ebb3399a8e 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -2368,6 +2368,7 @@ vn_image_get_image_format_key(
+     */
+    if (format_info->pNext) {
+       vk_foreach_struct_const(src, format_info->pNext) {
++         _mesa_blake3_update(&blake3_ctx, &src->sType, sizeof(src->sType));
+          switch (src->sType) {
+          case VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT: {
+             VkImageCompressionControlEXT *compression_control =
+@@ -3076,6 +3077,12 @@ vn_GetPhysicalDeviceDescriptorSizeEXT(VkPhysicalDevice physicalDevice,
+          struct vn_ring *ring = physical_dev->instance->ring.ring;
+ 
+          for (uint32_t i = 0; i < ARRAY_SIZE(vn_descriptor_heap_types); i++) {
++            if (vn_descriptor_heap_types[i] ==
++                   VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR &&
++                !physical_dev->base.vk.supported_extensions
++                    .KHR_acceleration_structure)
++               continue;
++
+             const enum vn_descriptor_type type =
+                vn_descriptor_type(vn_descriptor_heap_types[i]);
+             physical_dev->descriptor_sizes[type] =

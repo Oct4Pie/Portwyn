@@ -1,0 +1,142 @@
+Subject: vkr, proxy: backport resource lifetime fixes
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0074.
+Upstream: 50282235 (!1702), a38f337b and 6f7a604d (!1734), 41dbae68 (!1744)
+and 9dd17211 (!1742), all merged.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1702
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1734
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1744
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1742
+
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index c3b54021b6f6..6df2e5990406 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -369,6 +369,17 @@ proxy_context_retire_fences(struct virgl_context *base)
+    proxy_context_retire_fences_internal(ctx);
+ }
+ 
++static void
++proxy_context_destroy_resource(struct proxy_context *ctx, uint32_t res_id)
++{
++   const struct render_context_op_destroy_resource_request req = {
++      .header.op = RENDER_CONTEXT_OP_DESTROY_RESOURCE,
++      .res_id = res_id,
++   };
++   if (!proxy_socket_send_request(&ctx->socket, &req, sizeof(req)))
++      proxy_log("failed to destroy res %d", res_id);
++}
++
+ static int
+ proxy_context_get_fencing_fd(struct virgl_context *base)
+ {
+@@ -530,6 +541,7 @@ proxy_context_get_blob(struct virgl_context *base,
+    if (!reply_fd_valid) {
+       proxy_log("invalid fd type %d for blob %" PRIu64, reply.fd_type, blob_id);
+       close(reply_fd);
++      proxy_context_destroy_resource(ctx, res_id);
+       return -1;
+    }
+ 
+@@ -569,13 +581,7 @@ proxy_context_detach_resource(struct virgl_context *base, struct virgl_resource
+    if (!proxy_context_resource_find(ctx, res_id))
+       return;
+ 
+-   const struct render_context_op_destroy_resource_request req = {
+-      .header.op = RENDER_CONTEXT_OP_DESTROY_RESOURCE,
+-      .res_id = res_id,
+-   };
+-   if (!proxy_socket_send_request(&ctx->socket, &req, sizeof(req)))
+-      proxy_log("failed to detach res %d", res_id);
+-
++   proxy_context_destroy_resource(ctx, res_id);
+    proxy_context_resource_remove(ctx, res_id);
+ }
+ 
+@@ -631,13 +637,13 @@ proxy_context_attach_resource(struct virgl_context *base, struct virgl_resource
+       .fd_type = res_fd_type,
+       .size = res_size,
+    };
+-   if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &res_fd, 1))
++   if (proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &res_fd, 1))
++      proxy_context_resource_add(ctx, res_id);
++   else
+       proxy_log("failed to attach res %d", res_id);
+ 
+    if (res_fd >= 0 && close_res_fd)
+       close(res_fd);
+-
+-   proxy_context_resource_add(ctx, res_id);
+ }
+ 
+ static void
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 13ada42d90f4..13db56b62766 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -608,13 +608,13 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
+          vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
+    }
+ 
+-   mtx_destroy(&dev->object_mutex);
+-
+    if (!list_is_empty(&dev->objects)) {
+       list_for_each_entry_safe (struct vkr_object, obj, &dev->objects, track_head)
+          vkr_device_object_destroy(ctx, dev, obj);
+    }
+ 
++   mtx_destroy(&dev->object_mutex);
++
+    list_for_each_entry_safe (struct vkr_queue, queue, &dev->queues, base.track_head)
+       vkr_queue_destroy(ctx, queue);
+ 
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index bd90827c7847..486b317eb339 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -45,13 +45,8 @@ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+       if (!sync)
+          return NULL;
+ 
+-      const VkExportFenceCreateInfo export_info = {
+-         .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
+-         .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+-      };
+       const struct VkFenceCreateInfo create_info = {
+          .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+-         .pNext = dev->physical_device->KHR_external_fence_fd ? &export_info : NULL,
+       };
+       VkResult result =
+          vk->CreateFence(dev->base.handle.device, &create_info, NULL, &sync->fence);
+diff --git a/src/virgl_resource.c b/src/virgl_resource.c
+index 20555279a779..2f0f04269e19 100644
+--- a/src/virgl_resource.c
++++ b/src/virgl_resource.c
+@@ -144,10 +144,8 @@ virgl_resource_create_from_fd(uint32_t res_id,
+    assert(fd_type != VIRGL_RESOURCE_FD_INVALID  && fd >= 0);
+ 
+    res = virgl_resource_create(res_id);
+-   if (!res) {
+-      close(fd);
++   if (!res)
+       return NULL;
+-   }
+ 
+    res->fd_type = fd_type;
+    /* take ownership */
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index 5490cffe809a..1a2415e72078 100644
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1270,8 +1270,10 @@ int virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_cre
+                                           args->num_iovs,
+                                           &blob.vulkan_info,
+                                           blob.export_format);
+-      if (!res)
++      if (!res) {
++         close(blob.u.fd);
+          return -ENOMEM;
++      }
+    } else {
+       res = virgl_resource_create_from_pipe(args->res_handle,
+                                             blob.u.pipe_resource,

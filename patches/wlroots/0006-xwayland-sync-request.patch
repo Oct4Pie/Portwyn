@@ -1,0 +1,371 @@
+From: Portwyn contributors
+Subject: [LOCAL] xwayland: support _NET_WM_SYNC_REQUEST
+Base: wlroots 0.20.3 with patches 0001-0005
+Upstream: none. wlroots #3361 (open, no MR) and labwc #808 (open) ask
+for it; no merged or open wlroots MR as of 2026-12-12.
+https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/3361
+https://github.com/labwc/labwc/issues/808
+
+On a resize, send the client a sync request and hold the window's
+Xwayland commits (_XWAYLAND_ALLOW_COMMITS) until its counter reaches the
+requested value, or for at most 200 ms. labwc applies new geometry on the
+first commit at the new size, so maximize and resize show a drawn frame
+instead of an undrawn one. Clients without the protocol are unchanged.
+Port of tools/wlroots-xwayland-sync-request.patch (wlroots 0.19.0); the
+code is the same, only the xcb-sync meson entry and the property list
+context differ in 0.20.
+
+diff --git a/include/wlr/xwayland/xwayland.h b/include/wlr/xwayland/xwayland.h
+index 6e0a2b9..b7b208f 100644
+--- a/include/wlr/xwayland/xwayland.h
++++ b/include/wlr/xwayland/xwayland.h
+@@ -180,6 +180,13 @@ struct wlr_xwayland_surface {
+ 	bool pinging;
+ 	struct wl_event_source *ping_timer;
+ 
++	// _NET_WM_SYNC_REQUEST: commits are held from a resize until the
++	// client's counter reaches sync_value or sync_timer fires.
++	uint32_t sync_counter, sync_alarm;
++	uint64_t sync_value;
++	bool sync_pending;
++	struct wl_event_source *sync_timer;
++
+ 	// _NET_WM_STATE
+ 	bool modal;
+ 	bool fullscreen;
+diff --git a/include/xwayland/xwm.h b/include/xwayland/xwm.h
+index 302518d..c10d395 100644
+--- a/include/xwayland/xwm.h
++++ b/include/xwayland/xwm.h
+@@ -57,6 +57,9 @@ enum atom_name {
+ 	NET_WM_STATE_BELOW,
+ 	NET_WM_STATE_DEMANDS_ATTENTION,
+ 	NET_WM_PING,
++	NET_WM_SYNC_REQUEST,
++	NET_WM_SYNC_REQUEST_COUNTER,
++	XWAYLAND_ALLOW_COMMITS,
+ 	WM_CHANGE_STATE,
+ 	WM_STATE,
+ 	CLIPBOARD,
+@@ -142,6 +145,7 @@ struct wlr_xwm {
+ 
+ 	const xcb_query_extension_reply_t *xfixes;
+ 	const xcb_query_extension_reply_t *xres;
++	const xcb_query_extension_reply_t *sync;
+ 	uint32_t xfixes_major_version;
+ #if HAVE_XCB_ERRORS
+ 	xcb_errors_context_t *errors_context;
+diff --git a/xwayland/meson.build b/xwayland/meson.build
+index 3d29dc6..5b8b207 100644
+--- a/xwayland/meson.build
++++ b/xwayland/meson.build
+@@ -6,6 +6,7 @@ xwayland_required = {
+ 	'xcb-icccm': [],
+ 	'xcb-render': [],
+ 	'xcb-res': [],
++	'xcb-sync': [],
+ 	'xcb-xfixes': '>=1.15',
+ }
+ xwayland_optional = {
+diff --git a/xwayland/xwm.c b/xwayland/xwm.c
+index bf0c748..b93b5f8 100644
+--- a/xwayland/xwm.c
++++ b/xwayland/xwm.c
+@@ -15,6 +15,7 @@
+ #include <xcb/composite.h>
+ #include <xcb/render.h>
+ #include <xcb/res.h>
++#include <xcb/sync.h>
+ #include <xcb/xfixes.h>
+ #include "util/client_scale.h"
+ #include "xwayland/xwm.h"
+@@ -88,6 +89,9 @@ static const char *const atom_map[ATOM_LAST] = {
+ 	[NET_WM_STATE_BELOW] = "_NET_WM_STATE_BELOW",
+ 	[NET_WM_STATE_DEMANDS_ATTENTION] = "_NET_WM_STATE_DEMANDS_ATTENTION",
+ 	[NET_WM_PING] = "_NET_WM_PING",
++	[NET_WM_SYNC_REQUEST] = "_NET_WM_SYNC_REQUEST",
++	[NET_WM_SYNC_REQUEST_COUNTER] = "_NET_WM_SYNC_REQUEST_COUNTER",
++	[XWAYLAND_ALLOW_COMMITS] = "_XWAYLAND_ALLOW_COMMITS",
+ 	[WM_CHANGE_STATE] = "WM_CHANGE_STATE",
+ 	[WM_STATE] = "WM_STATE",
+ 	[CLIPBOARD] = "CLIPBOARD",
+@@ -204,6 +208,42 @@ static void read_surface_client_id(struct wlr_xwm *xwm,
+ 	free(reply);
+ }
+ 
++static void xwayland_surface_set_allow_commits(
++		struct wlr_xwayland_surface *xsurface, bool allow) {
++	uint32_t value = allow;
++	xcb_change_property(xsurface->xwm->xcb_conn, XCB_PROP_MODE_REPLACE,
++		xsurface->window_id, xsurface->xwm->atoms[XWAYLAND_ALLOW_COMMITS],
++		XCB_ATOM_CARDINAL, 32, 1, &value);
++	xwm_schedule_flush(xsurface->xwm);
++}
++
++static void xwayland_surface_end_sync(struct wlr_xwayland_surface *xsurface) {
++	if (!xsurface->sync_pending) {
++		return;
++	}
++	xsurface->sync_pending = false;
++	wl_event_source_timer_update(xsurface->sync_timer, 0);
++	xwayland_surface_set_allow_commits(xsurface, true);
++}
++
++static int xwayland_surface_handle_sync_timeout(void *data) {
++	struct wlr_xwayland_surface *xsurface = data;
++	wlr_log(WLR_DEBUG, "Window %" PRIu32 " did not answer _NET_WM_SYNC_REQUEST",
++		xsurface->window_id);
++	xwayland_surface_end_sync(xsurface);
++	return 0;
++}
++
++static void xwayland_surface_destroy_sync_alarm(
++		struct wlr_xwayland_surface *xsurface) {
++	if (xsurface->sync_alarm != XCB_NONE) {
++		xcb_sync_destroy_alarm(xsurface->xwm->xcb_conn, xsurface->sync_alarm);
++		xsurface->sync_alarm = XCB_NONE;
++	}
++	xsurface->sync_counter = XCB_NONE;
++	xwayland_surface_end_sync(xsurface);
++}
++
+ static struct wlr_xwayland_surface *xwayland_surface_create(
+ 		struct wlr_xwm *xwm, xcb_window_t window_id, int16_t x, int16_t y,
+ 		uint16_t width, uint16_t height, bool override_redirect) {
+@@ -295,6 +335,14 @@ static struct wlr_xwayland_surface *xwayland_surface_create(
+ 		wlr_log(WLR_ERROR, "Could not add timer to event loop");
+ 		return NULL;
+ 	}
++	surface->sync_timer = wl_event_loop_add_timer(loop,
++		xwayland_surface_handle_sync_timeout, surface);
++	if (surface->sync_timer == NULL) {
++		wl_event_source_remove(surface->ping_timer);
++		free(surface);
++		wlr_log(WLR_ERROR, "Could not add timer to event loop");
++		return NULL;
++	}
+ 
+ 	wl_list_insert(&xwm->surfaces, &surface->link);
+ 
+@@ -663,6 +711,10 @@ static void xwayland_surface_destroy(struct wlr_xwayland_surface *xsurface) {
+ 	wl_list_remove(&xsurface->unpaired_link);
+ 
+ 	wl_event_source_remove(xsurface->ping_timer);
++	if (xsurface->sync_alarm != XCB_NONE) {
++		xcb_sync_destroy_alarm(xsurface->xwm->xcb_conn, xsurface->sync_alarm);
++	}
++	wl_event_source_remove(xsurface->sync_timer);
+ 
+ 	free(xsurface->wm_name);
+ 	free(xsurface->net_wm_name);
+@@ -914,6 +966,51 @@ static void read_surface_protocols(struct wlr_xwm *xwm,
+ 	xsurface->protocols_len = atoms_len;
+ }
+ 
++static void read_surface_sync_counter(struct wlr_xwm *xwm,
++		struct wlr_xwayland_surface *xsurface,
++		xcb_get_property_reply_t *reply) {
++	xcb_sync_counter_t counter = XCB_NONE;
++	// The first counter is the basic one; a second is the extended counter.
++	if (reply->type == XCB_ATOM_CARDINAL && reply->format == 32 &&
++			reply->value_len >= 1) {
++		counter = *(uint32_t *)xcb_get_property_value(reply);
++	}
++	if (counter == xsurface->sync_counter) {
++		return;
++	}
++	xwayland_surface_destroy_sync_alarm(xsurface);
++	if (xwm->sync == NULL || counter == XCB_NONE) {
++		return;
++	}
++
++	xcb_sync_query_counter_reply_t *query = xcb_sync_query_counter_reply(
++		xwm->xcb_conn, xcb_sync_query_counter(xwm->xcb_conn, counter), NULL);
++	if (query == NULL) {
++		return;
++	}
++	xsurface->sync_value = ((uint64_t)(uint32_t)query->counter_value.hi << 32) |
++		query->counter_value.lo;
++	free(query);
++
++	xsurface->sync_counter = counter;
++	xsurface->sync_alarm = xcb_generate_id(xwm->xcb_conn);
++	xcb_sync_create_alarm_value_list_t alarm = {
++		.counter = counter,
++		.valueType = XCB_SYNC_VALUETYPE_ABSOLUTE,
++		.value = {
++			.hi = (int32_t)(xsurface->sync_value >> 32),
++			.lo = (uint32_t)xsurface->sync_value,
++		},
++		.testType = XCB_SYNC_TESTTYPE_POSITIVE_COMPARISON,
++		.delta = { .hi = 0, .lo = 0 },
++		.events = 1,
++	};
++	xcb_sync_create_alarm_aux(xwm->xcb_conn, xsurface->sync_alarm,
++		XCB_SYNC_CA_COUNTER | XCB_SYNC_CA_VALUE_TYPE | XCB_SYNC_CA_VALUE |
++		XCB_SYNC_CA_TEST_TYPE | XCB_SYNC_CA_DELTA | XCB_SYNC_CA_EVENTS,
++		&alarm);
++}
++
+ static void read_surface_hints(struct wlr_xwm *xwm,
+ 		struct wlr_xwayland_surface *xsurface,
+ 		xcb_get_property_reply_t *reply) {
+@@ -1142,6 +1239,8 @@ static void read_surface_property(struct wlr_xwm *xwm,
+ 		wl_signal_emit_mutable(&xsurface->events.set_icon, NULL);
+ 	} else if (property == xwm->atoms[WM_PROTOCOLS]) {
+ 		read_surface_protocols(xwm, xsurface, reply);
++	} else if (property == xwm->atoms[NET_WM_SYNC_REQUEST_COUNTER]) {
++		read_surface_sync_counter(xwm, xsurface, reply);
+ 	} else if (property == xwm->atoms[NET_WM_STATE]) {
+ 		read_surface_net_wm_state(xwm, xsurface, reply);
+ 	} else if (property == xwm->atoms[WM_HINTS]) {
+@@ -1261,6 +1360,7 @@ static void xwayland_surface_associate(struct wlr_xwm *xwm,
+ 		xwm->atoms[NET_WM_WINDOW_OPACITY],
+ 		xwm->atoms[NET_WM_NAME],
+ 		xwm->atoms[NET_WM_ICON],
++		xwm->atoms[NET_WM_SYNC_REQUEST_COUNTER],
+ 	};
+ 
+ 	xcb_get_property_cookie_t cookies[sizeof(props) / sizeof(props[0])] = {0};
+@@ -1485,6 +1585,7 @@ static void xwm_handle_unmap_notify(struct wlr_xwm *xwm,
+ 		return;
+ 	}
+ 
++	xwayland_surface_end_sync(xsurface);
+ 	xwayland_surface_dissociate(xsurface);
+ 
+ 	if (!xsurface->override_redirect) {
+@@ -2063,6 +2164,27 @@ static void xwm_handle_unhandled_event(struct wlr_xwm *xwm, xcb_generic_event_t
+ #endif
+ }
+ 
++static bool xwm_handle_sync_event(struct wlr_xwm *xwm,
++		xcb_generic_event_t *event) {
++	if (xwm->sync == NULL || (event->response_type & ~0x80) !=
++			xwm->sync->first_event + XCB_SYNC_ALARM_NOTIFY) {
++		return false;
++	}
++	xcb_sync_alarm_notify_event_t *ev = (xcb_sync_alarm_notify_event_t *)event;
++	uint64_t value = ((uint64_t)(uint32_t)ev->counter_value.hi << 32) |
++		ev->counter_value.lo;
++	struct wlr_xwayland_surface *xsurface;
++	wl_list_for_each(xsurface, &xwm->surfaces, link) {
++		if (xsurface->sync_alarm == ev->alarm) {
++			if (value >= xsurface->sync_value) {
++				xwayland_surface_end_sync(xsurface);
++			}
++			break;
++		}
++	}
++	return true;
++}
++
+ static int read_x11_events(struct wlr_xwm *xwm, bool queued_only) {
+ 	int count = 0;
+ 
+@@ -2084,6 +2206,11 @@ static int read_x11_events(struct wlr_xwm *xwm, bool queued_only) {
+ 			continue;
+ 		}
+ 
++		if (xwm_handle_sync_event(xwm, event)) {
++			free(event);
++			continue;
++		}
++
+ 		if (xwm_handle_selection_event(xwm, event)) {
+ 			free(event);
+ 			continue;
+@@ -2232,6 +2359,47 @@ void wlr_xwayland_surface_activate(struct wlr_xwayland_surface *xsurface,
+ 	}
+ }
+ 
++// Ask the client to report when it has drawn at the new size, and hold
++// Xwayland's commits until then so the old frame stays on screen instead of
++// an undrawn one. sync_timer bounds the wait for slow or broken clients.
++#define SYNC_REQUEST_TIMEOUT_MS 200
++
++static void xwayland_surface_request_sync(struct wlr_xwayland_surface *xsurface) {
++	struct wlr_xwm *xwm = xsurface->xwm;
++	if (xsurface->sync_alarm == XCB_NONE || xsurface->override_redirect ||
++			xsurface->surface == NULL || !xsurface->surface->mapped ||
++			!xwm_atoms_contains(xwm, xsurface->protocols,
++				xsurface->protocols_len, NET_WM_SYNC_REQUEST)) {
++		return;
++	}
++
++	xsurface->sync_value++;
++	xcb_sync_change_alarm_value_list_t alarm = {
++		.value = {
++			.hi = (int32_t)(xsurface->sync_value >> 32),
++			.lo = (uint32_t)xsurface->sync_value,
++		},
++	};
++	xcb_sync_change_alarm_aux(xwm->xcb_conn, xsurface->sync_alarm,
++		XCB_SYNC_CA_VALUE, &alarm);
++
++	xcb_client_message_data_t data = { 0 };
++	data.data32[0] = xwm->atoms[NET_WM_SYNC_REQUEST];
++	data.data32[1] = XCB_CURRENT_TIME;
++	data.data32[2] = (uint32_t)xsurface->sync_value;
++	data.data32[3] = (uint32_t)(xsurface->sync_value >> 32);
++	xwm_send_wm_message(xsurface, &data, XCB_EVENT_MASK_NO_EVENT);
++
++	// A drag sends many sizes; the timeout counts from the first so the
++	// window still updates at least that often.
++	if (!xsurface->sync_pending) {
++		xsurface->sync_pending = true;
++		xwayland_surface_set_allow_commits(xsurface, false);
++		wl_event_source_timer_update(xsurface->sync_timer,
++			SYNC_REQUEST_TIMEOUT_MS);
++	}
++}
++
+ void wlr_xwayland_surface_configure(struct wlr_xwayland_surface *xsurface,
+ 		int16_t x, int16_t y, uint16_t width, uint16_t height) {
+ 	int old_w = xsurface->x11_width;
+@@ -2251,6 +2419,10 @@ void wlr_xwayland_surface_configure(struct wlr_xwayland_surface *xsurface,
+ 	xsurface->x11_height = x11_height;
+ 
+ 	struct wlr_xwm *xwm = xsurface->xwm;
++	if (x11_width != old_w || x11_height != old_h) {
++		xwayland_surface_request_sync(xsurface);
++	}
++
+ 	uint32_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
+ 		XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT |
+ 		XCB_CONFIG_WINDOW_BORDER_WIDTH;
+@@ -2378,6 +2550,7 @@ static void xwm_get_resources(struct wlr_xwm *xwm) {
+ 	xcb_prefetch_extension_data(xwm->xcb_conn, &xcb_xfixes_id);
+ 	xcb_prefetch_extension_data(xwm->xcb_conn, &xcb_composite_id);
+ 	xcb_prefetch_extension_data(xwm->xcb_conn, &xcb_res_id);
++	xcb_prefetch_extension_data(xwm->xcb_conn, &xcb_sync_id);
+ 
+ 	size_t i;
+ 	xcb_intern_atom_cookie_t cookies[ATOM_LAST];
+@@ -2423,6 +2596,18 @@ static void xwm_get_resources(struct wlr_xwm *xwm) {
+ 
+ 	free(xfixes_reply);
+ 
++	const xcb_query_extension_reply_t *sync =
++		xcb_get_extension_data(xwm->xcb_conn, &xcb_sync_id);
++	if (sync && sync->present) {
++		xcb_sync_initialize_reply_t *sync_reply = xcb_sync_initialize_reply(
++			xwm->xcb_conn, xcb_sync_initialize(xwm->xcb_conn,
++				XCB_SYNC_MAJOR_VERSION, XCB_SYNC_MINOR_VERSION), NULL);
++		if (sync_reply != NULL) {
++			xwm->sync = sync;
++			free(sync_reply);
++		}
++	}
++
+ 	const xcb_query_extension_reply_t *xres =
+ 		xcb_get_extension_data(xwm->xcb_conn, &xcb_res_id);
+ 	if (!xres || !xres->present) {
+@@ -2726,6 +2911,7 @@ struct wlr_xwm *xwm_create(struct wlr_xwayland *xwayland, int wm_fd) {
+ 		xwm->atoms[NET_WM_STATE_DEMANDS_ATTENTION],
+ 		xwm->atoms[NET_CLIENT_LIST],
+ 		xwm->atoms[NET_CLIENT_LIST_STACKING],
++		xwm->atoms[NET_WM_SYNC_REQUEST],
+ 	};
+ 	xcb_change_property(xwm->xcb_conn,
+ 		XCB_PROP_MODE_REPLACE,

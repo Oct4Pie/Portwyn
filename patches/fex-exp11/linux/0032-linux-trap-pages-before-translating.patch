@@ -1,0 +1,118 @@
+Subject: Write-protect code pages before reading them (Linux build)
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0066
+Upstream: no fix or report found
+
+0032 without its parts for the blocks of 0007 and for Windows, which the Linux
+build doesn't have.
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 92f511c..4551c75 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1038,7 +1038,7 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
+   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
+   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+ 
+-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1);
++  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1, false);
+   auto [CompiledCode, DebugData, StartAddr, Length, _] = CompileCode(Thread, GuestRIP, 1);
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+   if (CodePtr == nullptr) {
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index c4633bc..8b88303 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -1032,6 +1032,13 @@ namespace DiskCache {
+         if (FirstHash || LastFootprintHashed != CurrentFootprint) {
+           XXH3_state_t HashState;
+           XXH3_128bits_reset(&HashState);
++          for (uint32_t i = 0; RangeInfo.Writable && i < Entry.GuestExtents.size(); i += 2) {
++            // Trap the pages before reading them, so that a write after the hash is noticed.
++            const uint64_t Start = GuestRIP + Entry.GuestExtents[i];
++            const uint64_t FirstPage = Start & Utils::FEX_PAGE_MASK;
++            const uint64_t EndPage = (Start + Entry.GuestExtents[i + 1] + Utils::FEX_PAGE_SIZE - 1) & Utils::FEX_PAGE_MASK;
++            CTX->SyscallHandler->MarkGuestExecutableRange(Thread, FirstPage, EndPage - FirstPage);
++          }
+           for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+             XXH3_128bits_update(&HashState, reinterpret_cast<uint8_t*>(GuestRIP) + Entry.GuestExtents[i], Entry.GuestExtents[i + 1]);
+           }
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index f0c87cb..933f5dd 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -108,12 +108,17 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+     }
+   }
+ 
++  const uint64_t FirstPage = Address & FEXCore::Utils::FEX_PAGE_MASK;
++  const uint64_t LastPage = (Address + Size - 1) & FEXCore::Utils::FEX_PAGE_MASK;
++  bool Writable = ExecutableRangeWritable;
++
+   uint64_t RemainingSize = Size;
+   while (Address < ExecutableRangeBase || Address + RemainingSize > ExecutableRangeEnd) {
+     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Address);
+     ExecutableRangeBase = RangeInfo.Base;
+     ExecutableRangeEnd = RangeInfo.Base + RangeInfo.Size;
+     ExecutableRangeWritable = RangeInfo.Writable;
++    Writable |= RangeInfo.Writable;
+ 
+     if (RangeInfo.Size == 0) {
+       // Return the number of bytes that couldn't be decoded.
+@@ -127,6 +132,15 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+     }
+   }
+ 
++  if (TrapWrites && Writable) {
++    for (uint64_t Page = FirstPage; Page <= LastPage; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
++      if (Page != LastTrappedPage) {
++        CTX->SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
++        LastTrappedPage = Page;
++      }
++    }
++  }
++
+   // Say all bytes are readable.
+   return Size;
+ }
+@@ -1779,7 +1793,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+   }
+ }
+ 
+-void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
++void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool TrapWrites) {
+   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+   BlockInfo.TotalInstructionCount = 0;
+   BlockInfo.Blocks.clear();
+@@ -1792,6 +1806,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+     MaxInst = CTX->Config.MaxInstPerBlock;
+   }
+   this->MaxInst = MaxInst;
++  this->TrapWrites = TrapWrites;
++  LastTrappedPage = ~0ULL;
+   MaxCondBranchForward = 0;
+   MaxCondBranchBackwards = ~0ULL;
+   DecodedBuffer = PoolObject.ReownOrClaimBuffer();
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index ade14bc..a5b5fb4 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -67,7 +67,8 @@ public:
+   Decoder(FEXCore::Core::InternalThreadState* Thread);
+   bool CheckIfCacheable(FEXCore::Core::InternalThreadState&, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst);
+ 
+-  void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst);
++  // TrapWrites: write-protect each writable page before its first byte is read, so a later write is always noticed.
++  void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool TrapWrites = true);
+   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
+ 
+   const DecodedBlockInformation* GetDecodedBlockInfo() const {
+@@ -158,6 +159,8 @@ private:
+   uint64_t ExecutableRangeBase {};
+   uint64_t ExecutableRangeEnd {};
+   bool ExecutableRangeWritable {};
++  bool TrapWrites {};
++  uint64_t LastTrappedPage {~0ULL};
+   bool HitNonExecutableRange {};
+   bool HitBadRelocation {};
+   uint32_t HitBreakpoint {~0U};

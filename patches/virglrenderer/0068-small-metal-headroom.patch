@@ -1,0 +1,27 @@
+Subject: vkr: preserve host headroom when MSC uses smaller resident heaps
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0067.
+Checked against utmapp dd0652b1 and upstream 3103c75c.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1067
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1706
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46368
+
+On 8 GiB machines, the automatic split leaves 2 GiB after reserving
+3.5 GiB for Linux and 2.5 GiB for macOS. A smaller descriptor heap
+lowers the baseline across several processes. Keep that saving available
+to the Mac instead of letting games immediately spend it on textures.
+
+diff --git a/src/portwyn_metal_budget.m b/src/portwyn_metal_budget.m
+--- a/src/portwyn_metal_budget.m
++++ b/src/portwyn_metal_budget.m
+@@ -35,7 +35,8 @@
+ budget_limit(uint64_t ram, uint64_t recommended)
+ {
+-   /* Protect the OS and the guest even if the system recommendation is higher. */
+-   const uint64_t allowance = ram <= (UINT64_C(8) << 30) ? ram / 2 : ram / 4 * 3;
++   /* On an 8 GiB Mac leave room for the default 3.5 GiB guest, macOS
++    * and the driver's own allocations outside the renderer budget. */
++   const uint64_t allowance = ram / 4 * (ram <= (UINT64_C(8) << 30) ? 1 : 3);
+    const uint64_t safe = recommended / 100 * 95;
+    return lesser(allowance, safe);
+ }

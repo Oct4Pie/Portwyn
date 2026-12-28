@@ -1,0 +1,18 @@
+[package]
+name = "portwyn-disk-lease"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+rustix = { workspace = true, features = ["process", "stdio"] }
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

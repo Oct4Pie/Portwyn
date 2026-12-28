@@ -1,0 +1,44 @@
+Subject: kk: add missing state to the pipeline cache key
+
+Pipelines that differ only in their input attachment map, or in whether blend,
+depth or multisample state exists, shared one shader. Our key already has the
+rest of the upstream change.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 after Portwyn 0264.
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47559, open.
+
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -352,6 +352,13 @@ struct kk_fs_key {
+    uint8_t color_map[MESA_VK_MAX_COLOR_ATTACHMENTS];
+    bool alpha_to_coverage_enable;
+    bool alpha_to_one_enable;
++   /* Whether the state copied above was there: none isn't the same as zero */
++   bool has_cb;
++   bool has_ds;
++   bool has_ms;
++   bool has_ial;
++   uint8_t input_att_count;
++   uint8_t input_color_map[MESA_VK_MAX_COLOR_ATTACHMENTS];
+ };
+ 
+ static void
+@@ -398,6 +405,18 @@ kk_populate_fs_key(struct kk_fs_key *key,
+    key->color_attachment_count = state->rp->color_attachment_count;
+    for (uint32_t i = 0; i < MESA_VK_MAX_COLOR_ATTACHMENTS; i++)
+       key->color_map[i] = kk_get_logical_color_att_index(state, i);
++
++   key->has_cb = state->cb != NULL;
++   key->has_ds = has_static_depth_stencil_state(state);
++   key->has_ms = state->ms != NULL;
++
++   /* The input attachment map is lowered into the shader */
++   key->has_ial = state->ial != NULL;
++   if (state->ial) {
++      key->input_att_count = state->ial->color_attachment_count;
++      memcpy(key->input_color_map, state->ial->color_map,
++             sizeof(key->input_color_map));
++   }
+ }
+ 
+ enum kk_feature_key {

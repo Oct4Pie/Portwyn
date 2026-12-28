@@ -1,0 +1,22 @@
+Subject: kk: stop compile workers before freeing the retire list
+
+Device destruction freed the retire list while pipelines could still be
+compiling. A worker that released an object in between used freed memory.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0298.
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -524,9 +524,10 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       kk_queue_finish(dev, &dev->queue);
+       dev->has_queue = false;
+    }
++   /* Compile workers can still retire objects until this returns. */
++   kk_msc_device_finish(dev);
+    kk_retire_destroy(dev->retire);
+    dev->retire = NULL;
+-   kk_msc_device_finish(dev);
+    kk_oq_heap_finish(dev, &dev->occlusion_queries);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+ 

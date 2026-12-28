@@ -1,0 +1,357 @@
+From: Portwyn contributors
+Subject: [LOCAL] scene: hold a surface's picture
+
+Base: wlroots 0.20.3 with Portwyn patches 0001-0013.
+A client that is told it is hidden can replace its picture with a blank
+one. Let the compositor keep the last picture until the client has drawn
+again. The held buffer stays locked, so the client can't draw into it;
+explicit sync, which Xwayland doesn't use here, would need more. Frame
+callbacks go on. The compositor can keep that picture a while longer,
+in case the next hold comes before the client has drawn.
+Also read a few columns of a texture without waiting for the GPU, to tell
+whether it has. wlr_texture_read_pixels calls glFinish.
+https://gitlab.freedesktop.org/wlroots/wlroots/-/merge_requests/2099 (draft)
+
+Upstream checked at fb74a500fe0b: no equivalent in wlr_scene.
+sway keeps saved buffers during its transactions (view_save_buffer).
+https://github.com/swaywm/sway/blob/master/sway/tree/view.c
+https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/2957
+
+diff --git a/include/wlr/render/wlr_texture.h b/include/wlr/render/wlr_texture.h
+--- a/include/wlr/render/wlr_texture.h
++++ b/include/wlr/render/wlr_texture.h
+@@ -72,6 +72,21 @@
+ 	struct wlr_buffer *buffer, const pixman_region32_t *damage);
+ 
+ /**
++ * Read three columns of pixels, at 1/4, 1/2 and 3/4 of the width, without
++ * waiting for the GPU where the driver can (OpenGL ES 3). NULL on failure.
++ */
++struct portwyn_texture_read *portwyn_texture_read_start(struct wlr_texture *texture);
++
++/**
++ * 1: done, the columns one after another. Red and blue can be swapped.
++ * 0: not yet. -1: failed.
++ */
++int portwyn_texture_read_poll(struct portwyn_texture_read *read,
++	const uint32_t **pixels, uint32_t *height);
++
++void portwyn_texture_read_destroy(struct portwyn_texture_read *read);
++
++/**
+  * Destroys the texture.
+  */
+ void wlr_texture_destroy(struct wlr_texture *texture);
+diff --git a/render/gles2/texture.c b/render/gles2/texture.c
+--- a/render/gles2/texture.c
++++ b/render/gles2/texture.c
+@@ -2,8 +2,10 @@
+ #include <drm_fourcc.h>
+ #include <GLES2/gl2.h>
+ #include <GLES2/gl2ext.h>
++#include <GLES3/gl3.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <wayland-server-protocol.h>
+ #include <wayland-util.h>
+ #include <wlr/render/egl.h>
+@@ -230,6 +232,180 @@
+ 	pop_gles2_debug(texture->renderer);
+ 
+ 	return glGetError() == GL_NO_ERROR;
++}
++
++// Some drivers wait in glReadPixels, even into a buffer, until the texture has
++// been drawn. So first copy the columns, and read that copy once it is done.
++struct portwyn_texture_read {
++	struct wlr_egl *egl;
++	struct wl_listener renderer_destroy;
++	GLuint copy, fbo, buffer;
++	GLsync fence;
++	bool failed;
++	uint32_t height;
++	uint32_t pixels[];
++};
++
++static bool read_fence(struct portwyn_texture_read *read) {
++	glDeleteSync(read->fence);
++	read->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++	glFlush();
++	return glGetError() == GL_NO_ERROR && read->fence != NULL;
++}
++
++static bool read_copy(struct portwyn_texture_read *read, struct wlr_gles2_texture *texture) {
++	if (strncmp((const char *)glGetString(GL_VERSION), "OpenGL ES 2", 11) == 0 ||
++			!gles2_texture_bind(texture)) {
++		return false;
++	}
++	glGetError(); // Clear the error flag
++	glGenTextures(1, &read->copy);
++	glBindTexture(GL_TEXTURE_2D, read->copy);
++	glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 3, read->height);
++	glBindTexture(GL_TEXTURE_2D, 0);
++	glGenFramebuffers(1, &read->fbo);
++	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, read->fbo);
++	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++		GL_TEXTURE_2D, read->copy, 0);
++	glDisable(GL_SCISSOR_TEST);
++	for (uint32_t i = 0; i < 3; i++) {
++		uint32_t x = texture->wlr_texture.width * (i + 1) / 4;
++		glBlitFramebuffer(x, 0, x + 1, read->height, i, 0, i + 1, read->height,
++			GL_COLOR_BUFFER_BIT, GL_NEAREST);
++	}
++	glBindFramebuffer(GL_FRAMEBUFFER, 0);
++	return read_fence(read);
++}
++
++static bool read_buffer(struct portwyn_texture_read *read) {
++	size_t column = read->height * sizeof(read->pixels[0]);
++	glGenBuffers(1, &read->buffer);
++	glBindBuffer(GL_PIXEL_PACK_BUFFER, read->buffer);
++	glBufferData(GL_PIXEL_PACK_BUFFER, 3 * column, NULL, GL_STREAM_READ);
++	glBindFramebuffer(GL_FRAMEBUFFER, read->fbo);
++	for (uint32_t i = 0; i < 3; i++) {
++		glReadPixels(i, 0, 1, read->height, GL_RGBA, GL_UNSIGNED_BYTE, (void *)(i * column));
++	}
++	glBindFramebuffer(GL_FRAMEBUFFER, 0);
++	glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
++	return read_fence(read);
++}
++
++static bool read_map(struct portwyn_texture_read *read) {
++	size_t size = 3 * read->height * sizeof(read->pixels[0]);
++	glBindBuffer(GL_PIXEL_PACK_BUFFER, read->buffer);
++	void *data = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, size, GL_MAP_READ_BIT);
++	if (data != NULL) {
++		memcpy(read->pixels, data, size);
++	}
++	bool ok = data != NULL && glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
++	glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
++	return ok;
++}
++
++static void read_free_gl(struct portwyn_texture_read *read) {
++	glDeleteSync(read->fence);
++	glDeleteBuffers(1, &read->buffer);
++	glDeleteFramebuffers(1, &read->fbo);
++	glDeleteTextures(1, &read->copy);
++}
++
++static void read_finish(struct portwyn_texture_read *read) {
++	struct wlr_egl_context prev_ctx;
++	if (read->egl == NULL) {
++		return;
++	}
++	if (wlr_egl_make_current(read->egl, &prev_ctx)) {
++		read_free_gl(read);
++		wlr_egl_restore_context(&prev_ctx);
++	}
++	wl_list_remove(&read->renderer_destroy.link);
++	read->egl = NULL;
++}
++
++static void read_handle_renderer_destroy(struct wl_listener *listener, void *data) {
++	struct portwyn_texture_read *read = wl_container_of(listener, read, renderer_destroy);
++	read_finish(read);
++	read->failed = true;
++}
++
++static bool read_start(struct portwyn_texture_read *read, struct wlr_gles2_texture *texture) {
++	struct wlr_egl_context prev_ctx;
++	if (!wlr_egl_make_current(texture->renderer->egl, &prev_ctx)) {
++		return false;
++	}
++	bool ok = read_copy(read, texture);
++	if (ok) {
++		read->egl = texture->renderer->egl;
++		read->renderer_destroy.notify = read_handle_renderer_destroy;
++		wl_signal_add(&texture->renderer->wlr_renderer.events.destroy, &read->renderer_destroy);
++	} else {
++		read_free_gl(read);
++	}
++	wlr_egl_restore_context(&prev_ctx);
++	return ok;
++}
++
++struct portwyn_texture_read *portwyn_texture_read_start(struct wlr_texture *wlr_texture) {
++	uint32_t height = wlr_texture->height;
++	struct portwyn_texture_read *read =
++		calloc(1, sizeof(*read) + 3 * height * sizeof(read->pixels[0]));
++	if (read == NULL) {
++		return NULL;
++	}
++	read->height = height;
++	if (wlr_texture_is_gles2(wlr_texture) &&
++			read_start(read, gles2_get_texture(wlr_texture))) {
++		return read;
++	}
++	for (uint32_t i = 0; i < 3; i++) {
++		if (!wlr_texture_read_pixels(wlr_texture, &(struct wlr_texture_read_pixels_options){
++				.data = read->pixels + i * height,
++				.format = DRM_FORMAT_XRGB8888,
++				.stride = sizeof(read->pixels[0]),
++				.src_box = {wlr_texture->width * (i + 1) / 4, 0, 1, height},
++			})) {
++			free(read);
++			return NULL;
++		}
++	}
++	return read;
++}
++
++int portwyn_texture_read_poll(struct portwyn_texture_read *read,
++		const uint32_t **pixels, uint32_t *height) {
++	if (read->egl != NULL) {
++		struct wlr_egl_context prev_ctx;
++		if (!wlr_egl_make_current(read->egl, &prev_ctx)) {
++			return -1;
++		}
++		GLenum status = glClientWaitSync(read->fence, 0, 0);
++		bool pending = status == GL_TIMEOUT_EXPIRED;
++		if (!pending) {
++			bool ok = status != GL_WAIT_FAILED;
++			if (read->buffer == 0) {
++				pending = ok = ok && read_buffer(read);
++			} else {
++				ok = ok && read_map(read);
++			}
++			read->failed = !ok;
++		}
++		wlr_egl_restore_context(&prev_ctx);
++		if (pending) {
++			return 0;
++		}
++		read_finish(read);
++	}
++	*pixels = read->pixels;
++	*height = read->height;
++	return read->failed ? -1 : 1;
++}
++
++void portwyn_texture_read_destroy(struct portwyn_texture_read *read) {
++	if (read != NULL) {
++		read_finish(read);
++		free(read);
++	}
+ }
+ 
+ static uint32_t gles2_texture_preferred_read_format(struct wlr_texture *wlr_texture) {
+diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
+--- a/include/wlr/types/wlr_scene.h
++++ b/include/wlr/types/wlr_scene.h
+@@ -135,6 +135,9 @@
+ 		struct wl_listener frame_done;
+ 		struct wl_listener surface_destroy;
+ 		struct wl_listener surface_commit;
++
++		bool portwyn_held, portwyn_full_damage;
++		struct wlr_buffer *portwyn_last; // what the last hold showed
+ 	} WLR_PRIVATE;
+ };
+ 
+@@ -557,6 +560,16 @@
+ 
+ void portwyn_scene_buffer_conceal(struct wlr_scene_buffer *scene_buffer,
+ 	bool concealed);
++
++/**
++ * Keep showing the current picture while the client commits others. If the last
++ * hold's picture isn't forgotten and still fits, it is shown instead.
++ */
++void portwyn_scene_surface_hold(struct wlr_scene_surface *scene_surface,
++	bool hold);
++
++/** Give the last hold's picture back to the client. */
++void portwyn_scene_surface_forget(struct wlr_scene_surface *scene_surface);
+ 
+ /**
+ * Sets the filter mode to use when scaling the buffer
+diff --git a/types/scene/surface.c b/types/scene/surface.c
+--- a/types/scene/surface.c
++++ b/types/scene/surface.c
+@@ -13,6 +13,11 @@
+ #include <wlr/util/transform.h>
+ #include "types/wlr_scene.h"
+ 
++void portwyn_scene_surface_forget(struct wlr_scene_surface *scene_surface) {
++	wlr_buffer_unlock(scene_surface->portwyn_last);
++	scene_surface->portwyn_last = NULL;
++}
++
+ static double get_surface_preferred_buffer_scale(struct wlr_surface *surface) {
+ 	double scale = 1;
+ 	struct wlr_surface_output *surface_output;
+@@ -240,6 +245,14 @@
+ 	struct wlr_surface *surface = scene_surface->surface;
+ 	struct wlr_surface_state *state = &surface->current;
+ 
++	if (scene_surface->portwyn_held && surface->buffer != NULL && scene_buffer->buffer != NULL) {
++		return;
++	}
++	scene_surface->portwyn_held = false;
++	if (surface->buffer == NULL) {
++		portwyn_scene_surface_forget(scene_surface);
++	}
++
+ 	struct wlr_fbox src_box;
+ 	wlr_surface_get_buffer_source_box(surface, &src_box);
+ 
+@@ -344,7 +357,7 @@
+ 			wlr_linux_drm_syncobj_v1_get_surface_state(surface);
+ 
+ 		struct wlr_scene_buffer_set_buffer_options options = {
+-			.damage = &surface->buffer_damage,
++			.damage = scene_surface->portwyn_full_damage ? NULL : &surface->buffer_damage,
+ 		};
+ 		if (syncobj_surface_state != NULL) {
+ 			options.wait_timeline = syncobj_surface_state->acquire_timeline;
+@@ -352,6 +365,7 @@
+ 		}
+ 		wlr_scene_buffer_set_buffer_with_options(scene_buffer,
+ 			&surface->buffer->base, &options);
++		scene_surface->portwyn_full_damage = false;
+ 	} else {
+ 		wlr_scene_buffer_set_buffer(scene_buffer, NULL);
+ 	}
+@@ -359,6 +373,32 @@
+ 	pixman_region32_fini(&opaque);
+ }
+ 
++void portwyn_scene_surface_hold(struct wlr_scene_surface *scene_surface,
++		bool hold) {
++	if (scene_surface->portwyn_held == hold) {
++		return;
++	}
++	scene_surface->portwyn_held = hold;
++	if (hold) {
++		// Commits missed meanwhile have their own damage, and shared memory
++		// updates must not reach the held texture
++		scene_surface->portwyn_full_damage = true;
++		scene_buffer_unmark_client_buffer(scene_surface->buffer);
++		struct wlr_buffer *last = scene_surface->portwyn_last;
++		struct wlr_client_buffer *current = scene_surface->surface->buffer;
++		if (last != NULL && current != NULL && last->width == current->base.width &&
++				last->height == current->base.height) {
++			wlr_scene_buffer_set_buffer(scene_surface->buffer, last);
++		}
++		portwyn_scene_surface_forget(scene_surface);
++	} else {
++		if (scene_surface->buffer->buffer != NULL) {
++			scene_surface->portwyn_last = wlr_buffer_lock(scene_surface->buffer->buffer);
++		}
++		surface_reconfigure(scene_surface);
++	}
++}
++
+ static void handle_scene_surface_surface_commit(
+ 		struct wl_listener *listener, void *data) {
+ 	struct wlr_scene_surface *surface =
+@@ -395,6 +435,7 @@
+ 	struct wlr_scene_surface *surface = wl_container_of(addon, surface, addon);
+ 
+ 	scene_buffer_unmark_client_buffer(surface->buffer);
++	portwyn_scene_surface_forget(surface);
+ 
+ 	wlr_addon_finish(&surface->addon);
+ 

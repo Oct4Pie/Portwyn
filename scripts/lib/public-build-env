@@ -1,0 +1,19 @@
+# Remove machine-specific prefixes from C, C++, Objective-C and Rust output.
+# Call after defining project_dir; pass specific source/build roots when known.
+: "${project_dir:?define project_dir before public-build-env}"
+. "$project_dir/scripts/lib/macos-sdk"
+
+portwyn_native_flags() {
+    portwyn_maps="-ffile-prefix-map=${HOME:?}=/build/home -fdebug-prefix-map=$HOME=/build/home -ffile-prefix-map=$project_dir=/build/portwyn -ffile-prefix-map=$project_dir/.cache=/build/work"
+    for portwyn_source_root in "$@"; do
+        test -n "$portwyn_source_root" || continue
+        portwyn_maps="$portwyn_maps -ffile-prefix-map=$portwyn_source_root=/build/source -fdebug-prefix-map=$portwyn_source_root=/build/source"
+    done
+    CFLAGS="${CFLAGS:-} $portwyn_maps"
+    CXXFLAGS="${CXXFLAGS:-} $portwyn_maps"
+    OBJCFLAGS="${OBJCFLAGS:-} $portwyn_maps"
+    OBJCXXFLAGS="${OBJCXXFLAGS:-} $portwyn_maps"
+    export CFLAGS CXXFLAGS OBJCFLAGS OBJCXXFLAGS
+}
+
+portwyn_native_flags

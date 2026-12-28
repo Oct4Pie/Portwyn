@@ -1,0 +1,49 @@
+#!/bin/sh
+# Portwyn's compatibility tool for a game's Linux version. Steam starts the
+# container runtime the game requires, then this inside it, then the game.
+# Only a shell is certain to exist in every runtime, so the app's own
+# compilation choices come from a flat file the Mac app writes beside the
+# Proton settings (title_routes.rs). Desktop apps never pass through here.
+settings=/mnt/mac/Shared/PortwynSettings/linux-title-compilation.txt
+PORTWYN_FRAME_RATE_LIMIT=0
+test "$#" -ge 2 || { echo 'PORTWYN_LINUX_TOOL_REJECTED:expected a verb and a command' >&2; exit 2; }
+shift
+id=${STEAM_COMPAT_APP_ID:-${SteamAppId:-}}
+case "$id" in *[!0-9]*) id= ;; esac
+if test -r "$settings"; then
+    for owner in default $id; do
+        while read -r line_id assignment; do
+            test "$line_id" = "$owner" || continue
+            key=${assignment%%=*}
+            value=${assignment#*=}
+            case "$key" in
+                PORTWYN_FASTER_SHADER_PREPARATION|VN_PORTWYN_PIPELINE_CREATE|\
+                PORTWYN_BACKGROUND_SHADER_MODE|\
+                VN_PORTWYN_DRAW_SKIP|VN_PORTWYN_PIPELINE_STATUS|PORTWYN_COLD_DRAW_MODE|\
+                PORTWYN_COLD_DRAW_WAIT_MS|PORTWYN_COLD_DRAW_MIN_FRAMES|\
+                PORTWYN_COLD_DRAW_SKIP_OCCLUSION|PORTWYN_FRAME_RATE_LIMIT) ;;
+                *) continue ;;
+            esac
+            case "$value" in ''|*[!a-z0-9-]*) continue ;; esac
+            export "$key=$value"
+        done <"$settings"
+    done
+    echo "PORTWYN_LINUX_TITLE_COMPILATION:app_id=${id:-unknown}:cold_draws=${PORTWYN_COLD_DRAW_MODE:-unset}" >&2
+else
+    echo "PORTWYN_LINUX_TITLE_COMPILATION:app_id=${id:-unknown}:source=none" >&2
+fi
+# Steam's own processes are the last to be stopped when memory runs out; a game
+# must not inherit that. portwyn-memory-guard gives Windows games the same score.
+echo 0 2>/dev/null >/proc/self/oom_score_adj || :
+route_notice() { printf '%s\n' "$*" >&2; }
+# The optional Linux Games provider has x86 loaders. Do not feed an ARM64
+# library to them; they need layers built for their own ABI.
+case "$(uname -m 2>/dev/null)" in
+    aarch64|arm64)
+        if test -r /opt/portwyn/frame-limiter/frame-rate-env; then
+            . /opt/portwyn/frame-limiter/frame-rate-env
+        fi ;;
+    *) route_notice "PORTWYN_GRAPHICS_COMPATIBILITY:option=frame-rate-limit:value=$PORTWYN_FRAME_RATE_LIMIT:vulkan=unsupported-guest-abi" ;;
+esac
+unset PORTWYN_FRAME_RATE_LIMIT
+exec "$@"

@@ -1,0 +1,9 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(binding = 0) uniform sampler2DShadow depth;
+layout(binding = 1) writeonly buffer Result { float inside, outside; };
+
+void main() {
+    inside = textureLod(depth, vec3(0.5, 0.5, 0.5), 0.0);
+    outside = textureLod(depth, vec3(3.0, 3.0, 0.5), 0.0);
+}

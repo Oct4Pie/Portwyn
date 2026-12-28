@@ -1,0 +1,215 @@
+Subject: kk: upstream fixes for shaders compiled as Metal source
+
+- Selects and bounded loads keep NaN values (https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47561, open).
+- NaN constants keep their bits (https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46688, open).
+- 8 and 16-bit shifts mask the count (https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47560, open).
+- Temporaries are declared without a value (https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45954, merged 2026-11-27).
+- The fragment shader reads the tessellation patch index as its primitive ID,
+  not the number of the triangle (https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47655, open). This one uses our
+  spare-slot code for geometry shaders.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 after Portwyn 0262.
+
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -83,7 +83,6 @@ uint32_t msl_output_num_components(struct nir_to_msl_ctx *ctx,
+                                    uint32_t location);
+ 
+ bool msl_src_is_float(struct nir_to_msl_ctx *ctx, nir_src *src);
+-bool msl_def_is_sampler(struct nir_to_msl_ctx *ctx, nir_def *def);
+ bool msl_def_is_texture(struct nir_to_msl_ctx *ctx, nir_def *def);
+ 
+ void msl_nir_lower_subgroups(nir_shader *nir);
+--- a/src/kosmickrisp/compiler/msl_type_inference.c
++++ b/src/kosmickrisp/compiler/msl_type_inference.c
+@@ -777,7 +777,13 @@ emit_src_component(struct nir_to_msl_ctx *ctx, nir_src *src, unsigned comp)
+       } else if (v == -INFINITY) {
+          P(ctx, "(-INFINITY");
+       } else if (isnan(v)) {
+-         P(ctx, "(NAN");
++         if (src->ssa->bit_size == 16) {
++            P(ctx, "(as_type<half>(ushort(%" PRIu64 "u))",
++              nir_src_comp_as_uint(*src, comp));
++         } else {
++            P(ctx, "(as_type<float>(%" PRIu64 "u)",
++              nir_src_comp_as_uint(*src, comp));
++         }
+       } else {
+          /* Building the types explicitly is required since the MSL compiler is
+           * too dumb to understand that "max(as_type<int>(t53), -2147483648)" is
+@@ -902,12 +908,6 @@ msl_src_is_float(struct nir_to_msl_ctx *ctx, nir_src *src)
+    return get_type(ctx->types, src) == TYPE_FLOAT;
+ }
+ 
+-bool
+-msl_def_is_sampler(struct nir_to_msl_ctx *ctx, nir_def *def)
+-{
+-   return get_type(ctx->types, def) == TYPE_SAMPLER;
+-}
+-
+ bool
+ msl_def_is_texture(struct nir_to_msl_ctx *ctx, nir_def *def)
+ {
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -258,6 +258,23 @@ alu_funclike_precise(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+       alu_src_to_msl(ctx, instr, 1);                                           \
+    } while (0)
+ 
++/* NIR shifts use the low log2(bit size) bits of the count. MSL promotes 8 and
++ * 16-bit values to int and uses the low 5 bits, so mask the count for them. */
++static void
++alu_shift_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
++                 const char *op)
++{
++   if (instr->def.bit_size >= 32) {
++      ALU_BINOP(op);
++      return;
++   }
++
++   alu_src_to_msl(ctx, instr, 0);
++   P(ctx, " %s (", op);
++   alu_src_to_msl(ctx, instr, 1);
++   P(ctx, " & %u)", instr->def.bit_size - 1);
++}
++
+ static void
+ alu_fcmp_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+                 const char *op)
+@@ -315,11 +332,11 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+       ALU_BINOP("%");
+       break;
+    case nir_op_ishl:
+-      ALU_BINOP("<<");
++      alu_shift_to_msl(ctx, instr, "<<");
+       break;
+    case nir_op_ishr:
+    case nir_op_ushr:
+-      ALU_BINOP(">>");
++      alu_shift_to_msl(ctx, instr, ">>");
+       break;
+    case nir_op_ige:
+    case nir_op_uge:
+@@ -2409,16 +2426,10 @@ alu_fp_math_mode_pragma(struct nir_to_msl_ctx *ctx, const nir_alu_instr *alu)
+ {
+    unsigned fp_math_ctrl = alu->fp_math_ctrl;
+ 
+-   /* TODO_KOSMICKRISP Investigate why bcsel do not have inf nan preserve */
+-   if (alu->op == nir_op_bcsel) {
+-      for (unsigned i = 0; i < 3; i++) {
+-         const nir_instr *parent = nir_def_instr(alu->src[i].src.ssa);
+-         if (parent->type == nir_instr_type_alu) {
+-            const nir_alu_instr *src_alu = nir_instr_as_alu(parent);
+-            fp_math_ctrl |= src_alu->fp_math_ctrl;
+-         }
+-      }
+-   }
++   /* A select only moves bits, but Metal puts the fast math flags on it and
++    * then assumes that the result is never NAN. */
++   if (alu->op == nir_op_bcsel)
++      return "safe";
+ 
+    /* KK_WORKAROUND_14 Since comparison operations must always preserve NANs,
+     * this is always applied */
+@@ -2469,9 +2480,19 @@ instr_to_msl(struct nir_to_msl_ctx *ctx, nir_instr *instr)
+    case nir_instr_type_tex:
+       tex_to_msl(ctx, nir_instr_as_tex(instr));
+       break;
+-   case nir_instr_type_intrinsic:
+-      intrinsic_to_msl(ctx, nir_instr_as_intrinsic(instr));
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      /* Printed as "bound check ? load : 0". Under fast math Metal would
++       * assume that the result is never NAN. */
++      const bool select =
++         intr->intrinsic == nir_intrinsic_load_global_constant_bounded;
++      if (select)
++         P_IND(ctx, "{\n#pragma METAL fp math_mode(safe)\n");
++      intrinsic_to_msl(ctx, intr);
++      if (select)
++         P_IND(ctx, "}\n");
+       break;
++   }
+    case nir_instr_type_load_const:
+       // consts get inlined into their uses
+       break;
+@@ -2980,10 +3001,7 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
+             const char *type = msl_type_for_def(ctx->types, def);
+             if (!type)
+                continue;
+-            if (msl_def_is_sampler(ctx, def)) {
+-               P_IND(ctx, "%s t%u;\n", type, def->index);
+-            } else
+-               P_IND(ctx, "%s t%u = %s(0);\n", type, def->index, type);
++            P_IND(ctx, "%s t%u;\n", type, def->index);
+             if (msl_instr_is_sparse_fetch(instr))
+                P_IND(ctx, "uint tr%u = 0u;\n", def->index);
+          }
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2363,18 +2363,19 @@ move_primitive_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    return true;
+ }
+ 
+-/* Metal's primitive_id attribute numbers the primitives the GS rasterization
+- * pass draws, not the value the GS writes. Pass that value as a flat varying
+- * in a slot neither shader uses instead. */
++/* Metal's primitive_id attribute numbers the primitives rasterized, not the
++ * value the GS writes or the patch the tessellator was given. Pass that value
++ * as a flat varying in a slot neither shader uses instead. */
+ static void
+-kk_forward_gs_primitive_id(nir_shader *gs, nir_shader *fs)
++kk_forward_primitive_id(nir_shader *last, nir_shader *fs)
+ {
+-   uint64_t used = gs->info.outputs_written | fs->info.inputs_read;
++   const bool tess = last->info.stage == MESA_SHADER_TESS_EVAL;
++   uint64_t used = last->info.outputs_written | fs->info.inputs_read;
+    unsigned slot = VARYING_SLOT_VAR31;
+    while (slot >= VARYING_SLOT_VAR0 && (used & BITFIELD64_BIT(slot)))
+       --slot;
+ 
+-   if (!(gs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID) ||
++   if ((!tess && !(last->info.outputs_written & VARYING_BIT_PRIMITIVE_ID)) ||
+        slot < VARYING_SLOT_VAR0)
+       return;
+ 
+@@ -2387,9 +2388,20 @@ kk_forward_gs_primitive_id(nir_shader *gs, nir_shader *fs)
+    if (!progress)
+       return;
+ 
+-   nir_shader_intrinsics_pass(gs, move_primitive_id, nir_metadata_all, &slot);
++   nir_function_impl *impl = nir_shader_get_entrypoint(last);
++   if (tess) {
++      nir_builder b = nir_builder_at(nir_after_impl(impl));
++      nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
++                       .src_type = nir_type_uint32,
++                       .io_semantics.location = slot,
++                       .io_semantics.num_slots = 1);
++      nir_progress(true, impl, nir_metadata_control_flow);
++   } else {
++      nir_shader_intrinsics_pass(last, move_primitive_id, nir_metadata_all,
++                                 &slot);
++   }
+    nir_shader_intrinsics_pass(fs, move_primitive_id, nir_metadata_all, &slot);
+-   nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
++   nir_shader_gather_info(last, impl);
+    nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
+ }
+ 
+@@ -2670,11 +2682,12 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
+    }
+ 
+    /* nir_opt_varyings_bulk removes a GS primitive ID output that the FS does
+-    * not read as an input. The FS is last and a GS right before it. */
++    * not read as an input. The FS is last and a GS or TES right before it. */
+    if (total_shaders >= 2u &&
+-       nir_shaders[total_shaders - 2u]->info.stage == MESA_SHADER_GEOMETRY) {
+-      kk_forward_gs_primitive_id(nir_shaders[total_shaders - 2u],
+-                                 nir_shaders[total_shaders - 1u]);
++       (nir_shaders[total_shaders - 2u]->info.stage == MESA_SHADER_GEOMETRY ||
++        nir_shaders[total_shaders - 2u]->info.stage == MESA_SHADER_TESS_EVAL)) {
++      kk_forward_primitive_id(nir_shaders[total_shaders - 2u],
++                              nir_shaders[total_shaders - 1u]);
+    }
+ 
+    nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,

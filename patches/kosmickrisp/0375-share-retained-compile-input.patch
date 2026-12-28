@@ -1,0 +1,361 @@
+Subject: kk: share and pack the retained compile input
+
+Every converted pipeline keeps the NIR of its stages for later variants. Stages
+with the same NIR now share one copy, and it is packed with zlib once the
+pipeline is built, on the compile thread.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0374.
+Upstream: main has no shader converter path.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -43,6 +43,9 @@ struct kk_msc_device {
+    uint32_t observed_kinds;
+    simple_mtx_t observed_lock;
+    struct list_head recipes;
++   /* The retained compile inputs by their hash. */
++   simple_mtx_t inputs_lock;
++   struct hash_table *inputs;
+    /* One resident buffer backs every descriptor set's slot table. */
+    struct kk_bo *table_arena;
+    struct util_vma_heap table_heap;
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -24,6 +24,7 @@
+ #include "util/half_float.h"
+ #include "util/blob.h"
+ #include "util/hash_table.h"
++#include "util/mesa-blake3.h"
+ #include "util/os_time.h"
+ #include <Foundation/Foundation.h>
+ #include <Metal/Metal.h>
+@@ -35,6 +36,7 @@
+ #include <sys/sysctl.h>
+ #include <sys/mman.h>
+ #include <spawn.h>
++#include <zlib.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+@@ -1432,6 +1434,20 @@ msc_destroy_descriptor_heap(struct kk_device *dev, struct kk_bo *bo)
+    munmap(cpu, size);
+ }
+ 
++static uint32_t
++msc_input_hash(const void *key)
++{
++   uint32_t hash;
++   memcpy(&hash, key, sizeof(hash));
++   return hash;
++}
++
++static bool
++msc_input_equal(const void *a, const void *b)
++{
++   return !memcmp(a, b, sizeof(blake3_hash));
++}
++
+ VkResult
+ kk_msc_device_init(struct kk_device *dev)
+ {
+@@ -1450,6 +1466,14 @@ kk_msc_device_init(struct kk_device *dev)
+    simple_mtx_init(&msc->lock, mtx_plain);
+    simple_mtx_init(&msc->observed_lock, mtx_plain);
+    list_inithead(&msc->recipes);
++   simple_mtx_init(&msc->inputs_lock, mtx_plain);
++   msc->inputs = _mesa_hash_table_create(NULL, msc_input_hash, msc_input_equal);
++   if (!msc->inputs) {
++      kk_destroy_bo(dev, msc->null_table);
++      msc_destroy_descriptor_heap(dev, msc->heap);
++      free(msc);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
+    ((struct kk_msc_entry *)msc->heap->cpu)[MSC_MIN_LOD_SLOT] = (struct kk_msc_entry){
+       .address = msc->heap->gpu + msc->min_lod_offset,
+       .metadata = msc->heap_slots * sizeof(uint64_t),
+@@ -1512,6 +1536,8 @@ kk_msc_device_finish(struct kk_device *dev)
+    util_vma_heap_finish(&dev->msc->slots);
+    simple_mtx_destroy(&dev->msc->lock);
+    simple_mtx_destroy(&dev->msc->observed_lock);
++   _mesa_hash_table_destroy(dev->msc->inputs, NULL);
++   simple_mtx_destroy(&dev->msc->inputs_lock);
+    free(dev->msc);
+    dev->msc = NULL;
+    msc_worker_pool_hold(false);
+@@ -3730,7 +3756,7 @@ kk_msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+          if (shader->msc.recipe)
+             kk_msc_shader_ref(shader);
+          else
+-            shader->msc.recipe = msc_recipe_create(dev, 1, info, state, NULL);
++            shader->msc.recipe = msc_retained_recipe(dev, 1, info, state);
+          if (!shader->msc.recipe) {
+             *reason = "MSC retained compile input allocation failed";
+             shader->vk.ops->destroy(&dev->vk, &shader->vk, alloc);
+@@ -4269,7 +4295,7 @@ msc_emulated_recipe(struct kk_device *dev, uint32_t count,
+          return recipe;
+       }
+    }
+-   return msc_recipe_create(dev, count, infos, state, NULL);
++   return msc_retained_recipe(dev, count, infos, state);
+ }
+ 
+ /* Metal takes no sample mask from the pipeline. Metal text writes it in the
+@@ -4748,11 +4774,9 @@ msc_upgrade_compile(struct kk_device *dev, struct kk_msc_recipe *recipe,
+       struct vk_shader_compile_info infos[5] = {0};
+       bool ok = true;
+       for (unsigned i = 0; ok && i < recipe->count; i++) {
+-         struct blob_reader blob;
+-         blob_reader_init(&blob, recipe->nir_data[i], recipe->nir_size[i]);
+          infos[i] = recipe->infos[i];
+-         infos[i].nir = nir_deserialize(NULL, recipe->nir_options[i], &blob);
+-         ok = infos[i].nir && !blob.overrun;
++         infos[i].nir = msc_input_nir(recipe->input[i], recipe->nir_options[i]);
++         ok = infos[i].nir != NULL;
+          *reason = "MSC retained NIR decode failed";
+       }
+       bool previous = msc_building_variant;
+@@ -4766,11 +4790,8 @@ msc_upgrade_compile(struct kk_device *dev, struct kk_msc_recipe *recipe,
+    }
+    for (unsigned i = 0; i < recipe->count; i++) {
+       struct vk_shader_compile_info info = recipe->infos[i];
+-      struct blob_reader nir_blob;
+-      blob_reader_init(&nir_blob, recipe->nir_data[i], recipe->nir_size[i]);
+-      info.nir = nir_deserialize(NULL, recipe->nir_options[i], &nir_blob);
+-      if (!info.nir || nir_blob.overrun) {
+-         ralloc_free(info.nir);
++      info.nir = msc_input_nir(recipe->input[i], recipe->nir_options[i]);
++      if (!info.nir) {
+          *reason = "MSC retained NIR decode failed";
+          return false;
+       }
+@@ -4913,11 +4934,9 @@ msc_recipe_text(struct kk_device *dev, struct kk_msc_recipe *recipe)
+       struct vk_shader_compile_info infos[MESA_SHADER_STAGES] = {0};
+       bool ok = true;
+       for (unsigned i = 0; ok && i < recipe->count; i++) {
+-         struct blob_reader blob;
+-         blob_reader_init(&blob, recipe->nir_data[i], recipe->nir_size[i]);
+          infos[i] = recipe->infos[i];
+-         infos[i].nir = nir_deserialize(NULL, recipe->nir_options[i], &blob);
+-         ok = infos[i].nir && !blob.overrun;
++         infos[i].nir = msc_input_nir(recipe->input[i], recipe->nir_options[i]);
++         ok = infos[i].nir != NULL;
+       }
+       if (ok) {
+          struct vk_shader *out[MESA_SHADER_STAGES] = {0};
+diff --git a/src/kosmickrisp/vulkan/kk_msc_futures.h b/src/kosmickrisp/vulkan/kk_msc_futures.h
+--- a/src/kosmickrisp/vulkan/kk_msc_futures.h
++++ b/src/kosmickrisp/vulkan/kk_msc_futures.h
+@@ -288,10 +288,8 @@ msc_future_run(void *ptr)
+       for (unsigned i = 0; !data->full_emulation &&
+            i < recipe->count && result == VK_SUCCESS; ++i) {
+          infos[i] = recipe->infos[i];
+-         struct blob_reader blob;
+-         blob_reader_init(&blob, recipe->nir_data[i], recipe->nir_size[i]);
+-         infos[i].nir = nir_deserialize(NULL, recipe->nir_options[i], &blob);
+-         if (!infos[i].nir || blob.overrun) {
++         infos[i].nir = msc_input_nir(recipe->input[i], recipe->nir_options[i]);
++         if (!infos[i].nir) {
+             result = VK_ERROR_OUT_OF_HOST_MEMORY;
+             for (unsigned j = 0; j <= i; ++j)
+                ralloc_free(infos[j].nir);
+@@ -331,6 +329,8 @@ msc_future_run(void *ptr)
+     * this device loss even when the last attempted draw was skipped. */
+    if (result < 0 && !data->full_emulation)
+       vk_device_set_lost(&data->dev->vk, "deferred pipeline compilation failed (%d)", result);
++   if (p_atomic_read(&recipe->refs) > 1)
++      msc_recipe_pack(recipe);
+    msc_recipe_unref(data->dev, data->recipe);
+    data->recipe = NULL;
+    return result;
+diff --git a/src/kosmickrisp/vulkan/kk_msc_lean.h b/src/kosmickrisp/vulkan/kk_msc_lean.h
+--- a/src/kosmickrisp/vulkan/kk_msc_lean.h
++++ b/src/kosmickrisp/vulkan/kk_msc_lean.h
+@@ -1,12 +1,113 @@
+ /* SPDX-License-Identifier: MIT */
+ 
++/* The serialized NIR of a stage. Stages with the same NIR share one. */
++struct kk_msc_input {
++   blake3_hash key;
++   int refs;
++   simple_mtx_t lock;
++   size_t size, packed;
++   void *data;
++};
++
++static struct kk_msc_input *
++msc_input_create(struct kk_device *dev, const void *data, size_t size)
++{
++   struct kk_msc_device *msc = dev->msc;
++   blake3_hash key;
++   _mesa_blake3_compute(data, size, key);
++   simple_mtx_lock(&msc->inputs_lock);
++   struct hash_entry *entry = _mesa_hash_table_search(msc->inputs, key);
++   struct kk_msc_input *input = entry ? entry->data : NULL;
++   if (input) {
++      input->refs++;
++   } else if ((input = calloc(1, sizeof(*input))) && (input->data = malloc(size))) {
++      memcpy(input->key, key, sizeof(key));
++      memcpy(input->data, data, size);
++      input->size = size;
++      input->refs = 1;
++      simple_mtx_init(&input->lock, mtx_plain);
++      _mesa_hash_table_insert(msc->inputs, input->key, input);
++   } else {
++      free(input);
++      input = NULL;
++   }
++   simple_mtx_unlock(&msc->inputs_lock);
++   return input;
++}
++
++static struct kk_msc_input *
++msc_input_ref(struct kk_device *dev, struct kk_msc_input *input)
++{
++   simple_mtx_lock(&dev->msc->inputs_lock);
++   input->refs++;
++   simple_mtx_unlock(&dev->msc->inputs_lock);
++   return input;
++}
++
++static void
++msc_input_unref(struct kk_device *dev, struct kk_msc_input *input)
++{
++   if (!input) return;
++   simple_mtx_lock(&dev->msc->inputs_lock);
++   const bool release = !--input->refs;
++   if (release) _mesa_hash_table_remove_key(dev->msc->inputs, input->key);
++   simple_mtx_unlock(&dev->msc->inputs_lock);
++   if (!release) return;
++   simple_mtx_destroy(&input->lock);
++   free(input->data);
++   free(input);
++}
++
++/* Few inputs are read again once their pipeline is built. */
++static void
++msc_input_pack(struct kk_msc_input *input)
++{
++   simple_mtx_lock(&input->lock);
++   if (!input->packed) {
++      uLongf size = compressBound(input->size);
++      void *data = malloc(size);
++      if (data && compress2(data, &size, input->data, input->size, Z_BEST_SPEED) == Z_OK &&
++          size < input->size) {
++         free(input->data);
++         void *exact = realloc(data, size);
++         input->data = exact ? exact : data;
++         input->packed = size;
++      } else {
++         free(data);
++      }
++   }
++   simple_mtx_unlock(&input->lock);
++}
++
++static nir_shader *
++msc_input_nir(struct kk_msc_input *input, const nir_shader_compiler_options *options)
++{
++   nir_shader *nir = NULL;
++   simple_mtx_lock(&input->lock);
++   void *data = input->packed ? malloc(input->size) : input->data;
++   uLongf size = input->size;
++   if (data && (!input->packed ||
++                (uncompress(data, &size, input->data, input->packed) == Z_OK &&
++                 size == input->size))) {
++      struct blob_reader blob;
++      blob_reader_init(&blob, data, input->size);
++      nir = nir_deserialize(NULL, options, &blob);
++      if (nir && blob.overrun) {
++         ralloc_free(nir);
++         nir = NULL;
++      }
++   }
++   if (input->packed) free(data);
++   simple_mtx_unlock(&input->lock);
++   return nir;
++}
++
+ struct kk_msc_recipe {
+    int refs;
+    simple_mtx_t lock;
+    uint32_t count;
+    struct vk_shader_compile_info infos[MESA_SHADER_STAGES];
+-   void *nir_data[MESA_SHADER_STAGES];
+-   size_t nir_size[MESA_SHADER_STAGES];
++   struct kk_msc_input *input[MESA_SHADER_STAGES];
+    const nir_shader_compiler_options *nir_options[MESA_SHADER_STAGES];
+    struct vk_pipeline_robustness_state robustness[MESA_SHADER_STAGES];
+    bool has_state;
+@@ -59,6 +160,7 @@ msc_recipe_unref(struct kk_device *dev, struct kk_msc_recipe *recipe)
+    simple_mtx_unlock(&dev->msc->lock);
+    if (!release) return;
+    for (unsigned i = 0; i < recipe->count; i++) {
++      msc_input_unref(dev, recipe->input[i]);
+       for (unsigned s = 0; s < recipe->infos[i].set_layout_count; s++)
+          if (recipe->infos[i].set_layouts[s])
+             vk_descriptor_set_layout_unref(&dev->vk, recipe->infos[i].set_layouts[s]);
+@@ -102,27 +204,23 @@ msc_recipe_create(struct kk_device *dev, uint32_t count,
+       recipe->count = i + 1;
+       dst->nir = NULL;
+       dst->portwyn_precomp_nir = NULL;
+-      struct blob nir_blob;
+-      blob_init(&nir_blob);
+-      const struct blob *precomp = sources ? NULL : infos[i].portwyn_precomp_nir;
+       if (sources) {
+          recipe->nir_options[i] = sources[i]->nir_options[0];
+-         blob_write_bytes(&nir_blob, sources[i]->nir_data[0], sources[i]->nir_size[0]);
++         recipe->input[i] = msc_input_ref(dev, sources[i]->input[0]);
+       } else {
++         struct blob nir_blob;
++         blob_init(&nir_blob);
++         const struct blob *precomp = infos[i].portwyn_precomp_nir;
+          recipe->nir_options[i] = infos[i].nir->options;
+          if (!precomp)
+             nir_serialize(&nir_blob, infos[i].nir, false);
++         /* The worker can outlive the pipeline cache entry. Own a copy. */
++         const struct blob *input = precomp ? precomp : &nir_blob;
++         if (!input->out_of_memory)
++            recipe->input[i] = msc_input_create(dev, input->data, input->size);
++         blob_finish(&nir_blob);
+       }
+-      /* The worker can outlive the pipeline cache entry. Own a copy. */
+-      const struct blob *input = precomp ? precomp : &nir_blob;
+-      if (!input->out_of_memory) {
+-         recipe->nir_size[i] = input->size;
+-         recipe->nir_data[i] = ralloc_size(recipe, input->size);
+-         if (recipe->nir_data[i])
+-            memcpy(recipe->nir_data[i], input->data, input->size);
+-      }
+-      blob_finish(&nir_blob);
+-      if (!recipe->nir_data[i])
++      if (!recipe->input[i])
+          goto fail;
+       if (infos[i].robustness) {
+          recipe->robustness[i] = *infos[i].robustness;
+@@ -165,6 +263,23 @@ fail:
+    return NULL;
+ }
+ 
++static void
++msc_recipe_pack(struct kk_msc_recipe *recipe)
++{
++   for (unsigned i = 0; i < recipe->count; i++)
++      msc_input_pack(recipe->input[i]);
++}
++
++static struct kk_msc_recipe *
++msc_retained_recipe(struct kk_device *dev, uint32_t count,
++                    const struct vk_shader_compile_info *infos,
++                    const struct vk_graphics_pipeline_state *state)
++{
++   struct kk_msc_recipe *recipe = msc_recipe_create(dev, count, infos, state, NULL);
++   if (recipe) msc_recipe_pack(recipe);
++   return recipe;
++}
++
+ void
+ kk_msc_shader_ref(struct kk_shader *shader)
+ {

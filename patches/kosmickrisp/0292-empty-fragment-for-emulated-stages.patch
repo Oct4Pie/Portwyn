@@ -1,0 +1,27 @@
+Subject: kk: add an empty fragment function to emulated pipelines
+
+Metal aborts on a mesh pipeline with color attachments and no fragment
+function.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0291.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -3818,6 +3818,16 @@ msc_tess_pipeline(struct kk_device *dev, struct kk_shader **shaders, uint32_t co
+       if (fs)
+          desc.fragmentFunctionDescriptor = msc_tess_function((id<MTLLibrary>)fs->msc.library,
+             @(fs->msc.entry), nil);
++      else if (state->rp->color_attachment_count) {
++         /* Metal aborts on a mesh pipeline with color formats and no fragment
++          * function. */
++         id<MTLLibrary> empty = [[(id<MTLDevice>)dev->mtl_handle
++            newLibraryWithSource:@"fragment void kk_empty_fs() {}"
++                         options:nil error:nil] autorelease];
++         *reason = "empty fragment function failed";
++         if (!empty) return false;
++         desc.fragmentFunctionDescriptor = msc_tess_function(empty, @"kk_empty_fs", nil);
++      }
+       MTL4StaticLinkingDescriptor *object_links = [[MTL4StaticLinkingDescriptor new] autorelease];
+       object_links.functionDescriptors = tessellated ? @[
+          msc_tess_function(stage_in, @"irconverter_stage_in_shader", nil),

@@ -1,0 +1,41 @@
+Subject: kk: keep the index clamp when no primitive crosses the end
+
+The clamp stopped for the rest of the game after any draw that read past its
+index buffer. Only a primitive across the end can differ from the unroll: it
+goes to a tail draw with its own primitive ID, after all instances. The flag is
+now set only when a tail with instances is made.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0304.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -3724,7 +3724,7 @@ kk_init_index_clamp(const void *data)
+       " if (d.count > avail) {\n"
+       "  uint left = avail % p.per;\n"
+       "  uint whole = avail - left;\n"
+-      "  if (left && d.count - whole >= p.per) {\n"
++      "  if (left && d.count - whole >= p.per && d.instances) {\n"
+       "   for (uint v = 0; v < p.per; ++v) {\n"
+       "    ulong at = ulong(d.first) + whole + v;\n"
+       "    p.tail_idx[i * 3 + v] = v >= left ? 0 : p.el == 2 ? "
+@@ -3732,9 +3732,9 @@ kk_init_index_clamp(const void *data)
+       "((const device uint *)p.index)[at];\n"
+       "   }\n"
+       "   t.count = p.per; t.instances = d.instances; t.first = i * 3;\n"
++      "   atomic_store_explicit(p.over, 1, memory_order_relaxed);\n"
+       "  }\n"
+       "  d.count = whole;\n"
+-      "  atomic_store_explicit(p.over, 1, memory_order_relaxed);\n"
+       " }\n"
+       " p.draw[i] = d;\n"
+       " p.tail[i] = t;\n"
+@@ -3765,7 +3765,7 @@ kk_init_index_clamp(const void *data)
+  * with zeros for the missing indices; the ones past it are degenerate.
+  *
+  * The tail restarts the primitive ID and follows every instance of the clamped
+- * draw, so once a draw has read past its index buffer the device goes back to
++ * draw, so once a draw has needed one the device goes back to
+  * kk_unroll_geometry(). */
+ static bool
+ kk_clamp_indices_vertex(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,

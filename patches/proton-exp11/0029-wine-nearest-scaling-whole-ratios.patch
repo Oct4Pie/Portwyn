@@ -1,0 +1,78 @@
+From: Portwyn contributors
+Subject: [PATCH] win32u: Scale fullscreen with nearest only at whole ratios
+
+WINE_FULLSCREEN_INTEGER_SCALING only switches the fullscreen scaler to
+nearest sampling. At other ratios, such as 1280x800 on a 3024x1964
+panel, pixels come out uneven widths. Use nearest only when the output
+is a whole multiple of the game's size on both axes, linear otherwise.
+Covers the Vulkan scaler and the OpenGL framebuffer blit; the OpenGL
+gamma-ramp draw never read the variable.
+
+Base: Valve Wine 4c5e47d409a8.
+Upstream: Valve's experimental_11.0 (9e1b158b), bleeding-edge (fcb90cb0)
+and proton_11.0 still use the variable only as a filter switch. WineHQ
+has no such option: its GL scaler (!11755) always blits linear and
+Vulkan (!8718) leaves scaling to the driver. https://github.com/ValveSoftware/wine/blob/experimental_11.0/dlls/win32u/vulkan.c
+https://gitlab.winehq.org/wine/wine/-/merge_requests/11755
+https://gitlab.winehq.org/wine/wine/-/merge_requests/8718
+---
+
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index 236e35f..a7e0570 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -758,6 +758,13 @@ static void fs_hack_handle_ds_test( int mode, struct wgl_context *ctx, struct fs
+ 
+ #define GAMMA_RAMP_SIZE 256
+ 
++/* Nearest sampling is only even when each source pixel covers a whole number of output pixels. */
++static BOOL is_whole_scale( const RECT *src, const RECT *dst )
++{
++    return src->right > 0 && src->bottom > 0 && dst->right >= src->right && dst->bottom >= src->bottom &&
++           !(dst->right % src->right) && !(dst->bottom % src->bottom);
++}
++
+ static void blit_framebuffer_surface( struct framebuffer_surface *surface )
+ {
+     struct wgl_context *ctx = NtCurrentTeb()->glContext;
+@@ -826,7 +833,7 @@ static void blit_framebuffer_surface( struct framebuffer_surface *surface )
+         funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, surface->base.read_fbo );
+         funcs->p_glReadBuffer( GL_COLOR_ATTACHMENT0 );
+         funcs->p_glBlitFramebuffer( 0, 0, src.right, src.bottom, 0, 0, dst.right, dst.bottom, GL_COLOR_BUFFER_BIT,
+-                                    ctx->integer_scaling ? GL_NEAREST : GL_LINEAR );
++                                    ctx->integer_scaling && is_whole_scale( &src, &dst ) ? GL_NEAREST : GL_LINEAR );
+     }
+     else
+     {
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index f513bcd..077172d 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -167,6 +167,13 @@ static BOOL fs_hack_is_integer(void)
+     return is_int;
+ }
+ 
++/* Nearest sampling is only even when each source pixel covers a whole number of output pixels. */
++static BOOL fs_hack_is_whole_scale( const VkExtent2D *src, const VkExtent2D *dst )
++{
++    return src->width && src->height && dst->width >= src->width && dst->height >= src->height &&
++           !(dst->width % src->width) && !(dst->height % src->height);
++}
++
+ struct fs_hack_image
+ {
+     uint32_t cmd_queue_idx;
+@@ -2734,7 +2741,12 @@ static VkResult init_blit_images( struct vulkan_device *device, struct swapchain
+     uint32_t i;
+ 
+     samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+-    samplerInfo.magFilter = samplerInfo.minFilter = fs_hack_is_integer() ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
++    if (fs_hack_is_integer() && fs_hack_is_whole_scale( &swapchain->extents, &swapchain->host_extents ))
++        samplerInfo.magFilter = samplerInfo.minFilter = VK_FILTER_NEAREST;
++    else
++        samplerInfo.magFilter = samplerInfo.minFilter = VK_FILTER_LINEAR;
++    TRACE( "scaling %s to %s, filter %d\n", debugstr_vkextent2d( &swapchain->extents ),
++           debugstr_vkextent2d( &swapchain->host_extents ), samplerInfo.magFilter );
+     samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+     samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+     samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;

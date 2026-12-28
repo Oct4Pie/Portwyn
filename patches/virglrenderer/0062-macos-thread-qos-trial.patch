@@ -1,0 +1,145 @@
+From 8e2f9df02adcacde1aeeaee0a48b0648aca3ac46 Mon Sep 17 00:00:00 2001
+From: Willie Abrams <willie@pobox.com>
+Date: Sat, 5 Dec 2026 20:40:17 -0600
+Subject: [PATCH] vkr, proxy: run Venus threads at user-initiated QoS on
+ macOS
+
+A spawned process starts with no task role, and macOS caps its threads at
+the default QoS class; a new thread starts at the default class anyway.
+The render server, the workers that run the guest's Vulkan, and the
+proxy's sync thread that retires fences in the VMM then share the CPU
+equally with any busy process. With a default-QoS busy loop on every
+core, a Venus guest's frame rate falls by an order of magnitude.
+
+In the server and workers, take the default application role, which
+lifts the cap, and request user-initiated QoS for the main, ring and
+queue threads. A ring still lowers itself to utility when the guest
+asks for a low priority. The proxy's sync thread requests the same
+QoS, which takes effect when the VMM has a task role.
+
+Signed-off-by: Willie Abrams <willie@pobox.com>
+Assisted-by: LLM (upstream)
+
+Base: utmapp virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e
+with Portwyn through 0061. Adapted from Willie Abrams' macOS changes
+8e2f9df02adc and ce9cec027635 (threaded worker).
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1737
+
+This is opt-in. Use
+the shared helper for the role, request and measured priority. Keep
+0056's existing utility request for low-priority rings.
+Generated-by: LLM (Portwyn adaptation)
+---
+
+--- a/server/main.c
++++ b/server/main.c
+@@ -5,6 +5,9 @@
+ 
+ #include "render_context.h"
+ #include "render_server.h"
++#ifdef __APPLE__
++#include "../src/portwyn_thread_qos.h"
++#endif
+ 
+ /* The main process is the server process.  It enters render_server_main and
+  * never returns except on fatal errors.
+@@ -31,6 +34,9 @@
+ main(int argc, char **argv)
+ {
+    render_log_init();
++#ifdef __APPLE__
++   portwyn_thread_qos("PORTWYN_VKR_USER_INITIATED", "server", true, false);
++#endif
+ 
+    struct render_context_args ctx_args;
+    bool ok = render_server_main(argc, argv, &ctx_args);
+--- a/server/render_client.c
++++ b/server/render_client.c
+@@ -4,6 +4,9 @@
+  */
+ 
+ #include "render_client.h"
++#ifdef __APPLE__
++#include "../src/portwyn_thread_qos.h"
++#endif
+ 
+ #include <unistd.h>
+ 
+@@ -117,6 +120,9 @@
+ render_client_worker_thread(void *thread_data)
+ {
+    const struct render_context_args *ctx_args = thread_data;
++#ifdef __APPLE__
++   portwyn_thread_qos("PORTWYN_VKR_USER_INITIATED", "worker", false, false);
++#endif
+    return render_context_main(ctx_args) ? 0 : -1;
+ }
+ 
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -4,6 +4,9 @@
+  */
+ 
+ #include "proxy_context.h"
++#ifdef __APPLE__
++#include "../portwyn_thread_qos.h"
++#endif
+ 
+ #include <fcntl.h>
+ #include <poll.h>
+@@ -176,6 +179,9 @@
+ proxy_context_sync_thread(void *arg)
+ {
+    struct proxy_context *ctx = arg;
++#ifdef __APPLE__
++   portwyn_thread_qos("PORTWYN_VMM_USER_INITIATED", "proxy", false, false);
++#endif
+    struct pollfd poll_fds[2] = {
+       [0] = {
+          .fd = ctx->sync_thread.fence_eventfd,
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -6,6 +6,9 @@
+ #define LFT_STREAM "host-queue"
+ #include "portwyn_frame_timeline.h"
+ #include "vkr_queue.h"
++#ifdef __APPLE__
++#include "../portwyn_thread_qos.h"
++#endif
+ 
+ #include "venus-protocol/vn_protocol_renderer_queue.h"
+ 
+@@ -177,6 +180,9 @@
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-queue-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++#ifdef __APPLE__
++   portwyn_thread_qos("PORTWYN_VKR_USER_INITIATED", "queue", false, false);
++#endif
+ 
+    mtx_lock(&queue->sync_thread.mutex);
+    while (true) {
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -4,6 +4,9 @@
+  */
+ 
+ #include "vkr_ring.h"
++#ifdef __APPLE__
++#include "../portwyn_thread_qos.h"
++#endif
+ 
+ #define LFT_STREAM "host-decode"
+ #include "portwyn_frame_timeline.h"
+@@ -317,6 +320,11 @@
+       }
+ #endif
+    }
++
++#ifdef __APPLE__
++   portwyn_thread_qos("PORTWYN_VKR_USER_INITIATED", "ring", false,
++                    ring->prio_valid && ring->prio > 0);
++#endif
+ 
+    uint64_t last_submit = vkr_ring_now();
+    uint32_t relax_iter = 0;

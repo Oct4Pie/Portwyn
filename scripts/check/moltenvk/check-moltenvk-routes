@@ -1,0 +1,154 @@
+#!/bin/sh
+# Draw the four-colour picture on every MoltenVK route, without a VM.
+#   check-moltenvk-routes NEW_RESULT_DIR
+# Builds the shipped DXVK, Wine vkd3d and Zink sources for macOS and runs the
+# guest's own test programs on them. The first run takes a few minutes.
+# Not covered: Wine, Venus, VKD3D-Proton and presentation.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/../../.." && pwd)
+runtime_dir=${PORTWYN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+moltenvk_source=${PORTWYN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/upstream/moltenvk-utm"}
+proton_source=${PORTWYN_PROTON_SOURCE_DIR:-"$project_dir/build/upstream/proton-exp11-candidate"}
+proton_build=${PORTWYN_PROTON_BUILD_DIR:-"$project_dir/build/build/proton-exp11-candidate"}
+mesa=${PORTWYN_MESA_SOURCE_DIR:-"$project_dir/build/upstream/mesa-guest-stable-20261009"}
+toolchain=${PORTWYN_KOSMICKRISP_TOOLCHAIN_DIR:-"$project_dir/build/toolchains/kosmickrisp-test"}
+build=${PORTWYN_MOLTENVK_ROUTES_BUILD_DIR:-"$project_dir/build/build/moltenvk-routes"}
+jobs=${PORTWYN_BUILD_JOBS:-$(sysctl -n hw.ncpu)}
+native=$project_dir/tools/tests/probes/moltenvk/native-routes
+vulkan=$moltenvk_source/External/Vulkan-Headers/include
+. "$project_dir/config/guest-mesa-stable.env"
+out=${1:?choose a new result directory}
+test ! -e "$out"
+
+fail() { echo "check-moltenvk-routes: $*" >&2; exit 2; }
+for needed in "$runtime_dir/libMoltenVK.dylib" "$vulkan/vulkan/vulkan.h" "$proton_build/src-dxvk/meson.build" \
+    "$proton_build/src-vkd3d/configure.ac" "$proton_build/obj-vkd3d-x86_64/include/vkd3d_d3d12.h" \
+    "$proton_source/SPIRV-Headers/include" "$mesa/meson.build" "$toolchain/python/bin/meson" \
+    /opt/homebrew/include/SDL3/SDL.h; do
+    test -e "$needed" || fail "missing $needed"
+done
+# shellcheck disable=SC2154
+test "$(git -C "$mesa" rev-parse HEAD)" = "$guest_mesa_stable_revision" || fail 'wrong Mesa revision'
+mkdir -p "$out" "$build"
+out=$(CDPATH="" cd -- "$out" && pwd)
+build=$(CDPATH="" cd -- "$build" && pwd)
+runtime_dir=$(CDPATH="" cd -- "$runtime_dir" && pwd)
+PATH=$toolchain/python/bin:/opt/homebrew/bin:$PATH
+export PATH PYTHONDONTWRITEBYTECODE=1
+
+# patched_source NAME SOURCE IDENTITY PATCH...
+# A copy of the source for this identity; a changed identity starts a new build.
+patched_source() {
+    name=$1 source=$2 identity=$3
+    shift 3
+    if test "$(cat "$build/$name.identity" 2>/dev/null)" != "$identity"; then
+        rm -rf "${build:?}/$name" "$build/$name-build" "$build/$name.identity"
+        cp -cR "$source" "$build/$name"
+        for patch_file; do
+            patch -p1 -s -F0 -d "$build/$name" <"$patch_file" || fail "$patch_file"
+        done
+        printf '%s\n' "$identity" >"$build/$name.identity"
+    fi
+}
+identity() { shasum -a 256 | cut -d ' ' -f 1; }
+
+# OpenGL: Zink with every shipped patch but Linux display ones and 0009, which this Mesa has.
+zink_patches=$(python3 "$project_dir/tools/lib/patch_manifest.py" emit build-zink-guest |
+    sed -n 's/^[a-z0-9_]*_patch="$project_dir\/\(.*\)"$/\1/p' | grep -Ev '/(0004|0006|0009)-')
+test -n "$zink_patches" || fail 'no Zink patches in the manifest'
+cd "$project_dir"
+# shellcheck disable=SC2086
+patched_source mesa "$mesa" "$guest_mesa_stable_revision $(cat $zink_patches "$native/mesa-macos.patch" | identity)" \
+    $zink_patches "$native/mesa-macos.patch"
+mkdir -p "$build/moltenvk/include"
+ln -sfn "$moltenvk_source/MoltenVK/MoltenVK/API" "$build/moltenvk/include/MoltenVK"
+test -e "$build/mesa-build/build.ninja" ||
+    meson setup "$build/mesa-build" "$build/mesa" --buildtype=release --wrap-mode=nodownload \
+        -Dplatforms=macos -Dgallium-drivers=zink -Dvulkan-drivers= -Degl=enabled -Dglx=disabled -Dgbm=disabled \
+        -Dgles1=disabled -Dgles2=enabled -Dllvm=disabled -Dzstd=disabled -Dshader-cache=disabled -Dglvnd=disabled \
+        -Dxmlconfig=disabled -Dexpat=disabled -Dmoltenvk-dir="$build/moltenvk" -Dc_args="-I$vulkan" \
+        >"$out/mesa-setup.log" 2>&1 || fail "see $out/mesa-setup.log"
+ninja -C "$build/mesa-build" -j "$jobs" >"$out/mesa-build.log" 2>&1 || fail "see $out/mesa-build.log"
+
+# Direct3D 8 to 11: DXVK.
+dxvk_files=$(find "$proton_build/src-dxvk" -type f ! -name '*.orig' -exec shasum -a 256 {} + | sort | identity)
+patched_source dxvk "$proton_build/src-dxvk" "$dxvk_files $(identity <"$native/dxvk-macos.patch")" \
+    "$native/dxvk-macos.patch"
+test -e "$build/dxvk-build/build.ninja" ||
+    meson setup "$build/dxvk-build" "$build/dxvk" --buildtype=release --wrap-mode=nodownload \
+        -Dnative_sdl3=enabled -Dnative_sdl2=disabled -Dnative_glfw=disabled -Dnative_xcb=disabled \
+        -Dnative_wayland=disabled >"$out/dxvk-setup.log" 2>&1 || fail "see $out/dxvk-setup.log"
+ninja -C "$build/dxvk-build" -j "$jobs" >"$out/dxvk-build.log" 2>&1 || fail "see $out/dxvk-build.log"
+
+# Direct3D 12: Wine's vkd3d, with the headers and parsers of the Proton build.
+vkd3d=$proton_build/src-vkd3d
+generated=$proton_build/obj-vkd3d-x86_64
+mkdir -p "$out/vkd3d"
+cp "$native/vkd3d-config.h" "$out/vkd3d/config.h"
+find "$vkd3d"/libs/vkd3d "$vkd3d"/libs/vkd3d-common "$vkd3d"/libs/vkd3d-shader "$vkd3d"/libs/vkd3d-utils \
+    "$generated/libs/vkd3d-shader" -name '*.c' ! -name '*_msvc*' ! -name '*_dllmain*' >"$out/vkd3d/sources"
+(cd "$out/vkd3d" && xargs -n 6 -P "$jobs" xcrun clang -c -O1 -w -std=gnu11 -DHAVE_CONFIG_H -DLIBVKD3D_SOURCE \
+    -DLIBVKD3D_SHADER_SOURCE -DLIBVKD3D_UTILS_SOURCE -I. -I"$vkd3d/include" -I"$vkd3d/include/private" \
+    -I"$generated/include" -I"$generated/include/private" -I"$vkd3d/libs/vkd3d" -I"$vkd3d/libs/vkd3d-shader" \
+    -I"$generated/libs/vkd3d-shader" -I"$proton_source/SPIRV-Headers/include" -I"$vulkan" <sources)
+xcrun clang -dynamiclib "$out"/vkd3d/*.o -install_name @rpath/libvkd3d.dylib -o "$out/libvkd3d.dylib"
+
+# The guest programs, unchanged, on a small Win32 and SDL.
+libraries=$build/dxvk-build/src
+direct3d=$build/dxvk/include/native
+xcrun clang -dynamiclib -Wall -I/opt/homebrew/include -I"$vulkan" "$native/sdl.c" \
+    -install_name @rpath/libSDL3.0.dylib -o "$out/libSDL3.0.dylib"
+program() {
+    name=$1 source=$2
+    shift 2
+    xcrun clang -w -I"$native" -I"$direct3d/windows" -I"$direct3d/directx" "$project_dir/guest/$source" \
+        "$native/win32.c" "$@" -L"$out" -lvkd3d -Wl,-rpath,"$out" -Wl,-export_dynamic \
+        -Wl,-rpath,"$libraries/d3d8" -Wl,-rpath,"$libraries/d3d9" -Wl,-rpath,"$libraries/d3d10" \
+        -Wl,-rpath,"$libraries/d3d11" -Wl,-rpath,"$libraries/dxgi" -o "$out/$name"
+}
+program d3d8 legacy-compat/d3d8-window.c "$libraries/d3d8/libdxvk_d3d8.0.dylib"
+program d3d9 legacy-compat/d3d9-window.c "$libraries/d3d9/libdxvk_d3d9.0.dylib"
+program d3d10 legacy-compat/d3d10-window.c "$native/d3d10.c" "$libraries/d3d10/libdxvk_d3d10core.0.dylib" \
+    "$libraries/d3d11/libdxvk_d3d11.0.dylib" "$libraries/dxgi/libdxvk_dxgi.0.dylib"
+program d3d11 d3d11-smoke/d3d11-smoke.c "$libraries/d3d11/libdxvk_d3d11.0.dylib" "$libraries/dxgi/libdxvk_dxgi.0.dylib"
+program d3d12 d3d12-smoke/d3d12-smoke.c "$native/d3d12.c"
+xcrun clang -std=gnu11 -Wall -Wextra -Werror -I"$build/mesa/include" -I"$project_dir/guest/legacy-compat" \
+    "$native/opengl.c" "$build/mesa-build/src/egl/libEGL.1.dylib" -Wl,-rpath,"$build/mesa-build/src/egl" -o "$out/opengl"
+
+ln -s "$runtime_dir/libMoltenVK.dylib" "$out/libvulkan.1.dylib"
+. "$project_dir/scripts/lib/metal-validation"
+status=0
+# route NAME PROGRAM MARKER...: every marker in both validation modes, no error
+# from MoltenVK, and no other Vulkan driver.
+route() {
+    name=$1 log=$out/$2.log
+    program=$out/$2
+    shift 2
+    result=PASS
+    run_both_validation_modes perl -e 'alarm shift; exec @ARGV' 120 /usr/bin/env ${metal_api:-} \
+        DYLD_LIBRARY_PATH="$out:$build/mesa-build/src/gallium/targets/dri" DYLD_PRINT_LIBRARIES=1 \
+        MVK_CONFIG_LOG_LEVEL=1 DXVK_WSI_DRIVER=SDL3 DXVK_LOG_LEVEL=warn DXVK_LOG_PATH=none DXVK_SHADER_CACHE=0 \
+        MESA_LOADER_DRIVER_OVERRIDE=zink LIBGL_DRIVERS_PATH="$build/mesa-build/src/gallium/targets/dri" \
+        "$program" >"$log" 2>&1 || result=FAIL
+    for marker; do
+        test "$(grep -c "$marker" "$log")" = 2 || { echo "missing: $marker"; result=FAIL; }
+    done
+    if grep -E '\[mvk-error\]|PORTWYN_[A-Z_]*FAILED' "$log" | cut -c 1-300 | sort -u | head -n 5 | grep .; then result=FAIL; fi
+    test "$(grep '^dyld\[' "$log" | grep -E 'libMoltenVK|libvulkan|libVkLayer|kosmickrisp' | sed 's/.*> //' | sort -u)" \
+        = "$runtime_dir/libMoltenVK.dylib" || { echo 'wrong Vulkan driver'; result=FAIL; }
+    echo "$result $name"
+    test "$result" = PASS || status=1
+}
+route 'Direct3D 8, DXVK' d3d8 PORTWYN_D3D8_TEXTURE_READBACK_OK PORTWYN_D3D8_WINDOW_OK
+route 'Direct3D 9, DXVK' d3d9 PORTWYN_D3D9_TEXTURE_READBACK_OK PORTWYN_D3D9_WINDOW_OK
+route 'Direct3D 10, DXVK' d3d10 PORTWYN_D3D10_STREAM_OUTPUT_OK PORTWYN_D3D10_TEXTURE_READBACK_OK PORTWYN_D3D10_WINDOW_OK
+route 'Direct3D 11, DXVK' d3d11 PORTWYN_D3D11_TEXTURE_READBACK_OK
+# Metal's API validation stops at vkd3d's unbounded descriptor arrays.
+metal_api=MTL_DEBUG_LAYER=0
+route "Direct3D 12, Wine's vkd3d" d3d12 PORTWYN_D3D12_TEXTURE_READBACK_OK
+metal_api=
+route 'OpenGL and WineD3D, Zink' opengl ZINK_SMOOTH_OK ZINK_FLAT_OK ZINK_D3D9_OK ZINK_D3D9_FLAT_OK ZINK_D3D11_OK \
+    ZINK_D3D10_STREAM_OK ZINK_D3D10_GEOMETRY_OK ZINK_CAPTURED_DRAW_OK ZINK_CAPTURE_OK ZINK_WINED3D_VIEWPORT_OK \
+    ZINK_WINED3D_FILL_OK
+exit "$status"

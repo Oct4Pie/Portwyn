@@ -1,0 +1,36 @@
+Subject: [PATCH] kk: reuse Metal libraries built from identical source
+
+Create source libraries through portwyn_metal4_library(). It keys each
+library by its source and compile options, returns a cached library for an
+exact match, and makes a concurrent request for the same key wait for the
+first compile instead of compiling again.
+
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -183,24 +183,9 @@
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+       NSString *ns_src = [NSString stringWithCString:src encoding:NSASCIIStringEncoding];
+ 
+-      MTLCompileOptions *opts = [[MTLCompileOptions new] autorelease];
+-      opts.languageVersion = (MTLLanguageVersion)msl_version;
+-      opts.mathMode = (MTLMathMode)math_mode;
+-      opts.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)math_fp_fns;
+-
+-      MTL4LibraryDescriptor *desc = [[MTL4LibraryDescriptor new] autorelease];
+-      desc.source = ns_src;
+-      desc.options = opts;
+-
+       NSError *error;
+-      PortwynMetal4Cache *cache = portwyn_metal4_cache(comp);
+-      struct portwyn_metal4_operation op = portwyn_metal4_begin(cache);
+-      if (op.start) op.lookup = op.entered;
+-      id<MTLLibrary> lib = [comp newLibraryWithDescriptor:desc error:&error];
+-      portwyn_metal4_tag_library(lib, ns_src, opts);
+-      portwyn_metal4_end(cache, NO, "source", "request", op);
+-      if (cache && cache->requestLogging)
+-         fprintf(stderr, "PORTWYN_METAL_CACHE:source-library-request=1:success=%d\n", lib != nil);
++      id<MTLLibrary> lib = portwyn_metal4_library(comp, ns_src, (MTLLanguageVersion)msl_version,
++         (MTLMathMode)math_mode, (MTLMathFloatingPointFunctions)math_fp_fns, &error);
+ 
+       if (lib == nil) {
+          fprintf(stderr, "Failed to create MTLLibrary: %s\n", [error.localizedDescription UTF8String]);

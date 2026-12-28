@@ -1,0 +1,46 @@
+Subject: Flush the instruction cache without a system call
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0051
+Upstream: no report or fix found
+
+FEX flushes after each compiled block and link. Linux lets a process do that
+itself for its own memory.
+
+diff --git a/Source/Windows/Common/WinAPI/Alloc.cpp b/Source/Windows/Common/WinAPI/Alloc.cpp
+index ded646b..000f8a9 100644
+--- a/Source/Windows/Common/WinAPI/Alloc.cpp
++++ b/Source/Windows/Common/WinAPI/Alloc.cpp
+@@ -107,7 +107,33 @@ DLLEXPORT_FUNC(WINBOOL, VirtualFree, (void* lpAddress, SIZE_T dwSize, DWORD dwFr
+   return WinAPIReturn(NtFreeVirtualMemory(NtCurrentProcess(), &lpAddress, &dwSize, dwFreeType));
+ }
+ 
++// __builtin___clear_cache calls this for every compiled block and link. Linux lets a process do it without a system call.
++static void ClearOwnICache(uint64_t Begin, uint64_t End) {
++  uint64_t CTR;
++  __asm volatile("mrs %[CTR], CTR_EL0" : [CTR] "=r"(CTR));
++  if (!(CTR & (1ULL << 28))) {
++    const uint64_t Line = 4ULL << ((CTR >> 16) & 15);
++    for (uint64_t Address = Begin & ~(Line - 1); Address < End; Address += Line) {
++      __asm volatile("dc cvau, %[Address]" ::[Address] "r"(Address) : "memory");
++    }
++  }
++  __asm volatile("dsb ish" ::: "memory");
++  if (!(CTR & (1ULL << 29))) {
++    const uint64_t Line = 4ULL << (CTR & 15);
++    for (uint64_t Address = Begin & ~(Line - 1); Address < End; Address += Line) {
++      __asm volatile("ic ivau, %[Address]" ::[Address] "r"(Address) : "memory");
++    }
++    __asm volatile("dsb ish" ::: "memory");
++  }
++  __asm volatile("isb" ::: "memory");
++}
++
+ DLLEXPORT_FUNC(WINBOOL, FlushInstructionCache, (HANDLE hProcess, const void* lpBaseAddress, SIZE_T dwSize)) {
++  if (hProcess == NtCurrentProcess()) {
++    const auto Begin = reinterpret_cast<uint64_t>(lpBaseAddress);
++    ClearOwnICache(Begin, Begin + dwSize);
++    return true;
++  }
+   return WinAPIReturn(NtFlushInstructionCache(hProcess, const_cast<void*>(lpBaseAddress), dwSize));
+ }
+ 

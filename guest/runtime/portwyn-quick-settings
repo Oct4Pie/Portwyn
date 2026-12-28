@@ -1,0 +1,433 @@
+#!/usr/bin/python3
+"""Small guest controls for devices Portwyn actually provides."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+from portwyn_network import internet_connected
+from portwyn_shell import attach_panel, load_style, monitor_geometry, run_panel, symbolic_icon
+
+SETTINGS = "/usr/local/bin/portwyn-settings"
+
+
+def command(*args: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(args, text=True, capture_output=True, timeout=3, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return subprocess.CompletedProcess(args, 1, "", str(error))
+
+
+def mixer_state() -> tuple[int, bool] | None:
+    result = command("/usr/local/bin/portwyn-volume", "state")
+    fields = result.stdout.split()
+    if (result.returncode == 0 and len(fields) == 2
+            and fields[0].isdigit() and fields[1] in ("0", "1")):
+        return min(100, int(fields[0])), fields[1] == "1"
+    return None
+
+
+def brightness_level() -> int | None:
+    result = command("/usr/local/bin/portwyn-display-dimmer", "--get")
+    value = result.stdout.strip()
+    if result.returncode == 0 and value.isdigit() and 20 <= int(value) <= 100:
+        return int(value)
+    return None
+
+
+class QuickSettings(Gtk.Window):
+    def __init__(self) -> None:
+        super().__init__(title="Quick Settings")
+        bounds = monitor_geometry()
+        self.connect("key-press-event", self.on_key)
+        self.connect("destroy", self.on_destroy)
+        self.controls_closed = False
+        self.controls_refreshing = False
+        self.controls_refresh_timeout = 0
+        self.control_revisions = {"volume": 0, "brightness": 0}
+        self.control_drags = {"volume": False, "brightness": False}
+        self.volume_timeout = 0
+        self.brightness_timeout = 0
+
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        frame.get_style_context().add_class("portwyn-panel")
+        frame.set_size_request(320, -1)
+        attach_panel(self, frame, centered=False)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, border_width=12)
+        frame.pack_start(outer, True, True, 0)
+        # Focus rings appear once the keyboard is used, not on open.
+        self.set_focus_visible(False)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_propagate_natural_height(True)
+        scroll.set_max_content_height(max(100, bounds.height - 124))
+        outer.pack_start(scroll, True, True, 0)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        scroll.add(body)
+
+        internet_button = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+        internet_button.get_style_context().add_class("module-button")
+        internet_button.connect("clicked", self.open_settings, "network")
+        body.pack_start(internet_button, False, False, 0)
+        internet = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        internet.get_style_context().add_class("module")
+        internet_button.add(internet)
+        self.network_chip = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.network_chip.get_style_context().add_class("chip")
+        self.network_chip.set_size_request(28, 28)
+        self.network_icon = symbolic_icon("network-offline-symbolic")
+        self.network_icon.set_halign(Gtk.Align.CENTER)
+        self.network_chip.set_center_widget(self.network_icon)
+        internet.pack_start(self.network_chip, False, False, 0)
+        network_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        name = Gtk.Label(label="Internet", xalign=0)
+        name.get_style_context().add_class("title")
+        network_text.pack_start(name, False, False, 0)
+        self.network_value = Gtk.Label(xalign=0)
+        self.network_value.get_style_context().add_class("caption")
+        network_text.pack_start(self.network_value, False, False, 0)
+        internet.pack_start(network_text, True, True, 0)
+        self.show_internet(internet_connected())
+
+        sound = self.control_card(body, "Sound")
+        self.mute = Gtk.ToggleButton()
+        self.mute.get_style_context().add_class("icon")
+        self.mute.set_relief(Gtk.ReliefStyle.NONE)
+        self.mute.get_accessible().set_name("Mute")
+        self.mute.set_tooltip_text("Mute")
+        self.mute_icon = symbolic_icon("audio-volume-high-symbolic")
+        self.mute.add(self.mute_icon)
+        self.volume_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.volume_value = self.slider_row(sound, self.mute, self.volume_scale, "Volume")
+        self.volume_handler = self.volume_scale.connect("value-changed", self.volume_changed)
+        self.mute_handler = self.mute.connect("toggled", self.mute_changed)
+        self.show_volume(mixer_state())
+        self.watch_drag(self.volume_scale, "volume")
+
+        display = self.control_card(body, "Brightness")
+        sun = symbolic_icon("display-brightness-symbolic")
+        sun.set_size_request(28, -1)
+        self.brightness_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 20, 100, 1)
+        self.brightness_value = self.slider_row(display, sun, self.brightness_scale,
+                                                "Brightness")
+        self.brightness_card = display
+        brightness = brightness_level()
+        display.set_no_show_all(brightness is None)
+        self.brightness_scale.set_value(brightness if brightness is not None else 100)
+        self.brightness_value.set_text(f"{brightness}%" if brightness is not None else "")
+        self.brightness_handler = self.brightness_scale.connect(
+            "value-changed", self.brightness_changed)
+        self.watch_drag(self.brightness_scale, "brightness")
+
+        outer.pack_start(Gtk.Separator(), False, False, 0)
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        outer.pack_start(footer, False, False, 0)
+        settings = Gtk.Button()
+        settings_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        settings_box.pack_start(symbolic_icon("emblem-system-symbolic"), False, False, 0)
+        settings_box.pack_start(Gtk.Label(label="Settings…"), False, False, 0)
+        settings.add(settings_box)
+        settings.get_accessible().set_name("Settings…")
+        settings.connect("clicked", self.open_settings)
+        footer.pack_start(settings, False, False, 0)
+        self.settings_button = settings
+        power = Gtk.Button()
+        power_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        power_box.pack_start(symbolic_icon("system-shutdown-symbolic"), False, False, 0)
+        power_box.pack_start(Gtk.Label(label="Shut Down…"), False, False, 0)
+        power.add(power_box)
+        power.get_accessible().set_name("Shut Down…")
+        power.connect("clicked", self.confirm_shutdown)
+        footer.pack_end(power, False, False, 0)
+        self.power_button = power
+        self.shutdown_confirmation = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.shutdown_confirmation.get_style_context().add_class("module")
+        self.shutdown_confirmation.set_no_show_all(True)
+        question = Gtk.Label(label="Shut down the desktop?", xalign=0)
+        question.get_style_context().add_class("title")
+        self.shutdown_confirmation.pack_start(question, False, False, 0)
+        warning = Gtk.Label(label="Open apps will quit. Save your game first.", xalign=0)
+        warning.get_style_context().add_class("caption")
+        self.shutdown_confirmation.pack_start(warning, False, False, 0)
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.shutdown_confirmation.pack_start(actions, False, False, 0)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", self.cancel_shutdown)
+        actions.pack_start(cancel, True, True, 0)
+        shutdown = Gtk.Button(label="Shut Down")
+        shutdown.get_style_context().add_class("destructive-action")
+        shutdown.connect("clicked", self.shutdown)
+        actions.pack_start(shutdown, True, True, 0)
+        outer.pack_start(self.shutdown_confirmation, False, False, 0)
+        self.controls_refresh_timeout = GLib.timeout_add_seconds(1, self.refresh_controls)
+
+    def watch_drag(self, scale: Gtk.Scale, name: str) -> None:
+        scale.connect("button-press-event", lambda *_: self.control_drag(name, True))
+        scale.connect("button-release-event", lambda *_: self.control_drag(name, False))
+        scale.connect("grab-broken-event", lambda *_: self.control_drag(name, False))
+
+    def control_drag(self, name: str, active: bool) -> bool:
+        self.control_drags[name] = active
+        return False
+
+    def refresh_controls(self) -> bool:
+        if self.controls_closed:
+            return False
+        if self.controls_refreshing:
+            return True
+        self.controls_refreshing = True
+        revisions = {
+            name: revision if not getattr(self, f"{name}_timeout")
+            and not self.control_drags[name] else -1
+            for name, revision in self.control_revisions.items()
+        }
+
+        def read_controls() -> None:
+            # Helpers have bounded timeouts. Keep slow/disconnected guest
+            # services off GTK's event loop, with at most one sample in flight.
+            values = {"volume": mixer_state(), "brightness": brightness_level()}
+            GLib.idle_add(self.show_sample, revisions, values, internet_connected())
+
+        threading.Thread(target=read_controls, daemon=True).start()
+        return True
+
+    def show_internet(self, connected: bool) -> None:
+        self.network_icon.set_from_icon_name(
+            "network-wired-symbolic" if connected else "network-offline-symbolic",
+            Gtk.IconSize.MENU)
+        chip = self.network_chip.get_style_context()
+        (chip.add_class if connected else chip.remove_class)("on")
+        self.network_value.set_text("Connected" if connected else "No Connection")
+
+    def show_sample(self, revisions, values, connected):
+        if not self.controls_closed:
+            self.show_internet(connected)
+        return self.show_controls(revisions, values)
+
+    def show_controls(self, revisions, values) -> bool:
+        self.controls_refreshing = False
+        if self.controls_closed:
+            return False
+        for name, value in values.items():
+            # A read begun before the player's edit must not undo that edit.
+            # Holding a slider still also counts as editing.
+            if (revisions[name] != self.control_revisions[name]
+                    or getattr(self, f"{name}_timeout") or self.control_drags[name]):
+                continue
+            if name == "volume":
+                self.show_volume(value)
+            else:
+                if value is None:
+                    self.brightness_card.hide()
+                else:
+                    self.brightness_card.set_no_show_all(False)
+                    self.brightness_card.show_all()
+                    self.brightness_value.set_text(f"{value}%")
+                    self.brightness_scale.handler_block(self.brightness_handler)
+                    self.brightness_scale.set_value(value)
+                    self.brightness_scale.handler_unblock(self.brightness_handler)
+        return False
+
+    def show_volume(self, state: tuple[int, bool] | None) -> None:
+        self.volume_scale.set_sensitive(state is not None)
+        self.mute.set_sensitive(state is not None)
+        if state is None:
+            self.volume_value.set_text("Unavailable")
+            self.update_mute_icon(0, False)
+            return
+        level, muted = state
+        self.volume_scale.handler_block(self.volume_handler)
+        self.volume_scale.set_value(level)
+        self.volume_scale.handler_unblock(self.volume_handler)
+        self.volume_value.set_text(f"{level}%")
+        self.mute.handler_block(self.mute_handler)
+        self.mute.set_active(muted)
+        self.mute.handler_unblock(self.mute_handler)
+        self.update_mute_icon(level, muted)
+
+    def on_destroy(self, *_args: object) -> None:
+        self.controls_closed = True
+        for name in ("controls_refresh_timeout", "volume_timeout", "brightness_timeout"):
+            source = getattr(self, name)
+            if source:
+                GLib.source_remove(source)
+                setattr(self, name, 0)
+
+    def control_card(self, body: Gtk.Box, title: str) -> Gtk.Box:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.get_style_context().add_class("module")
+        body.pack_start(card, False, False, 0)
+        label = Gtk.Label(label=title, xalign=0)
+        label.get_style_context().add_class("heading")
+        card.pack_start(label, False, False, 0)
+        return card
+
+    def slider_row(self, card: Gtk.Box, leading: Gtk.Widget, scale: Gtk.Scale,
+                   name: str) -> Gtk.Label:
+        """Icon, slider and value on one line; every card aligns the same way."""
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        card.pack_start(row, False, False, 0)
+        row.pack_start(leading, False, False, 0)
+        scale.set_digits(0)
+        scale.set_draw_value(False)
+        scale.get_accessible().set_name(name)
+        row.pack_start(scale, True, True, 0)
+        value = Gtk.Label(xalign=1)
+        value.set_width_chars(4)
+        value.get_style_context().add_class("value")
+        row.pack_start(value, False, False, 0)
+        return value
+
+    def update_mute_icon(self, level: int, muted: bool) -> None:
+        sound = ("muted" if muted or level == 0 else "low" if level < 35
+                 else "medium" if level < 70 else "high")
+        self.mute_icon.set_from_icon_name(f"audio-volume-{sound}-symbolic", Gtk.IconSize.MENU)
+        label = "Unmute" if muted else "Mute"
+        self.mute.get_accessible().set_name(label)
+        self.mute.set_tooltip_text(label)
+
+    def on_key(self, _window: Gtk.Window, event: Gdk.EventKey) -> bool:
+        if event.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        return False
+
+    def volume_changed(self, scale: Gtk.Scale) -> None:
+        self.control_revisions["volume"] += 1
+        if self.volume_timeout:
+            GLib.source_remove(self.volume_timeout)
+        level = int(scale.get_value())
+        self.volume_value.set_text(f"{level}%")
+        self.mute.handler_block(self.mute_handler)
+        self.mute.set_active(False)
+        self.mute.handler_unblock(self.mute_handler)
+        self.update_mute_icon(level, False)
+        self.volume_timeout = GLib.timeout_add(120, self.apply_volume, level)
+
+    def apply_volume(self, level: int) -> bool:
+        self.volume_timeout = 0
+        result = command("/usr/local/bin/portwyn-volume", "set", str(level))
+        if result.returncode != 0:
+            self.show_volume(None)
+        return False
+
+    def mute_changed(self, button: Gtk.ToggleButton) -> None:
+        self.control_revisions["volume"] += 1
+        level = int(self.volume_scale.get_value())
+        muted = button.get_active()
+        if self.volume_timeout:
+            GLib.source_remove(self.volume_timeout)
+            self.apply_volume(level)
+        result = command("/usr/local/bin/portwyn-volume", "mute", str(int(muted)))
+        if result.returncode == 0:
+            self.update_mute_icon(level, muted)
+        else:
+            self.show_volume(None)
+
+    def brightness_changed(self, scale: Gtk.Scale) -> None:
+        self.control_revisions["brightness"] += 1
+        self.brightness_value.set_text(f"{int(scale.get_value())}%")
+        if self.brightness_timeout:
+            GLib.source_remove(self.brightness_timeout)
+        self.brightness_timeout = GLib.timeout_add(120, self.apply_brightness, int(scale.get_value()))
+
+    def apply_brightness(self, level: int) -> bool:
+        self.brightness_timeout = 0
+        result = command("/usr/local/bin/portwyn-display-dimmer", "--set", str(level))
+        if result.returncode != 0:
+            self.brightness_scale.set_sensitive(False)
+            self.brightness_value.set_text("Unavailable")
+        return False
+
+    def open_settings(self, _button: Gtk.Button, page: str | None = None) -> None:
+        subprocess.Popen([SETTINGS, *([page] if page else [])], stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+        self.destroy()
+
+    def confirm_shutdown(self, _button: Gtk.Button) -> None:
+        self.settings_button.hide()
+        self.power_button.hide()
+        self.shutdown_confirmation.set_no_show_all(False)
+        self.shutdown_confirmation.show_all()
+
+    def cancel_shutdown(self, _button: Gtk.Button) -> None:
+        self.shutdown_confirmation.hide()
+        self.shutdown_confirmation.set_no_show_all(True)
+        self.settings_button.show()
+        self.power_button.show()
+
+    def shutdown(self, _button: Gtk.Button) -> None:
+        # Steam may need up to 30 seconds to finish writes. The generic
+        # settings command helper has a three-second timeout.
+        subprocess.Popen(["/usr/local/bin/portwyn-shutdown"], stdin=subprocess.DEVNULL)
+        self.destroy()
+
+
+def style_dialog(dialog: Gtk.MessageDialog, destructive=False) -> None:
+    load_style()
+    dialog.get_style_context().add_class("portwyn-dialog")
+    if destructive:
+        dialog.get_widget_for_response(Gtk.ResponseType.OK).get_style_context().add_class(
+            "destructive-action")
+
+
+def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "--confirm":
+        dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION,
+                                   buttons=Gtk.ButtonsType.NONE, text=sys.argv[2])
+        dialog.format_secondary_text(sys.argv[3])
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Restart Steam", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        style_dialog(dialog)
+        response = dialog.run()
+        dialog.destroy()
+        raise SystemExit(0 if response == Gtk.ResponseType.OK else 1)
+    if sys.argv[1:] == ["--shut-down"]:
+        dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION,
+                                   buttons=Gtk.ButtonsType.NONE, text="Shut down the desktop?")
+        dialog.format_secondary_text("Open apps will quit. Save your game first.")
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Shut Down", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        style_dialog(dialog, destructive=True)
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.OK:
+            os.execv("/usr/local/bin/portwyn-shutdown", ["portwyn-shutdown"])
+        return 0
+    if len(sys.argv) == 4 and sys.argv[1] in ("--error", "--info"):
+        kind = Gtk.MessageType.ERROR if sys.argv[1] == "--error" else Gtk.MessageType.INFO
+        dialog = Gtk.MessageDialog(message_type=kind, buttons=Gtk.ButtonsType.CLOSE,
+                                   text=sys.argv[2])
+        dialog.format_secondary_text(sys.argv[3])
+        dialog.set_focus_on_map(False)
+        style_dialog(dialog)
+        dialog.run()
+        dialog.destroy()
+        return 0
+    if sys.argv[1:] in (["--settings"], ["--window"]):
+        os.execv(SETTINGS, [SETTINGS])
+    if sys.argv[1:]:
+        raise SystemExit(
+            "usage: portwyn-quick-settings [--settings|--window|--shut-down|--error|--info|--confirm TITLE MESSAGE]")
+    return run_panel("org.portwyn.QuickSettings", QuickSettings)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as error:
+        print(f"Portwyn quick settings failed: {error}", file=sys.stderr)
+        raise SystemExit(1) from error

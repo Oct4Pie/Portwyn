@@ -1,0 +1,251 @@
+Subject: [PATCH] vkd3d: count bindings per recorded list in the Portwyn probe
+
+Base: 30b0eb9bc12dc9f40e1a33a2be8c87cf0846447b
+Diagnostic build only. Compare setter arguments within a recording, counting
+first, repeated and changed values separately. Observe the ordinary Vulkan
+emission sites too. No command is elided. Do not use for timing.
+
+Upstream:
+https://github.com/HansKristian-Work/vkd3d-proton/pull/3017
+https://github.com/HansKristian-Work/vkd3d-proton/pull/2640
+https://github.com/HansKristian-Work/vkd3d-proton/blob/f5210c14b390d2d8000f5d234a3e4d97b3e6d415/libs/vkd3d/command.c
+
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 2fa163c..8d0493f 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -6852,6 +6852,17 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(d3d12_command_list_ifa
+     d3d12_command_list_flush_dgc_batch(list);
+     d3d12_command_list_update_conditional_rendering_state(list, true);
+ 
++#define PORTWYN_TRIPLE(v) (v)[0], (v)[1], (v)[2]
++#define PORTWYN_FIELDS(c) PORTWYN_TRIPLE((c).pso), PORTWYN_TRIPLE((c).table), \
++        PORTWYN_TRIPLE((c).constants), PORTWYN_TRIPLE((c).descriptor), (c).binds, (c).pushes, (c).signatures
++#define PORTWYN_FORMAT " %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u"
++    INFO("PORTWYN_RECORD_V1 %u %u %u %u %u %u" PORTWYN_FORMAT PORTWYN_FORMAT "\n",
++            list->draws, list->indirects, list->heaps, list->blocks, list->offset_pushes, list->va_pushes,
++            PORTWYN_FIELDS(list->counts[0]), PORTWYN_FIELDS(list->counts[1]));
++#undef PORTWYN_FORMAT
++#undef PORTWYN_FIELDS
++#undef PORTWYN_TRIPLE
++
+ #ifdef VKD3D_ENABLE_PROFILING
+     vkd3d_timestamp_profiler_end_command_buffer(list->device->timestamp_profiler, list);
+ #endif
+@@ -7118,6 +7129,7 @@ static void d3d12_command_list_reset_api_state(struct d3d12_command_list *list,
+     d3d12_command_list_iface *iface = &list->ID3D12GraphicsCommandList_iface;
+     unsigned int i;
+ 
++    memset(list->seen, 0, sizeof(list->seen));
+     list->index_buffer.dxgi_format = DXGI_FORMAT_UNKNOWN;
+ 
+     list->is_inside_render_pass = false;
+@@ -7236,6 +7248,9 @@ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *l
+ static void d3d12_command_list_reset_state(struct d3d12_command_list *list,
+         ID3D12PipelineState *initial_pipeline_state)
+ {
++    memset(list->counts, 0, sizeof(list->counts));
++    list->draws = list->indirects = list->heaps = 0;
++    list->blocks = list->offset_pushes = list->va_pushes = 0;
+     d3d12_command_list_reset_api_state(list, initial_pipeline_state);
+     d3d12_command_list_reset_internal_state(list);
+ }
+@@ -7460,6 +7475,7 @@ static bool d3d12_command_list_update_compute_pipeline(struct d3d12_command_list
+ 
+     if (list->command_buffer_pipeline != list->state->compute.vk_pipeline)
+     {
++        list->counts[1].binds++;
+         VK_CALL(vkCmdBindPipeline(list->cmd.vk_command_buffer,
+                 vk_bind_point_from_pipeline_type(list->state->pipeline_type),
+                 list->state->compute.vk_pipeline));
+@@ -7673,6 +7689,7 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
+ 
+     if (list->command_buffer_pipeline != vk_pipeline)
+     {
++        list->counts[0].binds++;
+         VK_CALL(vkCmdBindPipeline(list->cmd.vk_command_buffer,
+                 vk_bind_point_from_pipeline_type(list->state->pipeline_type),
+                 vk_pipeline));
+@@ -7796,6 +7813,7 @@ static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_comm
+     }
+     else if (push_stages)
+     {
++        list->offset_pushes++;
+         VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer,
+                 layout, push_stages,
+                 root_signature->descriptor_table_offset,
+@@ -8024,6 +8042,7 @@ static void d3d12_command_list_update_root_constants(struct d3d12_command_list *
+         {
+             root_parameter_index = vkd3d_bitmask_iter64(&bindings->root_constant_dirty_mask);
+             root_constant = root_signature_get_32bit_constants(root_signature, root_parameter_index);
++            list->counts[bindings == &list->compute_bindings].pushes++;
+             VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer,
+                     layout, push_stages,
+                     root_constant->constant_index * sizeof(uint32_t),
+@@ -8156,6 +8175,7 @@ static void d3d12_command_list_update_root_descriptors(struct d3d12_command_list
+ 
+     if (root_signature_flags & VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK)
+     {
++        list->blocks++;
+         d3d12_command_list_fetch_root_parameter_uniform_block_data(list, bindings, ptr_root_parameter_data);
+ 
+         /* Reset dirty flags to avoid redundant updates in the future.
+@@ -8182,6 +8202,7 @@ static void d3d12_command_list_update_root_descriptors(struct d3d12_command_list
+         }
+         else if (push_stages)
+         {
++            list->va_pushes++;
+             VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer,
+                     layout, push_stages,
+                     0, va_count * sizeof(*root_parameter_data.root_descriptor_vas),
+@@ -9146,6 +9167,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_lis
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     struct vkd3d_scratch_allocation scratch;
+ 
++    list->draws++;
+     TRACE("iface %p, vertex_count_per_instance %u, instance_count %u, "
+             "start_vertex_location %u, start_instance_location %u.\n",
+             iface, vertex_count_per_instance, instance_count,
+@@ -9215,6 +9237,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     struct vkd3d_scratch_allocation scratch;
+ 
++    list->draws++;
+     TRACE("iface %p, index_count_per_instance %u, instance_count %u, start_vertex_location %u, "
+             "base_vertex_location %d, start_instance_location %u.\n",
+             iface, index_count_per_instance, instance_count, start_vertex_location,
+@@ -13051,6 +13074,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPipelineState(d3d12_command_
+     struct vkd3d_pipeline_bindings *bindings;
+     unsigned int i;
+ 
++    if (state)
++        list->counts[state->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE]
++                .pso[!list->state ? 0 : list->state == state ? 1 : 2]++;
++
+     TRACE("iface %p, pipeline_state %p.\n", iface, pipeline_state);
+ 
+     if ((TRACE_ON() || list->device->debug_ring.active) && state)
+@@ -14590,6 +14617,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetDescriptorHeaps(d3d12_comman
+     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+     UINT i;
+ 
++    list->heaps++;
++    list->seen[0].tables = list->seen[1].tables = 0;
++
+     TRACE("iface %p, heap_count %u, heaps %p.\n", iface, heap_count, heaps);
+ 
+     /* We don't capture heap state as part of DGC batch. */
+@@ -14620,6 +14650,8 @@ static void d3d12_command_list_set_root_signature(struct d3d12_command_list *lis
+     if (bindings->root_signature == root_signature)
+         return;
+ 
++    list->counts[bindings == &list->compute_bindings].signatures++;
++    memset(&list->seen[bindings == &list->compute_bindings], 0, sizeof(list->seen[0]));
+     bindings->root_signature = root_signature;
+     bindings->static_sampler_set = VK_NULL_HANDLE;
+ 
+@@ -14682,6 +14714,22 @@ static inline void d3d12_command_list_validate_heap_index(struct d3d12_command_l
+ }
+ #endif
+ 
++static void portwyn_record_address(struct d3d12_command_list *list, struct vkd3d_pipeline_bindings *bindings,
++        unsigned int index, uint64_t value, bool table)
++{
++    unsigned int slot = bindings == &list->compute_bindings;
++    struct portwyn_seen *seen = &list->seen[slot];
++    uint64_t *mask = table ? &seen->tables : &seen->descriptors;
++    uint64_t *previous = table ? seen->handles : seen->addresses;
++    unsigned int *counts = table ? list->counts[slot].table : list->counts[slot].descriptor;
++
++    if (index >= D3D12_MAX_ROOT_COST)
++        return;
++    counts[!(*mask & (1ull << index)) ? 0 : previous[index] == value ? 1 : 2]++;
++    previous[index] = value;
++    *mask |= 1ull << index;
++}
++
+ static inline void d3d12_command_list_set_descriptor_table_embedded(struct d3d12_command_list *list,
+         struct vkd3d_pipeline_bindings *bindings, unsigned int index,
+         D3D12_GPU_DESCRIPTOR_HANDLE base_descriptor,
+@@ -14703,6 +14751,7 @@ static inline void d3d12_command_list_set_descriptor_table_embedded(struct d3d12
+         return;
+     }
+ 
++    portwyn_record_address(list, bindings, index, base_descriptor.ptr, true);
+     bindings->descriptor_tables[index] = d3d12_desc_heap_offset_from_embedded_gpu_handle(
+             base_descriptor, cbv_srv_uav_size_log2, sampler_size_log2);
+ 
+@@ -14742,6 +14791,7 @@ static inline void d3d12_command_list_set_descriptor_table(struct d3d12_command_
+     }
+ 
+     assert(index < ARRAY_SIZE(bindings->descriptor_tables));
++    portwyn_record_address(list, bindings, index, base_descriptor.ptr, true);
+     bindings->descriptor_tables[index] = d3d12_desc_heap_offset_from_gpu_handle(base_descriptor);
+ 
+     if (root_signature)
+@@ -14833,6 +14883,16 @@ static void d3d12_command_list_set_root_constants(struct d3d12_command_list *lis
+     VKD3D_UNUSED unsigned int i;
+ 
+     c = root_signature_get_32bit_constants(root_signature, index);
++    if (count && count <= 64 && c->constant_index + offset <= 64 - count)
++    {
++        unsigned int slot = bindings == &list->compute_bindings;
++        unsigned int start = c->constant_index + offset;
++        uint64_t mask = (UINT64_MAX >> (64 - count)) << start;
++        bool known = (list->seen[slot].words & mask) == mask;
++        list->counts[slot].constants[!known ? 0 :
++                memcmp(&bindings->root_constants[start], data, count * sizeof(uint32_t)) ? 2 : 1]++;
++        list->seen[slot].words |= mask;
++    }
+     memcpy(&bindings->root_constants[c->constant_index + offset], data, count * sizeof(uint32_t));
+ 
+     bindings->root_constant_dirty_mask |= 1ull << index;
+@@ -14985,6 +15045,7 @@ static void d3d12_command_list_set_root_descriptor(struct d3d12_command_list *li
+ {
+     struct vkd3d_root_descriptor_info *descriptor = &bindings->root_descriptors[index];
+ 
++    portwyn_record_address(list, bindings, index, gpu_address, false);
+     if (bindings->root_signature->root_descriptor_raw_va_mask & (1ull << index))
+         d3d12_command_list_set_root_descriptor_va(list, descriptor, gpu_address);
+     else
+@@ -18833,6 +18894,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
+     uint32_t unrolled_stride;
+     unsigned int i;
+ 
++    list->indirects++;
++    memset(list->seen, 0, sizeof(list->seen));
+     TRACE("iface %p, command_signature %p, max_command_count %u, arg_buffer %p, "
+             "arg_buffer_offset %#"PRIx64", count_buffer %p, count_buffer_offset %#"PRIx64".\n",
+             iface, command_signature, max_command_count, arg_buffer, arg_buffer_offset,
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 38d2a13..fa14f78 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -3442,11 +3442,27 @@ struct vkd3d_dgc_batch
+     size_t draws_count;
+ };
+ 
++struct portwyn_seen
++{
++    uint64_t tables, descriptors, words;
++    uint64_t handles[D3D12_MAX_ROOT_COST], addresses[D3D12_MAX_ROOT_COST];
++};
++
++struct portwyn_counts
++{
++    unsigned int pso[3], table[3], constants[3], descriptor[3];
++    unsigned int binds, pushes, signatures;
++};
++
+ struct d3d12_command_list
+ {
+     d3d12_command_list_iface ID3D12GraphicsCommandList_iface;
+     d3d12_command_list_vkd3d_ext_iface ID3D12GraphicsCommandListExt_iface;
+     LONG refcount;
+ 
++    struct portwyn_seen seen[2];
++    struct portwyn_counts counts[2];
++    unsigned int draws, indirects, heaps, blocks, offset_pushes, va_pushes;
++
+     D3D12_COMMAND_LIST_TYPE type;
+     VkQueueFlags vk_queue_flags;

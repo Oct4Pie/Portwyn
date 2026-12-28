@@ -1,0 +1,191 @@
+Subject: Set the invalid flag of FIST and FUCOM like x86
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0089
+Upstream: none found for full precision. Reduced precision has the same gap:
+https://github.com/FEX-Emu/FEX/pull/6083 and
+https://github.com/FEX-Emu/FEX/issues/5868 (open)
+
+FIST to 16 bits looked at the exponent before rounding, so -32768 was invalid.
+The conversion decides now, after rounding. FUCOM, FUCOMP, FUCOMPP, FUCOMI and
+FUCOMIP are invalid only for a signalling NaN. FCOM and FTST are as before.
+
+diff --git a/FEXCore/Source/Common/SoftFloat.h b/FEXCore/Source/Common/SoftFloat.h
+index 0613b47..a5d6ac1 100644
+--- a/FEXCore/Source/Common/SoftFloat.h
++++ b/FEXCore/Source/Common/SoftFloat.h
+@@ -308,12 +308,15 @@ struct FEX_PACKED X80SoftFloat {
+ 
+   FEXCORE_PRESERVE_ALL_ATTR static void
+   FCMP(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs, bool* eq, bool* lt, bool* nan) {
++    // Only this one leaves the invalid flag alone for a quiet NaN, as FUCOM must.
+     *eq = extF80_eq(state, lhs, rhs);
++    const auto Flags = state->exceptionFlags;
+     *lt = extF80_lt(state, lhs, rhs);
+ 
+     // Use IEEE 754 semantics: unordered if neither <, =, nor > is true
+     // This is more reliable than custom NaN detection
+     bool gt = !(*eq) && !(*lt) && extF80_le(state, rhs, lhs);
++    state->exceptionFlags = Flags;
+     *nan = !(*eq) && !(*lt) && !gt;
+   }
+ 
+@@ -550,9 +553,14 @@ struct FEX_PACKED X80SoftFloat {
+   }
+ 
+   int16_t ToI16(softfloat_state* state) const {
+-    auto rv = extF80_to_i32(state, *this, state->roundingMode, false);
++    return ToI16(state, state->roundingMode);
++  }
++
++  int16_t ToI16(softfloat_state* state, uint_fast8_t RoundingMode) const {
++    auto rv = extF80_to_i32(state, *this, RoundingMode, false);
+     if (rv > INT16_MAX || rv < INT16_MIN) {
+       ///< Indefinite value for 16-bit conversions.
++      state->exceptionFlags |= softfloat_flag_invalid;
+       return INT16_MIN;
+     } else {
+       return rv;
+diff --git a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
+index 5c0e656..87df5c6 100644
+--- a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
++++ b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
+@@ -142,14 +142,7 @@ struct OpHandlers<IR::OP_F80CVTINT> {
+   FEXCORE_PRESERVE_ALL_ATTR static int16_t handle2t(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame};
+-    auto rv = extF80_to_i32(&State.State, X80SoftFloat(src), softfloat_round_minMag, false);
+-
+-    if (rv > INT16_MAX || rv < INT16_MIN) {
+-      ///< Indefinite value for 16-bit conversions.
+-      return INT16_MIN;
+-    } else {
+-      return rv;
+-    }
++    return X80SoftFloat(src).ToI16(&State.State, softfloat_round_minMag);
+   }
+ 
+   FEXCORE_PRESERVE_ALL_ATTR static int32_t handle4t(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index a742363..1693bab 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -804,6 +804,8 @@ public:
+     FLAGS_RFLAGS,
+   };
+   void FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, FCOMIFlags WhichFlags, bool PopTwice);
++  void FUCOMI(OpcodeArgs, FCOMIFlags WhichFlags, bool PopTwice);
++  void FCOMIImpl(OpcodeArgs, IR::OpSize Width, bool Integer, FCOMIFlags WhichFlags, bool PopTwice, bool Quiet);
+ 
+   // F64 X87 Ops
+   void FADDF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpResult ResInST0);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+index 7cb516d..5c68543 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+@@ -159,30 +159,7 @@ void OpDispatchBuilder::FIST(OpcodeArgs, bool Truncate) {
+   const auto Size = OpSizeFromSrc(Op);
+   Ref Data = _ReadStackValue(0);
+ 
+-  // For 16-bit integers, we need to manually check for overflow
+-  // since _F80CVTInt doesn't handle 16-bit overflow detection properly
+-  if (Size == OpSize::i16Bit) {
+-    // Extract the 80-bit float value to check for special cases
+-    // Get the upper 64 bits which contain sign and exponent and then the exponent from upper.
+-    Ref Upper = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Data, 1);
+-    Ref Exponent = _And(OpSize::i64Bit, Upper, Constant(0x7fff));
+-
+-    // Check for NaN/Infinity: exponent = 0x7fff
+-    SaveNZCV();
+-    SubWithFlags(OpSize::i64Bit, Exponent, 0x7fff);
+-    Ref IsSpecial = _NZCVSelect01(CondClass::EQ);
+-
+-    // For overflow detection, check if exponent indicates a value >= 2^15
+-    // Biased exponent for 2^15 is 0x3fff + 15 = 0x400e
+-    SubWithFlags(OpSize::i64Bit, Exponent, 0x400e);
+-    Ref IsOverflow = _NZCVSelect01(CondClass::UGE);
+-
+-    // Set Invalid Operation flag if overflow or special value
+-    // The x87 exception flags are sticky. Preserve earlier result
+-    Ref InvalidFlag = _Or(OpSize::i64Bit, IsSpecial, IsOverflow);
+-    SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Or(OpSize::i32Bit, GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC), InvalidFlag));
+-  }
+-
++  // Sets the invalid flag for a NaN or a rounded value that does not fit.
+   Data = _F80CVTInt(Size, Data, Truncate);
+ 
+   StoreResultGPR_WithOpSize(Op, Op->Dest, Data, Size, OpSize::i8Bit,
+@@ -657,6 +634,15 @@ void OpDispatchBuilder::X87FYL2X(OpcodeArgs, bool IsFYL2XP1) {
+ }
+ 
+ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::FCOMIFlags WhichFlags, bool PopTwice) {
++  FCOMIImpl(Op, Width, Integer, WhichFlags, PopTwice, false);
++}
++
++void OpDispatchBuilder::FUCOMI(OpcodeArgs, OpDispatchBuilder::FCOMIFlags WhichFlags, bool PopTwice) {
++  FCOMIImpl(Op, OpSize::f80Bit, false, WhichFlags, PopTwice, true);
++}
++
++void OpDispatchBuilder::FCOMIImpl(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::FCOMIFlags WhichFlags, bool PopTwice,
++                                  bool Quiet) {
+   Ref arg {};
+   Ref b {};
+ 
+@@ -708,9 +694,12 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
+     SetRFLAG<FEXCore::X86State::RFLAG_AF_RAW_LOC>(Constant(0));
+   }
+ 
+-  // Set Invalid Operation flag when unordered (NaN comparison)
++  // The comparison itself sets the invalid flag for a signalling NaN. FCOM also
++  // sets it for a quiet one, FUCOM doesn't.
+   // The x87 exception flags are sticky. Preserve earlier result
+-  SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Or(OpSize::i32Bit, GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC), HostFlag_Unordered));
++  if (!Quiet) {
++    SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Or(OpSize::i32Bit, GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC), HostFlag_Unordered));
++  }
+ 
+   if (PopTwice) {
+     _PopStackDestroy();
+diff --git a/FEXCore/Source/Interface/Core/X86Tables/X87Tables.cpp b/FEXCore/Source/Interface/Core/X86Tables/X87Tables.cpp
+index 1f52c6f..ad4e575 100644
+--- a/FEXCore/Source/Interface/Core/X86Tables/X87Tables.cpp
++++ b/FEXCore/Source/Interface/Core/X86Tables/X87Tables.cpp
+@@ -402,7 +402,7 @@ constexpr std::array<DispatchTableEntry, 140> X87F80OpTable = {{
+   {OPD(0xDA, 0xD8), 8, &OpDispatchBuilder::X87FCMOV},
+   // E0 = Invalid
+   // E8 = Invalid
+-  {OPD(0xDA, 0xE9), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FCOMI, OpSize::f80Bit, false, OpDispatchBuilder::FCOMIFlags::FLAGS_X87, true>},
++  {OPD(0xDA, 0xE9), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FUCOMI, OpDispatchBuilder::FCOMIFlags::FLAGS_X87, true>},
+   // EA = Invalid
+   // F0 = Invalid
+   // F8 = Invalid
+@@ -432,8 +432,7 @@ constexpr std::array<DispatchTableEntry, 140> X87F80OpTable = {{
+   {OPD(0xDB, 0xE2), 1, &OpDispatchBuilder::FNCLEX},
+   {OPD(0xDB, 0xE3), 1, &OpDispatchBuilder::FNINIT},
+   // E4 = Invalid
+-  {OPD(0xDB, 0xE8), 8,
+-   &OpDispatchBuilder::Bind<&OpDispatchBuilder::FCOMI, OpSize::f80Bit, false, OpDispatchBuilder::FCOMIFlags::FLAGS_RFLAGS, false>},
++  {OPD(0xDB, 0xE8), 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FUCOMI, OpDispatchBuilder::FCOMIFlags::FLAGS_RFLAGS, false>},
+   {OPD(0xDB, 0xF0), 8,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::FCOMI, OpSize::f80Bit, false, OpDispatchBuilder::FCOMIFlags::FLAGS_RFLAGS, false>},
+ 
+@@ -490,8 +489,8 @@ constexpr std::array<DispatchTableEntry, 140> X87F80OpTable = {{
+   {OPD(0xDD, 0xD0), 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FSTToStack>},
+   {OPD(0xDD, 0xD8), 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FSTToStack>},
+ 
+-  {OPD(0xDD, 0xE0), 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FCOMI, OpSize::f80Bit, false, OpDispatchBuilder::FCOMIFlags::FLAGS_X87, false>},
+-  {OPD(0xDD, 0xE8), 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FCOMI, OpSize::f80Bit, false, OpDispatchBuilder::FCOMIFlags::FLAGS_X87, false>},
++  {OPD(0xDD, 0xE0), 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FUCOMI, OpDispatchBuilder::FCOMIFlags::FLAGS_X87, false>},
++  {OPD(0xDD, 0xE8), 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FUCOMI, OpDispatchBuilder::FCOMIFlags::FLAGS_X87, false>},
+ 
+   {OPDReg(0xDE, 0) | 0x00, 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FADD, OpSize::i16Bit, true, OpDispatchBuilder::OpResult::RES_ST0>},
+ 
+@@ -546,8 +545,7 @@ constexpr std::array<DispatchTableEntry, 140> X87F80OpTable = {{
+   {OPD(0xDF, 0xD8), 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FSTToStack>},
+ 
+   {OPD(0xDF, 0xE0), 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::X87FNSTSW, true>},
+-  {OPD(0xDF, 0xE8), 8,
+-   &OpDispatchBuilder::Bind<&OpDispatchBuilder::FCOMI, OpSize::f80Bit, false, OpDispatchBuilder::FCOMIFlags::FLAGS_RFLAGS, false>},
++  {OPD(0xDF, 0xE8), 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FUCOMI, OpDispatchBuilder::FCOMIFlags::FLAGS_RFLAGS, false>},
+   {OPD(0xDF, 0xF0), 8,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::FCOMI, OpSize::f80Bit, false, OpDispatchBuilder::FCOMIFlags::FLAGS_RFLAGS, false>},
+ }};

@@ -1,0 +1,68 @@
+Subject: kk: draw geometry invocations in order after tessellation
+
+The tessellator's mesh groups draw one invocation for all triangles of an object
+group before the next, so overlapping triangles came out in the wrong order.
+Run the invocations as a loop in one invocation. Shaders that write each
+invocation to its own layer are left alone, and those that would write more than
+256 vertices use Metal text as before.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0370.
+Upstream: main has no shader converter path.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4469,6 +4469,8 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+       if (linked[i].nir)
+          nir_shader_gather_info(linked[i].nir, nir_shader_get_entrypoint(linked[i].nir));
+    }
++   if (!cached && ok && tcs >= 0 && gs >= 0 && msc_invocations_need_order(infos[gs].nir))
++      msc_merge_invocations(linked[gs].nir);
+    if (!cached && ok && primitive_id >= 0) {
+       msc_move_primitive_id(linked[gs].nir, linked[fs].nir, primitive_id);
+       if (provoking & VARYING_BIT_PRIMITIVE_ID)
+diff --git a/src/kosmickrisp/vulkan/kk_msc_geometry.h b/src/kosmickrisp/vulkan/kk_msc_geometry.h
+--- a/src/kosmickrisp/vulkan/kk_msc_geometry.h
++++ b/src/kosmickrisp/vulkan/kk_msc_geometry.h
+@@ -232,3 +232,40 @@ msc_invocations_need_order(nir_shader *gs)
+    }
+    return !layers;
+ }
++
++/* The tessellator's mesh groups draw one invocation for all triangles of an
++ * object group before the next. A loop in one invocation keeps their order. */
++static void
++msc_merge_invocations(nir_shader *gs)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(gs);
++   const unsigned invocations = gs->info.gs.invocations;
++   NIR_PASS(_, gs, nir_lower_variable_initializers, nir_var_function_temp | nir_var_shader_temp);
++   nir_variable *index = nir_local_variable_create(impl, glsl_uint_type(), "invocation");
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic) continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_load_invocation_id &&
++             (intr->intrinsic != nir_intrinsic_load_deref ||
++              !msc_is_invocation_id(nir_get_scalar(&intr->def, 0)))) continue;
++         nir_builder b = nir_builder_at(nir_before_instr(instr));
++         nir_def_replace(&intr->def, nir_load_var(&b, index));
++      }
++   }
++   nir_cf_list body;
++   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   nir_store_var(&b, index, nir_imm_int(&b, 0), 1);
++   nir_loop *loop = nir_push_loop(&b);
++   nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, index), invocations));
++   nir_cf_reinsert(&body, b.cursor);
++   b.cursor = nir_after_cf_list(&loop->body);
++   if (gs->info.gs.output_primitive != MESA_PRIM_POINTS) nir_end_primitive(&b, 0);
++   nir_store_var(&b, index, nir_iadd_imm(&b, nir_load_var(&b, index), 1), 1);
++   nir_pop_loop(&b, loop);
++   nir_progress(true, impl, nir_metadata_none);
++   gs->info.gs.vertices_out *= invocations;
++   gs->info.gs.invocations = 1;
++   nir_shader_gather_info(gs, impl);
++}

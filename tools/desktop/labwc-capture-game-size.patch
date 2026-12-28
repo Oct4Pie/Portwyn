@@ -1,0 +1,52 @@
+From: Portwyn contributors
+Subject: xwayland: keep the size a Windows program asks for
+Base: labwc 6ab9d3fe464b, after labwc-capture-missing-layer-surface.patch.
+Upstream: shrinks every new window to the usable area since
+https://github.com/labwc/labwc/pull/3439 (same on master, 2026-12-24)
+
+A 1280x720 game window on a 1280x720 desktop became 1278x682 and the picture
+was squeezed. portwyn-window-control makes such windows fullscreen, but saw
+only the shrunk size, which fits.
+
+--- a/src/xwayland.c
++++ b/src/xwayland.c
+@@ -3,6 +3,8 @@
+ #include "xwayland.h"
+ #include <assert.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <strings.h>
+ #include <time.h>
+ #include <wlr/types/wlr_compositor.h>
+ #include <wlr/types/wlr_output_layout.h>
+@@ -229,6 +231,19 @@
+ 		view->pending.y + view->pending.height / 2));
+ }
+ 
++/*
++ * Same rule as is_game_window() in portwyn-window-control, which makes these
++ * windows fullscreen when they can't fit. It has to see the size they asked for.
++ */
++static bool
++is_wine_program(const char *class)
++{
++	size_t len = class ? strlen(class) : 0;
++	return len && (!strncmp(class, "steam_app_", 10)
++		|| !strcmp(class, "steam_proton")
++		|| (len >= 4 && !strcasecmp(class + len - 4, ".exe")));
++}
++
+ static void
+ ensure_initial_geometry_and_output(struct view *view)
+ {
+@@ -277,7 +292,9 @@
+ 		view_set_ssd_mode(view, LAB_SSD_MODE_NONE);
+ 	}
+ 
+-	view_constrain_size_to_that_of_usable_area(view);
++	if (!is_wine_program(xsurface->class)) {
++		view_constrain_size_to_that_of_usable_area(view);
++	}
+ 
+ 	if (!has_position) {
+ 		view_place_by_policy(view, /* allow_cursor */ true,

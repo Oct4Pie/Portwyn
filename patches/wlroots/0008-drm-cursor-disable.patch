@@ -1,0 +1,40 @@
+From: Portwyn contributors
+Subject: [LOCAL] backend/drm: avoid repeated cursor disables (wlroots 0.20.3)
+Upstream: https://gitlab.freedesktop.org/wlroots/wlroots/-/merge_requests/5454
+Commit: 65197727e7965c0f1e9728092cfdcf4afbe3b691 (open, checked 2026-12-12)
+
+Rebase of tools/wlroots-cursor-disable.patch onto 0.20.3. Records the cursor
+state after a successful atomic commit and skips disabling an
+already-disabled cursor plane outside modesets, which avoids EBUSY page
+flips while the cursor is hidden.
+
+--- a/backend/drm/atomic.c
++++ b/backend/drm/atomic.c
+@@ -425,6 +425,7 @@
+ 	}
+ 
+ 	conn->colorspace = state->colorspace;
++	crtc->cursor_disabled = !state->active || !drm_connector_is_cursor_visible(conn);
+ }
+ 
+ void drm_atomic_connector_rollback_commit(struct wlr_drm_connector_state *state) {
+@@ -555,7 +556,7 @@
+ 					atomic_add(atom, crtc->cursor->id,
+ 						crtc->cursor->props.hotspot_y, conn->cursor_hotspot_y);
+ 				}
+-			} else {
++			} else if (modeset || !crtc->cursor_disabled) {
+ 				plane_disable(atom, crtc->cursor);
+ 			}
+ 		}
+--- a/include/backend/drm/drm.h
++++ b/include/backend/drm/drm.h
+@@ -78,6 +78,8 @@
+ 	bool own_mode_id;
+ 	uint32_t mode_id;
+ 	uint32_t gamma_lut;
++	// Whether a successful atomic commit has disabled the cursor.
++	bool cursor_disabled;
+ 
+ 	// Legacy only
+ 	int legacy_gamma_size;

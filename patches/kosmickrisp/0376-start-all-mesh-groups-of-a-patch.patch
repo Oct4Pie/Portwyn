@@ -1,0 +1,142 @@
+Subject: kk: start all mesh groups of tessellated patches
+
+An object group can start 1024 mesh groups and Metal drops the rest. The driver
+always put 32 patches in one, so finely tessellated patches lost triangles: at
+level 64 without a geometry shader, and from level 21 or lower with one. A
+geometry shader with more than 85 vertices drew nothing at all.
+
+Put as many patches in a group as fit at the highest level, and at least one. A
+geometry shader with more than 23 vertices can still lose triangles of very fine
+patches: above level 50 with 32 vertices, above 28 with 64. Use Metal text for
+more than 85 vertices, and for ordered invocations when a patch might not fit.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0375.
+Upstream: main has no shader converter path.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -3962,10 +3962,39 @@ msc_tess_function(id<MTLLibrary> library, NSString *name, MTLFunctionConstantVal
+    return special;
+ }
+ 
++/* What one object group can start. Metal drops the rest. */
++#define MSC_MESH_GROUPS 1024
++
++#define MSC_PATCH_TOO_LARGE "MSC tessellation with a large patch unsupported"
++
++/* The vertices of the tessellator's strips that two mesh groups share. */
++static unsigned
++msc_tess_overlap(unsigned output_primitive)
++{
++   return output_primitive == 2 ? 1 : output_primitive >= 3 ? 2 : 0;
++}
++
++/* How many patches of the highest level fit in an object group. A quad has two
++ * triangles per cell, and its strips restart a few times per ring. If not even
++ * one fits, take one: only the finest patches lose triangles. Merged invocations
++ * have few primitives in a mesh group and must fit. 0 means Metal text. The
++ * limit is for each invocation. */
++static unsigned
++msc_patches_per_group(const struct msc_tess_reflection *r, bool geometry, bool merged)
++{
++   const unsigned primitives = geometry ? r->gs_primitives : r->ds_primitives;
++   const unsigned overlap = msc_tess_overlap(r->hs_primitive);
++   if (primitives <= overlap) return 0;
++   const unsigned factor = r->hs_factor >= 1 && r->hs_factor < 64 ? ceilf(r->hs_factor) : 64;
++   const unsigned strips = 2 * factor * factor + 16 * factor;
++   const unsigned groups = DIV_ROUND_UP(strips, primitives - overlap);
++   return CLAMP(MSC_MESH_GROUPS / groups, merged ? 0 : 1, r->hs_patches);
++}
++
+ static bool
+ msc_tess_pipeline(struct kk_device *dev, struct kk_shader **shaders, uint32_t count,
+                   const struct vk_graphics_pipeline_state *state, unsigned input_points,
+-                  bool tessellated, bool geometry, bool fragment, const char **reason)
++                  bool tessellated, bool geometry, bool fragment, bool merged, const char **reason)
+ {
+    struct kk_shader *vs = shaders[0];
+    struct kk_shader *hs = tessellated ? shaders[1] : NULL, *ds = tessellated ? shaders[2] : NULL;
+@@ -4007,6 +4036,9 @@ msc_tess_pipeline(struct kk_device *dev, struct kk_shader **shaders, uint32_t co
+       return false;
+    if (geometry && (!r->gs_primitives || r->gs_primitives > 1024))
+       return false;
++   const unsigned patches = tessellated ? msc_patches_per_group(r, geometry, merged) : 0;
++   *reason = MSC_PATCH_TOO_LARGE;
++   if (tessellated && !patches) return false;
+    @autoreleasepool {
+       gather_graphics_pipeline_create_info(state, shaders, count);
+       dispatch_data_t stage_in_air = dispatch_data_create(msc_tess_out.stage_in_air,
+@@ -4110,7 +4142,7 @@ msc_tess_pipeline(struct kk_device *dev, struct kk_shader **shaders, uint32_t co
+    vs->msc.tess.tessellated = tessellated;
+    vs->msc.tess.geometry = geometry;
+    vs->msc.tess.output_primitive = r->hs_primitive;
+-   vs->msc.tess.patches_per_group = r->hs_patches;
++   vs->msc.tess.patches_per_group = patches;
+    vs->msc.tess.input_points = input_points;
+    vs->msc.tess.threads_per_patch = r->hs_threads;
+    vs->msc.tess.mesh_primitives = geometry ? r->gs_primitives : r->ds_primitives;
+@@ -4250,6 +4282,7 @@ msc_tess_negative_load(struct kk_device *dev, const uint8_t key[32])
+    static const char *const reasons[] = {
+       "Metal mesh PSO creation failed",
+       "MSC tessellation struct interface unsupported",
++      MSC_PATCH_TOO_LARGE,
+    };
+    struct kk_msc_cache_record record;
+    const size_t prefix = sizeof(msc_tess_negative_prefix) - 1;
+@@ -4268,7 +4301,8 @@ static void
+ msc_tess_negative_store(struct kk_device *dev, const uint8_t key[32], const char *reason)
+ {
+    if (strcmp(reason, "Metal mesh PSO creation failed") &&
+-       strcmp(reason, "MSC tessellation struct interface unsupported"))
++       strcmp(reason, "MSC tessellation struct interface unsupported") &&
++       strcmp(reason, MSC_PATCH_TOO_LARGE))
+       return;
+    char payload[160];
+    int size = snprintf(payload, sizeof(payload), "%s%s", msc_tess_negative_prefix, reason);
+@@ -4524,7 +4558,9 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+       if (linked[i].nir)
+          nir_shader_gather_info(linked[i].nir, nir_shader_get_entrypoint(linked[i].nir));
+    }
+-   if (!cached && ok && tcs >= 0 && gs >= 0 && msc_invocations_need_order(infos[gs].nir))
++   const bool ordered = gs >= 0 && msc_invocations_need_order(infos[gs].nir);
++   const bool merged = tcs >= 0 && ordered;
++   if (!cached && ok && merged)
+       msc_merge_invocations(linked[gs].nir);
+    if (!cached && ok && primitive_id >= 0) {
+       msc_move_primitive_id(linked[gs].nir, linked[fs].nir, primitive_id);
+@@ -4616,9 +4652,10 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+    for (unsigned i = 0; ok && i < count; i++)
+       shaders[i] = container_of(out[i], struct kk_shader, vk);
+    if (ok)
+-      ok = msc_tess_pipeline(dev, shaders, count, state, inputs, tcs >= 0, gs >= 0, fs >= 0, reason);
+-   if (ok && gs >= 0)
+-      shaders[0]->msc.tess.gs_ordered = msc_invocations_need_order(infos[gs].nir);
++      ok = msc_tess_pipeline(dev, shaders, count, state, inputs, tcs >= 0, gs >= 0, fs >= 0, merged,
++                             reason);
++   if (ok)
++      shaders[0]->msc.tess.gs_ordered = ordered;
+    if (ok && keyed && !cached)
+       msc_tess_cache_store(dev, extras_key);
+    if (ok && !msc_building_variant) {
+@@ -5527,8 +5564,7 @@ msc_emulation_layout(struct kk_shader *vs, enum mesa_prim mode, uint32_t index_s
+    memset(l, 0, sizeof(*l));
+    l->info.index_type = index_size ? (index_size == 2 ? 1 : 2) : 0;
+    if (vs->msc.tess.tessellated) {
+-      const unsigned overlap = vs->msc.tess.output_primitive == 2 ? 1 :
+-                               vs->msc.tess.output_primitive >= 3 ? 2 : 0;
++      const unsigned overlap = msc_tess_overlap(vs->msc.tess.output_primitive);
+       l->stride = vs->msc.tess.patches_per_group * vs->msc.tess.input_points;
+       l->info.topology = 3;
+       l->info.threads_per_patch = vs->msc.tess.threads_per_patch;
+@@ -5558,7 +5594,8 @@ msc_emulation_layout(struct kk_shader *vs, enum mesa_prim mode, uint32_t index_s
+    if (prim < 0) return false;
+    const uint32_t vertices = prims[prim].vertices, gs_max = vs->msc.tess.mesh_primitives;
+    const uint32_t max_vertices = ((16384 - 32) / MAX2(vs->msc.tess.vertex_size, 1)) / vertices * vertices;
+-   uint32_t max_prims = MIN2(max_vertices / vertices, 1024 * gs_max);
++   uint32_t max_prims = MIN2(max_vertices / vertices,
++                             MSC_MESH_GROUPS / vs->msc.tess.gs_instances * gs_max);
+    max_prims = MIN2(max_prims, 256 / vertices);
+    if (!max_prims) return false;
+    static int instance_mode = -1;

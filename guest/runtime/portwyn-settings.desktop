@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Comment=Sound, displays, wallpaper, keyboard and more
+Exec=/usr/local/bin/portwyn-settings
+Icon=preferences-system
+Terminal=false
+Categories=Settings;
+StartupWMClass=org.portwyn.Settings
+Keywords=Network;Internet;Sound;Volume;Brightness;Display;Text;Wallpaper;Background;Keyboard;Mouse;Clock;Time;Storage;Disk;About;

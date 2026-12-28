@@ -1,0 +1,25 @@
+Subject: neptune: don't sleep twice when a ring is idle
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0085.
+Upstream: utmapp/virglrenderer macos-next and dev/neptune-next also skip this
+sleep after an empty park, in a larger rework of the loop, 2026-12-24.
+
+An idle ring parks for 1 ms, where a doorbell wakes it, and then slept again in
+npt_ring_relax, where nothing does. That sleep doubled as the ring stayed idle
+and delayed the next command.
+
+diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
+index 270bf84..48eee89 100644
+--- a/src/neptune/npt_ring.c
++++ b/src/neptune/npt_ring.c
+@@ -530,6 +530,10 @@ npt_ring_thread(void *arg)
+           * the wait's return code, which cannot tell them apart. */
+          notified = ring->pending_notify;
+          mtx_unlock(&ring->mutex);
++         /* The park was this round's sleep.  A doorbell doesn't end the one
++          * in npt_ring_relax, which would grow for as long as the ring is
++          * idle. */
++         relax_iter = 0;
+ 
+          if (wait && npt_profile_enabled())
+             npt_profile_record_idle_wait(&ring->profile,

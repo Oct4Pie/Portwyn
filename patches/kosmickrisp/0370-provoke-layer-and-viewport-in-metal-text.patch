@@ -1,0 +1,24 @@
+Subject: kk: take the layer and viewport of geometry text from the last vertex
+
+With the last vertex provoking, the Metal text of a geometry shader took flat
+inputs from that vertex, but the layer and the viewport from the first one.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0356.
+Upstream: main always uses the first vertex. MR 45938, a closed draft, covers flat
+inputs only.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1982,7 +1982,9 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+    struct poly_geometry_params params;
+    poly_geometry_params_init(&params, mode, wg_size);
+    const struct kk_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+-   params.flat_outputs = fs ? fs->info.fs.flat_inputs : 0;
++   /* The layer and viewport come from the provoking vertex too. */
++   params.flat_outputs = (fs ? fs->info.fs.flat_inputs : 0) |
++                         VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT;
+    params.count_buffer_stride = gs->count_words * sizeof(uint32_t);
+ 
+    bool xfb_work = gfx->xfb.enabled || kk_xfb_query_active(gfx) ||

@@ -1,0 +1,125 @@
+Subject: Raise faults of atomic instructions over a 16-byte boundary (Linux build)
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after linux/0073
+Upstream: see 0074
+
+0074 with the Linux signal handling.
+
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+index 01e5bb2..01f7d0c 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -7,6 +7,7 @@
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/Utils/EnumUtils.h>
+ #include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/Utils/MathUtils.h>
+ #include <FEXCore/Utils/Telemetry.h>
+ #include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ 
+@@ -1928,6 +1929,18 @@ static uint64_t HandleAtomicLoadstoreExclusive(uintptr_t ProgramCounter, uint64_
+   return NumInstructionsToSkip * 4;
+ }
+ 
++// An access over a 16-byte boundary stores its halves one after the other. Fault before the first if either can't be stored.
++static void CheckSplitStore(uint64_t Addr, uint32_t Size) {
++  const uint64_t Second = FEXCore::AlignDown(Addr + Size - 1, 16);
++  if (Second <= Addr) {
++    return;
++  }
++  for (const uint64_t Byte : {Addr, Second}) {
++    uint8_t Value {};
++    while (!StoreCAS8(Value, Value, Byte)) {}
++  }
++}
++
+ [[nodiscard]]
+ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType,
+                                              uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT) {
+@@ -2052,6 +2065,7 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+ 
+   // Check some instructions first that don't do any backpatching.
+   if ((Instr & ArchHelpers::Arm64::CASPAL_MASK) == ArchHelpers::Arm64::CASPAL_INST) { // CASPAL
++    CheckSplitStore(GPRs[AddrReg], 8);
+     if (ArchHelpers::Arm64::HandleCASPAL(Instr, GPRs, StrictSplitLockMutex)) {
+       // Skip this instruction now
+       return 4;
+@@ -2060,6 +2074,7 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+       return std::nullopt;
+     }
+   } else if ((Instr & ArchHelpers::Arm64::CASAL_MASK) == ArchHelpers::Arm64::CASAL_INST) { // CASAL
++    CheckSplitStore(GPRs[AddrReg], 1U << Size);
+     if (ArchHelpers::Arm64::HandleCASAL(GPRs, Instr, StrictSplitLockMutex)) {
+       // Skip this instruction now
+       return 4;
+@@ -2073,6 +2088,7 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+     // This must fall through to the spin-lock implementation below.
+     // This mask has a partial overlap with ATOMIC_MEM_INST so we need to check this here.
+   } else if ((Instr & ArchHelpers::Arm64::ATOMIC_MEM_MASK) == ArchHelpers::Arm64::ATOMIC_MEM_INST) { // Atomic memory op
++    CheckSplitStore(GPRs[AddrReg], 1U << Size);
+     if (ArchHelpers::Arm64::HandleAtomicMemOp(Instr, GPRs, StrictSplitLockMutex)) {
+       // Skip this instruction now
+       return 4;
+@@ -2082,6 +2098,7 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+       return std::nullopt;
+     }
+   } else if ((Instr & ArchHelpers::Arm64::LDAXR_MASK) == ArchHelpers::Arm64::LDAXR_INST) { // LDAXR*
++    CheckSplitStore(GPRs[AddrReg], 1U << Size);
+     uint64_t BytesToSkip = ArchHelpers::Arm64::HandleAtomicLoadstoreExclusive(ProgramCounter, GPRs, StrictSplitLockMutex);
+     if (BytesToSkip) {
+       // Skip this instruction now
+@@ -2090,6 +2107,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+     // Explicit fallthrough to the backpatch handler below!
+   } else if ((Instr & ArchHelpers::Arm64::LDAXP_MASK) == ArchHelpers::Arm64::LDAXP_INST) { // LDAXP
+     // Should be compare and swap pair only. LDAXP not used elsewhere
++    if (!(Size & 1)) {
++      CheckSplitStore(GPRs[AddrReg], 8);
++    }
+     uint64_t BytesToSkip = ArchHelpers::Arm64::HandleCASPAL_ARMv8(Instr, ProgramCounter, GPRs, StrictSplitLockMutex);
+     if (BytesToSkip) {
+       // Skip this instruction now
+diff --git a/FEXCore/include/FEXCore/Debug/InternalThreadState.h b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+index 42feabb..c862274 100644
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+@@ -106,6 +106,9 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
+ 
+   UnalignedExclusiveStore ExclusiveStore;
+ 
++  // The frontend's context of the JIT access that HandleUnalignedAccess is doing. A fault in there is one of that access.
++  void* UnalignedAccessContext {};
++
+   ///< Data pointer for exclusive use by the frontend
+   void* FrontendPtr;
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index a5e171a..84bc0a0 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -80,6 +80,15 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
+     LogMan::Msg::AFmt("Thread {} has received a signal and hasn't registered itself with the delegate! Programming error!",
+                       FHU::Syscalls::gettid());
+   } else {
++#ifdef ARCHITECTURE_arm64
++    if (Signal == SIGSEGV && Thread->Thread->UnalignedAccessContext &&
++        !CTX->IsAddressInCodeBuffer(Thread->Thread, ArchHelpers::Context::GetPc(UContext))) {
++      ArchHelpers::Context::ContextBackup Access;
++      ArchHelpers::Context::BackupContext(std::exchange(Thread->Thread->UnalignedAccessContext, nullptr), &Access);
++      ArchHelpers::Context::RestoreContext(UContext, &Access);
++    }
++#endif
++
+     SignalHandler& Handler = HostHandlers[Signal];
+     for (auto& HandlerFunc : Handler.Handlers) {
+       if (HandlerFunc(Thread->Thread, Signal, Info, UContext)) {
+@@ -1007,8 +1016,10 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
+ 
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
+     const auto Delegator = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->SignalInfo.Delegator;
++    void* const Outer = std::exchange(Thread->UnalignedAccessContext, ucontext);
+     const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, Delegator->GetUnalignedHandlerType(), PC,
+                                                                            ArchHelpers::Context::GetArmGPRs(ucontext));
++    Thread->UnalignedAccessContext = Outer;
+     ArchHelpers::Context::SetPc(ucontext, PC + Result.value_or(0));
+     return Result.has_value();
+   };

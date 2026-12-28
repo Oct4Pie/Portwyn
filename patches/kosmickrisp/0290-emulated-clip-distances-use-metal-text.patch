@@ -1,0 +1,23 @@
+Subject: kk: build emulated stages with clip distances as Metal text
+
+The converter's mesh emulation clips against wrong distances.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0289.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4077,6 +4077,13 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+    if (dev->vk.enabled_features.depthClipControl &&
+        (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
+         (state->vp && state->vp->depth_clip_negative_one_to_one))) return false;
++   /* The converter's mesh emulation clips against wrong distances. */
++   *reason = "MSC emulated stages with clip or cull distances unsupported";
++   for (unsigned i = 0; i < count; i++)
++      if (infos[i].stage != MESA_SHADER_FRAGMENT &&
++          (infos[i].nir->info.clip_distance_array_size ||
++           infos[i].nir->info.cull_distance_array_size))
++         return false;
+    const char *engine = dev->vk.physical->instance->app_info.engine_name;
+    *reason = "MSC tessellation with an unknown patch size unsupported";
+    if (tcs >= 0 && BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS) &&

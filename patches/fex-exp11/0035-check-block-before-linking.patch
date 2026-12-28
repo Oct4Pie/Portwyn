@@ -1,0 +1,38 @@
+Subject: Look the block up again before linking to it
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0034
+Upstream: no fix or report found
+
+It could be invalidated between the lookup and the link, and the link was then
+never removed.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 67bd34e..05a1261 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -583,6 +583,12 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   // Lock here is necessary to prevent simultaneous linking and delinking
+   auto lk = Thread->LookupCache->AcquireWriteLock();
+ 
++  // The block may have been invalidated since it was looked up. A link made now would never be severed.
++  const auto* Current = Thread->LookupCache->Shared->FindBlock(GuestRip, lk);
++  if (!Current || Current->HostCode != HostCode) {
++    return HostCode;
++  }
++
+   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
+   // be generated avoiding any false positives.
+   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 61b09ee..eaa70f8 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -105,7 +105,7 @@ struct GuestToHostMap {
+       .first->second;
+   }
+ 
+-  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
++  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheBaseLockToken&) {
+     auto HostCode = BlockList.find(Address);
+     if (HostCode == BlockList.end()) {
+       return nullptr;

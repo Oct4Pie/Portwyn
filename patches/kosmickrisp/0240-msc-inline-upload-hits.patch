@@ -1,0 +1,63 @@
+Subject: [PATCH] kk: inline identical MSC draw upload lookups
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0239
+
+Keep the per-command record cache, full byte comparisons and miss
+behavior. Separate allocation, policy setup and runtime address tracking
+so a hit need not enter the upload function four times per draw.
+
+The MSC table is local to Portwyn. Checked at d6a2d2f1b676
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14251
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/41399
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46361
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4351,9 +4351,9 @@
+    return value;
+ }
+ 
+-static struct kk_ptr
+-msc_draw_upload(struct kk_cmd_buffer *cmd, unsigned index,
+-                const void *data, size_t size, size_t alignment)
++static ATTRIBUTE_NOINLINE struct kk_ptr
++msc_draw_upload_miss(struct kk_cmd_buffer *cmd, unsigned index,
++                     const void *data, size_t size, size_t alignment)
+ {
+    struct msc_draw_uploads *cache = cmd->msc_draw_uploads;
+    if (!cache) {
+@@ -4369,10 +4369,7 @@
+          msc_address_track_runtime(cmd, ptr);
+       return ptr;
+    }
+-   assert(index < ARRAY_SIZE(cache->slots));
+    struct msc_draw_upload_slot *slot = &cache->slots[index];
+-   if (slot->ptr.gpu && slot->size == size && !memcmp(slot->bytes, data, size))
+-      return slot->ptr;
+    struct kk_ptr ptr = kk_pool_upload(cmd, data, size, alignment);
+    if (ptr.gpu) {
+       memcpy(slot->bytes, data, size);
+@@ -4382,6 +4379,22 @@
+    if (index == 1)
+       msc_address_track_runtime(cmd, ptr);
+    return ptr;
++}
++
++/* Keep the constant slot and record size visible on a hit. The same
++ * slot can hold either an ordinary index type or tessellation data. */
++static ALWAYS_INLINE struct kk_ptr
++msc_draw_upload(struct kk_cmd_buffer *cmd, unsigned index,
++                const void *data, size_t size, size_t alignment)
++{
++   struct msc_draw_uploads *cache = cmd->msc_draw_uploads;
++   assert(index < ARRAY_SIZE(cache->slots));
++   if (cache && cache->enabled && size <= sizeof(cache->slots[0].bytes)) {
++      const struct msc_draw_upload_slot *slot = &cache->slots[index];
++      if (slot->ptr.gpu && slot->size == size && !memcmp(slot->bytes, data, size))
++         return slot->ptr;
++   }
++   return msc_draw_upload_miss(cmd, index, data, size, alignment);
+ }
+ 
+ static int

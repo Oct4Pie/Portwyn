@@ -1,0 +1,96 @@
+Subject: [PATCH] venus: request an internal timeline for draw markers
+
+Local experiment on Mesa 26.2.4 (7b5c29eef7a7) with Portwyn 0027.
+Games without timeline features otherwise keep the renderer in its
+startup wait policy for every new pipeline. Leave explicit feature
+choices alone and serialize signals from concurrent present queues.
+
+Upstream has no Portwyn marker. Mesa !47608 concerns common sync
+migration and !47390 concerns async present, neither handles this policy.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47608
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47390
+
+Generated-by: LLM
+
+diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -31,6 +31,7 @@
+    int portwyn_status_lost;
+    VkSemaphore portwyn_draw_frame_semaphore;
+    uint64_t portwyn_draw_frame_count;
++   bool portwyn_internal_timeline;
+ 
+    /* unique queue family indices in which to create the device queues */
+    uint32_t *queue_families;
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -522,6 +522,27 @@
+       dev->device_mask = (1 << group->physicalDeviceCount) - 1;
+ 
+    VkDeviceCreateInfo final_create_info = *create_info;
++
++   /* The presentation marker belongs to Venus. Ask only the renderer
++    * device for the feature, without editing the application's chain or
++    * duplicating an existing (possibly disabled) feature structure.
++    */
++   VkPhysicalDeviceTimelineSemaphoreFeatures marker = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
++      .pNext = (void *)final_create_info.pNext,
++      .timelineSemaphore = VK_TRUE,
++   };
++   if (debug_get_bool_option("VN_PORTWYN_DRAW_SKIP", false) &&
++       !dev->base.vk.enabled_features.timelineSemaphore &&
++       physical_dev->renderer_version >= VK_API_VERSION_1_2 &&
++       physical_dev->base.vk.supported_features.timelineSemaphore &&
++       !vk_find_struct_const(marker.pNext, PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) &&
++       !vk_find_struct_const(marker.pNext,
++                             PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES)) {
++      final_create_info.pNext = &marker;
++      dev->portwyn_internal_timeline = true;
++   }
++
+    STACK_ARRAY(VkDeviceQueueCreateInfo, queue_infos,
+                create_info->queueCreateInfoCount);
+    for (uint32_t i = 0; i < create_info->queueCreateInfoCount; i++) {
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -1060,7 +1060,8 @@
+ vn_portwyn_draw_frame_init(struct vn_device *dev)
+ {
+    if (!debug_get_bool_option("VN_PORTWYN_DRAW_SKIP", false) ||
+-       !dev->base.vk.enabled_features.timelineSemaphore)
++       !(dev->base.vk.enabled_features.timelineSemaphore ||
++         dev->portwyn_internal_timeline))
+       return;
+    VkSemaphoreTypeCreateInfo type = {
+       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+@@ -1072,7 +1073,8 @@
+    };
+    VkResult result = vn_CreateSemaphore(vn_device_to_handle(dev), &info, NULL,
+                                        &dev->portwyn_draw_frame_semaphore);
+-   fprintf(stderr, "PORTWYN_DRAW_FRAME:enabled=%d result=%d\n", result == VK_SUCCESS, result);
++   fprintf(stderr, "PORTWYN_DRAW_FRAME:enabled=%d result=%d internal=%d\n",
++           result == VK_SUCCESS, result, dev->portwyn_internal_timeline);
+ }
+ 
+ void
+@@ -1118,12 +1120,15 @@
+    }
+    if (dev->portwyn_draw_frame_semaphore &&
+        (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
++      /* Present on distinct queues can race. Publish in counter order. */
++      simple_mtx_lock(&dev->mutex);
+       const VkSemaphoreSignalInfo signal = {
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+          .semaphore = dev->portwyn_draw_frame_semaphore,
+-         .value = VN_DRAW_FRAME_MAGIC + p_atomic_inc_return(&dev->portwyn_draw_frame_count),
++         .value = VN_DRAW_FRAME_MAGIC + ++dev->portwyn_draw_frame_count,
+       };
+       vn_SignalSemaphore(vn_device_to_handle(dev), &signal);
++      simple_mtx_unlock(&dev->mutex);
+    }
+    vn_present_telemetry_end(dev->present_telemetry, telemetry_begin,
+                            result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);

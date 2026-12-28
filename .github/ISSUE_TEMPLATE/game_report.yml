@@ -1,0 +1,74 @@
+name: Game report
+description: Tell us how a game runs in Portwyn, whether it works or not.
+labels: ["game report"]
+body:
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      placeholder: Portal 2
+    validations:
+      required: true
+  - type: dropdown
+    id: store
+    attributes:
+      label: Store
+      options:
+        - Steam
+        - Epic
+        - GOG
+        - Amazon
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: How does it run?
+      options:
+        - Works well
+        - Playable
+        - Has issues
+        - Doesn't run
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What happened?
+      description: How far you got, how smooth it was, and anything that looked or sounded wrong.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Portwyn version
+      description: In Portwyn, choose Portwyn → About Portwyn.
+      placeholder: 0.1.0-alpha.1
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac
+      description: Apple menu → About This Mac shows the chip and memory.
+      placeholder: MacBook Air, M2, 16 GB
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "26.1"
+    validations:
+      required: true
+  - type: input
+    id: graphics
+    attributes:
+      label: Graphics setting
+      description: Only if you changed it in the game's App Settings.
+  - type: input
+    id: report
+    attributes:
+      label: Report ID
+      description: If you sent a report from Portwyn (Help → Report a Problem…).

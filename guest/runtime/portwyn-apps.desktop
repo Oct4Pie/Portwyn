@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Apps
+Exec=/usr/local/bin/portwyn-apps
+Icon=view-app-grid-symbolic
+NoDisplay=true

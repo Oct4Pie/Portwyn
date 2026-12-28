@@ -1,0 +1,90 @@
+Subject: kk: convert cube gradients and shadow levels
+
+Metal's cube gradients ignore a derivative along the axis of the face. The
+converter emits them as they are; the Metal text path lowers them to a level.
+
+Shader model 6.6 compares only at an implicit level or at level 0. A shadow
+sample with a gradient or bias returned the depth without comparing, and one
+with a level compared at level 0. Shaders with such a sample are now built for
+shader model 6.8. Others stay at 6.6, so their code does not change.
+
+Fixes the gradient, bias and level cases of
+dEQP-VK.glsl.texture_functions.
+
+nir_to_dxil's side is upstream already:
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/19896
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0310.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -2969,6 +2969,44 @@ msc_lower_reductions(nir_shader *nir)
+    NIR_PASS(_, nir, nir_lower_subgroups, &options);
+ }
+ 
++static bool
++msc_has_cube_gradient(nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_tex) continue;
++            const nir_tex_instr *tex = nir_instr_as_tex(instr);
++            if (tex->op == nir_texop_txd && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
++/* Shader model 6.6 compares only at an implicit level or at level 0. */
++static bool
++msc_has_shadow_level(nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_tex) continue;
++            nir_tex_instr *tex = nir_instr_as_tex(instr);
++            if (!tex->is_shadow) continue;
++            if (tex->op == nir_texop_txd || tex->op == nir_texop_txb) return true;
++            if (tex->op != nir_texop_txl) continue;
++            const int lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
++            if (lod >= 0 && (!nir_src_is_const(tex->src[lod].src) ||
++                             nir_src_as_float(tex->src[lod].src) != 0.0f))
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
+ static bool
+ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info *info,
+                 const struct vk_graphics_pipeline_state *state,
+@@ -3184,6 +3222,10 @@ passes_done:
+       NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_image_view_min_lod,
+                nir_metadata_none, NULL);
+    msc_audit_lowering(nir, "after-view-min-lod");
++   if (msc_has_cube_gradient(nir)) {
++      const nir_lower_tex_options cube_options = { .lower_txd_cube_map = true };
++      NIR_PASS(_, nir, nir_lower_tex, &cube_options);
++   }
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    *reason = "descriptor not in pipeline layout";
+    if (layout.missing) goto done;
+@@ -3195,8 +3237,11 @@ passes_done:
+       *reason = "MSC tessellation control-point output reads require MSL";
+       goto done;
+    }
++   const bool shadow_level = msc_has_shadow_level(nir);
+    const struct nir_to_dxil_options options = {
+-      .environment = DXIL_ENVIRONMENT_VULKAN, .shader_model_max = SHADER_MODEL_6_6,
++      .environment = DXIL_ENVIRONMENT_VULKAN,
++      .shader_model_max = shadow_level ? SHADER_MODEL_6_8 : SHADER_MODEL_6_6,
++      .advanced_texture_ops = shadow_level,
+       .validator_version_max = DXIL_VALIDATOR_1_8,
+       .bindless_buffers_are_coherent = msc_needs_coherent_buffers(nir),
+       .tess_input_control_points = msc_emulation_keep && info->stage == MESA_SHADER_TESS_CTRL ?

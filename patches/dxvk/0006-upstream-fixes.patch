@@ -1,0 +1,178 @@
+Fixes from upstream DXVK that our pin lacks.
+Base: ValveSoftware/dxvk 9e57fa0b2c5b495ba1c890017d659935e5f1df65.
+Checked; all are in doitsujin/dxvk master.
+https://github.com/doitsujin/dxvk/commit/1970773e61a605666504394a4c6205d1c801bf33
+https://github.com/doitsujin/dxvk/commit/011cf712f039b92e27dc91a5db354d2d4d38029f
+https://github.com/doitsujin/dxvk/commit/069a0ce158b54319d29efdf89d847346624755d4
+https://github.com/doitsujin/dxvk/commit/edd9e3f418f893eb618fd3a583fe7ff31c3bc425
+https://github.com/doitsujin/dxvk/commit/736e80bedeb48a74c882fef0f96745eacd694b4e
+
+diff --color -ruN -x *.orig a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1337,7 +1337,11 @@
+     if (EmulatedInterface != __uuidof(ID3D10Device)
+      && EmulatedInterface != __uuidof(ID3D10Device1)
+      && EmulatedInterface != __uuidof(ID3D11Device)
+-     && EmulatedInterface != __uuidof(ID3D11Device1))
++     && EmulatedInterface != __uuidof(ID3D11Device1)
++     && EmulatedInterface != __uuidof(ID3D11Device2)
++     && EmulatedInterface != __uuidof(ID3D11Device3)
++     && EmulatedInterface != __uuidof(ID3D11Device4)
++     && EmulatedInterface != __uuidof(ID3D11Device5))
+       return E_INVALIDARG;
+ 
+     D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL();
+diff --color -ruN -x *.orig a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -4658,14 +4658,19 @@
+     DWORD oldUsage = oldTexture != nullptr ? oldTexture->Desc()->Usage : 0;
+     DWORD newUsage = newTexture != nullptr ? newTexture->Desc()->Usage : 0;
+     DWORD combinedUsage = oldUsage | newUsage;
++
++    // Compare formats before TextureChangePrivate: it drops the old texture's
++    // private reference and may destroy it if the app already released it.
++    bool formatChanged = !oldTexture || !newTexture
++      || oldTexture->Desc()->Format != newTexture->Desc()->Format;
++
+     TextureChangePrivate(m_state.textures[StateSampler], pTexture);
+     m_textureSlotTracking.textureDirty |= 1u << StateSampler;
+     UpdateTextureBitmasks(StateSampler, combinedUsage);
+ 
+     // If the texture format changes and the corresponding sampler uses
+     // border colors, we may need to update the border color swizzle
+-    if ((!oldTexture || !newTexture || oldTexture->Desc()->Format != newTexture->Desc()->Format)
+-      && SamplerUsesBorderColor(StateSampler))
++    if (formatChanged && SamplerUsesBorderColor(StateSampler))
+         m_textureSlotTracking.samplerStateDirty |= 1u << StateSampler;
+ 
+     return D3D_OK;
+diff --color -ruN -x *.orig a/src/dxvk/dxvk_adapter.cpp b/src/dxvk/dxvk_adapter.cpp
+--- a/src/dxvk/dxvk_adapter.cpp
++++ b/src/dxvk/dxvk_adapter.cpp
+@@ -100,23 +100,35 @@
+   }
+ 
+ 
+-  DxvkAdapterMemoryInfo DxvkAdapter::getMemoryHeapInfo() const {
++  DxvkAdapterMemoryInfo DxvkAdapter::getMemoryHeapInfo() {
+     bool hasMemoryBudget = m_capabilities.getFeatures().extMemoryBudget;
+ 
+-    auto vk = m_instance->vki();
+-
++    const auto& memProps = m_capabilities.getMemoryInfo().core.memoryProperties;
+     VkPhysicalDeviceMemoryBudgetPropertiesEXT memBudget = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+-    VkPhysicalDeviceMemoryProperties2 memProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 };
+-    memProps.pNext = hasMemoryBudget ? &memBudget : nullptr;
+ 
+-    vk->vkGetPhysicalDeviceMemoryProperties2(m_handle, &memProps);
++    if (hasMemoryBudget) {
++      std::lock_guard<dxvk::mutex> lock(m_memBudgetLock);
++      auto now = high_resolution_clock::now();
++
++      if (!m_memBudget || now - m_memBudgetTime >= std::chrono::milliseconds(10)) {
++        VkPhysicalDeviceMemoryProperties2 memProps2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 };
++        memProps2.pNext = &memBudget;
++
++        m_instance->vki()->vkGetPhysicalDeviceMemoryProperties2(m_handle, &memProps2);
++
++        m_memBudget = memBudget;
++        m_memBudgetTime = now;
++      } else {
++        memBudget = *m_memBudget;
++      }
++    }
+     
+     DxvkAdapterMemoryInfo info = { };
+-    info.heapCount = memProps.memoryProperties.memoryHeapCount;
++    info.heapCount = memProps.memoryHeapCount;
+ 
+     for (uint32_t i = 0; i < info.heapCount; i++) {
+-      info.heaps[i].heapFlags = memProps.memoryProperties.memoryHeaps[i].flags;
+-      info.heaps[i].heapSize = memProps.memoryProperties.memoryHeaps[i].size;
++      info.heaps[i].heapFlags = memProps.memoryHeaps[i].flags;
++      info.heaps[i].heapSize = memProps.memoryHeaps[i].size;
+ 
+       if (hasMemoryBudget) {
+         // Handle DXVK's memory allocations separately so that
+@@ -127,7 +139,7 @@
+         info.heaps[i].memoryBudget    = memBudget.heapBudget[i];
+         info.heaps[i].memoryAllocated = std::max(memBudget.heapUsage[i], allocated) - allocated + used;
+       } else {
+-        info.heaps[i].memoryBudget    = memProps.memoryProperties.memoryHeaps[i].size;
++        info.heaps[i].memoryBudget    = memProps.memoryHeaps[i].size;
+         info.heaps[i].memoryAllocated = m_memoryStats[i].used.load();
+       }
+     }
+diff --color -ruN -x *.orig a/src/dxvk/dxvk_adapter.h b/src/dxvk/dxvk_adapter.h
+--- a/src/dxvk/dxvk_adapter.h
++++ b/src/dxvk/dxvk_adapter.h
+@@ -9,6 +9,7 @@
+ #include "dxvk_format.h"
+ 
+ #include "../util/util_gdi.h"
++#include "../util/util_time.h"
+ 
+ namespace dxvk {
+   
+@@ -181,7 +182,7 @@
+      * logical devices.
+      * \returns Memory heap info
+      */
+-    DxvkAdapterMemoryInfo getMemoryHeapInfo() const;
++    DxvkAdapterMemoryInfo getMemoryHeapInfo();
+     
+     /**
+      * \brief Queries format feature support
+@@ -329,6 +330,13 @@
+     bool                m_linkedToDGPU = false;
+ 
+     std::array<DxvkAdapterMemoryStats, VK_MAX_MEMORY_HEAPS> m_memoryStats = { };
++
++    // Driver-reported heap budget and usage, reused for a few milliseconds: applications
++    // may query the budget thousands of times per second from several threads, and each
++    // query is a kernel round trip in the driver.
++    dxvk::mutex                                              m_memBudgetLock;
++    high_resolution_clock::time_point                        m_memBudgetTime = { };
++    std::optional<VkPhysicalDeviceMemoryBudgetPropertiesEXT> m_memBudget;
+ 
+     Rc<DxvkDevice> createDevice(bool safeMode);
+ 
+diff --color -ruN -x *.orig a/src/dxvk/dxvk_graphics.h b/src/dxvk/dxvk_graphics.h
+--- a/src/dxvk/dxvk_graphics.h
++++ b/src/dxvk/dxvk_graphics.h
+@@ -385,7 +385,7 @@
+       result.type = DxvkGraphicsPipelineType::FastPipeline;
+       result.attachments = attachments;
+ 
+-      if (likely(fastHandle))
++      if (likely(result.handle))
+         return result;
+ 
+       result.handle = baseHandle.load();
+diff --color -ruN -x *.orig a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -6,9 +6,7 @@
+   DxvkSubmissionQueue::DxvkSubmissionQueue(DxvkDevice* device, const DxvkQueueCallback& callback)
+   : m_device        (device),
+     m_checkpoints   (device->getCheckpointBuffer()),
+-    m_callback      (callback),
+-    m_submitThread  ([this] () { submitCmdLists(); }),
+-    m_finishThread  ([this] () { finishCmdLists(); }) {
++    m_callback      (callback) {
+     auto vk = m_device->vkd();
+ 
+     VkSemaphoreTypeCreateInfo semaphoreType = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
+@@ -23,6 +21,10 @@
+       throw DxvkError(str::format("Failed to create timeline semaphores: ",
+         vrGraphics > vrTransfer ? vrGraphics : vrTransfer));
+     }
++
++    // Start threads only when everything else is initialized
++    m_submitThread = dxvk::thread([this] () { submitCmdLists(); });
++    m_finishThread = dxvk::thread([this] () { finishCmdLists(); });
+   }
+   
+   

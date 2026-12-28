@@ -1,0 +1,62 @@
+Subject: Find executable memory that Wine did not report
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0036
+Upstream: no fix or report found
+
+Wine reports only image views, so code in an executable view of a data section
+raised an access violation.
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 23b4ad2..511c8d1 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -343,11 +343,35 @@ void InvalidationTracker::PrepareKernelWrite(uint64_t Address, uint64_t Size) {
+   BeginUntrackedWriteLocked(Address, Size);
+ }
+ 
++// Wine only reports views of images. Look up other executable memory when code in it is first run.
++bool InvalidationTracker::AddUnreportedCode(uint64_t Address) {
++  MEMORY_BASIC_INFORMATION Info;
++  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
++      Info.State != MEM_COMMIT || !ProtHasExec(Info.Protect)) {
++    return false;
++  }
++  const uint64_t Base = reinterpret_cast<uint64_t>(Info.BaseAddress);
++  std::unique_lock Lock(IntervalsLock);
++  XIntervals.Insert({Base, Base + Info.RegionSize});
++  if (ProtIsWritable(Info.Protect)) {
++    RWXIntervals.Insert({Base, Base + Info.RegionSize});
++  }
++  return true;
++}
++
+ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
+   std::shared_lock Lock(IntervalsLock);
+-  const auto XResult = XIntervals.Query(Address);
++  auto XResult = XIntervals.Query(Address);
+   if (!XResult.Enclosed) {
+-    return {};
++    Lock.unlock();
++    if (!AddUnreportedCode(Address)) {
++      return {};
++    }
++    Lock.lock();
++    XResult = XIntervals.Query(Address);
++    if (!XResult.Enclosed) {
++      return {};
++    }
+   }
+   const auto RWXResult = RWXIntervals.Query(Address);
+   if (RWXResult.Enclosed) {
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 5b51fb4..ade2459 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -55,6 +55,7 @@ public:
+   bool IsTrapped(uint64_t Address);
+ 
+ private:
++  bool AddUnreportedCode(uint64_t Address);
+   void DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
+   void DisableSMCDetection();
+   void InvalidateIntervalInternal(uint64_t Address, uint64_t Size);

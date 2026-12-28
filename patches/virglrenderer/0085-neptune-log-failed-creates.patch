@@ -1,0 +1,211 @@
+Subject: neptune: log why a texture or buffer failed, one shader cache per game
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0084.
+Upstream: not in utmapp/virglrenderer macos-next or dev/neptune-next, 2026-12-24.
+
+- The guest doesn't wait for a Create, so only the object id of a failed one
+  was logged. Log its error and description, once per call, and once more for
+  shared textures.
+- Put DXMT's shader cache in a folder per game below DXMT_SHADER_CACHE_PATH,
+  named like the folders of the other caches.
+
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index 994ec29f..dbe82f7b 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -6,6 +6,7 @@
+ #include "npt_context.h"
+ 
+ #include <fcntl.h>
++#include <limits.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <time.h>
+@@ -645,6 +646,26 @@ npt_context_release_object_ordered(struct npt_context *ctx,
+    npt_context_deferred_release_settle(ctx, d);
+ }
+ 
++/* Give each game its own folder in DXMT's shader cache, so the app can drop
++ * the games played longest ago. A worker process has one context. The name
++ * comes from the guest: only its hash goes into the path. */
++static void
++npt_context_set_shader_cache(const char *name)
++{
++   static bool done;
++   const char *root = getenv("DXMT_SHADER_CACHE_PATH");
++   if (done || !name || !root || root[0] != '/')
++      return;
++   done = true;
++   uint64_t hash = 14695981039346656037ull;
++   for (const unsigned char *p = (const unsigned char *)name; *p; p++)
++      hash = (hash ^ *p) * 1099511628211ull;
++   char path[PATH_MAX];
++   const int n = snprintf(path, sizeof(path), "%s/app-%016" PRIx64, root, hash);
++   if (n > 0 && n < (int)sizeof(path))
++      setenv("DXMT_SHADER_CACHE_PATH", path, 1);
++}
++
+ struct npt_context *
+ npt_context_create(uint32_t ctx_id,
+                    npt_renderer_retire_fence_callback_type retire_fence,
+@@ -670,6 +691,7 @@ npt_context_create(uint32_t ctx_id,
+          goto err_debug_name;
+       memcpy(ctx->debug_name, debug_name, debug_len);
+       ctx->debug_name[debug_len] = '\0';
++      npt_context_set_shader_cache(ctx->debug_name);
+    }
+ 
+    if (mtx_init(&ctx->ring_mutex, mtx_plain) != thrd_success)
+diff --git a/src/neptune/npt_overrides_shared_handle.c b/src/neptune/npt_overrides_shared_handle.c
+index 9cea88d1..b507054b 100644
+--- a/src/neptune/npt_overrides_shared_handle.c
++++ b/src/neptune/npt_overrides_shared_handle.c
+@@ -20,6 +20,8 @@
+  */
+ 
+ #include "npt_overrides.h"
++
++#include <stdatomic.h>
+ #include "../portwyn_metal_budget.h"
+ 
+ #include "neptune-protocol/npt_protocol_defs.h"
+@@ -146,6 +148,23 @@ texture_bytes(uint64_t w, uint64_t h, uint64_t depth, unsigned samples,
+    return levels == 1 ? size : portwyn_multiply(size, 2);
+ }
+ 
++/* The guest doesn't wait for a Create, so this is the only place that knows
++ * why one failed. Once per call and per use, or a game that retries fills
++ * the log. */
++#define LOG_FAILED_CREATE(kind, hr, d, w, h, depth, samples, format, levels)      \
++   do {                                                                           \
++      static atomic_flag said[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };        \
++      const bool shared = ((d)->MiscFlags & D3D11_RESOURCE_MISC_SHARED) != 0;     \
++      if (NPT_FAILED(hr) && !atomic_flag_test_and_set(&said[shared]))             \
++         npt_log("Create" kind " failed: hr=0x%08x %ux%ux%u format=%u levels=%u " \
++                 "samples=%u usage=%u bind=0x%x cpu=0x%x misc=0x%x%s",            \
++                 (unsigned)(hr), (unsigned)(w), (unsigned)(h), (unsigned)(depth), \
++                 (unsigned)(format), (unsigned)(levels), (unsigned)(samples),     \
++                 (unsigned)(d)->Usage, (unsigned)(d)->BindFlags,                  \
++                 (unsigned)(d)->CPUAccessFlags, (unsigned)(d)->MiscFlags,         \
++                 shared ? " (shared; the game's window can't show frames)" : "");  \
++   } while (0)
++
+ static HRESULT
+ budget_CreateBuffer(UNUSED struct npt_dispatch_context *ctx,
+    struct npt_command_ID3D11Device_CreateBuffer *args,
+@@ -155,12 +174,14 @@ budget_CreateBuffer(UNUSED struct npt_dispatch_context *ctx,
+    if (!d || !args->ppBuffer)
+       return original(args->_self, d, args->pInitialData, args->ppBuffer);
+    uint64_t bytes = d->ByteWidth;
+-   if (!portwyn_metal_reserve(bytes)) {
++   HRESULT hr = NPT_E_OUTOFMEMORY;
++   if (portwyn_metal_reserve(bytes)) {
++      hr = original(args->_self, d, args->pInitialData, args->ppBuffer);
++      portwyn_metal_finish(bytes, false);
++   } else {
+       *args->ppBuffer = NULL;
+-      return NPT_E_OUTOFMEMORY;
+    }
+-   HRESULT hr = original(args->_self, d, args->pInitialData, args->ppBuffer);
+-   portwyn_metal_finish(bytes, false);
++   LOG_FAILED_CREATE("Buffer", hr, d, d->ByteWidth, 1, 1, 1, 0, 1);
+    return hr;
+ }
+ 
+@@ -174,12 +195,14 @@ budget_CreateTexture1D(UNUSED struct npt_dispatch_context *ctx,
+       return original(args->_self, d, args->pInitialData, args->ppTexture1D);
+    uint64_t bytes = texture_bytes(d->Width, 1, d->ArraySize,
+                                   1, d->Format, d->MipLevels);
+-   if (!portwyn_metal_reserve(bytes)) {
++   HRESULT hr = NPT_E_OUTOFMEMORY;
++   if (portwyn_metal_reserve(bytes)) {
++      hr = original(args->_self, d, args->pInitialData, args->ppTexture1D);
++      portwyn_metal_finish(bytes, false);
++   } else {
+       *args->ppTexture1D = NULL;
+-      return NPT_E_OUTOFMEMORY;
+    }
+-   HRESULT hr = original(args->_self, d, args->pInitialData, args->ppTexture1D);
+-   portwyn_metal_finish(bytes, false);
++   LOG_FAILED_CREATE("Texture1D", hr, d, d->Width, 1, d->ArraySize, 1, d->Format, d->MipLevels);
+    return hr;
+ }
+ 
+@@ -193,12 +216,15 @@ budget_CreateTexture2D(UNUSED struct npt_dispatch_context *ctx,
+       return original(args->_self, d, args->pInitialData, args->ppTexture2D);
+    uint64_t bytes = texture_bytes(d->Width, d->Height, d->ArraySize,
+                                   d->SampleDesc.Count, d->Format, d->MipLevels);
+-   if (!portwyn_metal_reserve(bytes)) {
++   HRESULT hr = NPT_E_OUTOFMEMORY;
++   if (portwyn_metal_reserve(bytes)) {
++      hr = original(args->_self, d, args->pInitialData, args->ppTexture2D);
++      portwyn_metal_finish(bytes, false);
++   } else {
+       *args->ppTexture2D = NULL;
+-      return NPT_E_OUTOFMEMORY;
+    }
+-   HRESULT hr = original(args->_self, d, args->pInitialData, args->ppTexture2D);
+-   portwyn_metal_finish(bytes, false);
++   LOG_FAILED_CREATE("Texture2D", hr, d, d->Width, d->Height, d->ArraySize,
++                     d->SampleDesc.Count, d->Format, d->MipLevels);
+    return hr;
+ }
+ 
+@@ -212,12 +238,14 @@ budget_CreateTexture3D(UNUSED struct npt_dispatch_context *ctx,
+       return original(args->_self, d, args->pInitialData, args->ppTexture3D);
+    uint64_t bytes = texture_bytes(d->Width, d->Height, d->Depth,
+                                   1, d->Format, d->MipLevels);
+-   if (!portwyn_metal_reserve(bytes)) {
++   HRESULT hr = NPT_E_OUTOFMEMORY;
++   if (portwyn_metal_reserve(bytes)) {
++      hr = original(args->_self, d, args->pInitialData, args->ppTexture3D);
++      portwyn_metal_finish(bytes, false);
++   } else {
+       *args->ppTexture3D = NULL;
+-      return NPT_E_OUTOFMEMORY;
+    }
+-   HRESULT hr = original(args->_self, d, args->pInitialData, args->ppTexture3D);
+-   portwyn_metal_finish(bytes, false);
++   LOG_FAILED_CREATE("Texture3D", hr, d, d->Width, d->Height, d->Depth, 1, d->Format, d->MipLevels);
+    return hr;
+ }
+ 
+@@ -231,12 +259,15 @@ budget_CreateTexture2D1(UNUSED struct npt_dispatch_context *ctx,
+       return original(args->_self, d, args->pInitialData, args->ppTexture2D);
+    uint64_t bytes = texture_bytes(d->Width, d->Height, d->ArraySize,
+                                   d->SampleDesc.Count, d->Format, d->MipLevels);
+-   if (!portwyn_metal_reserve(bytes)) {
++   HRESULT hr = NPT_E_OUTOFMEMORY;
++   if (portwyn_metal_reserve(bytes)) {
++      hr = original(args->_self, d, args->pInitialData, args->ppTexture2D);
++      portwyn_metal_finish(bytes, false);
++   } else {
+       *args->ppTexture2D = NULL;
+-      return NPT_E_OUTOFMEMORY;
+    }
+-   HRESULT hr = original(args->_self, d, args->pInitialData, args->ppTexture2D);
+-   portwyn_metal_finish(bytes, false);
++   LOG_FAILED_CREATE("Texture2D1", hr, d, d->Width, d->Height, d->ArraySize,
++                     d->SampleDesc.Count, d->Format, d->MipLevels);
+    return hr;
+ }
+ 
+@@ -250,12 +281,14 @@ budget_CreateTexture3D1(UNUSED struct npt_dispatch_context *ctx,
+       return original(args->_self, d, args->pInitialData, args->ppTexture3D);
+    uint64_t bytes = texture_bytes(d->Width, d->Height, d->Depth,
+                                   1, d->Format, d->MipLevels);
+-   if (!portwyn_metal_reserve(bytes)) {
++   HRESULT hr = NPT_E_OUTOFMEMORY;
++   if (portwyn_metal_reserve(bytes)) {
++      hr = original(args->_self, d, args->pInitialData, args->ppTexture3D);
++      portwyn_metal_finish(bytes, false);
++   } else {
+       *args->ppTexture3D = NULL;
+-      return NPT_E_OUTOFMEMORY;
+    }
+-   HRESULT hr = original(args->_self, d, args->pInitialData, args->ppTexture3D);
+-   portwyn_metal_finish(bytes, false);
++   LOG_FAILED_CREATE("Texture3D1", hr, d, d->Width, d->Height, d->Depth, 1, d->Format, d->MipLevels);
+    return hr;
+ }
+ 

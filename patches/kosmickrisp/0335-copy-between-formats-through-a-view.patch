@@ -1,0 +1,251 @@
+Subject: kk: copy between formats through a texture view
+
+Copies between formats of the same size went through a buffer. Where the image
+was made for views in other formats, or only sRGB differs, a view lets Metal
+copy between the textures.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0334.
+Upstream: same code in Mesa main. No request found.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/kosmickrisp/vulkan/kk_cmd_copy.c
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_texture.h b/src/kosmickrisp/bridge/mtl_texture.h
+--- a/src/kosmickrisp/bridge/mtl_texture.h
++++ b/src/kosmickrisp/bridge/mtl_texture.h
+@@ -7,6 +7,7 @@
+ #ifndef MTL_TEXTURE_H
+ #define MTL_TEXTURE_H 1
+ 
++#include "mtl_format.h"
+ #include "mtl_types.h"
+ 
+ #include <inttypes.h>
+@@ -31,6 +32,10 @@ mtl_texture *
+ mtl_new_texture_view_with_no_swizzle(mtl_texture *texture,
+                                      const struct kk_view_layout *layout);
+ 
++/* The whole texture in another format of the same size */
++mtl_texture *mtl_new_texture_view_with_format(mtl_texture *texture,
++                                              enum mtl_pixel_format format);
++
+ void mtl_texture_get_bytes(mtl_texture *texture, void *host_ptr,
+                            struct mtl_texture_memory_copy *data);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_texture.m b/src/kosmickrisp/bridge/mtl_texture.m
+--- a/src/kosmickrisp/bridge/mtl_texture.m
++++ b/src/kosmickrisp/bridge/mtl_texture.m
+@@ -110,6 +110,15 @@ mtl_new_texture_view_with_no_swizzle(mtl_texture *texture, const struct kk_view_
+    }
+ }
+ 
++mtl_texture *
++mtl_new_texture_view_with_format(mtl_texture *texture, enum mtl_pixel_format format)
++{
++   @autoreleasepool {
++      id<MTLTexture> tex = (id<MTLTexture>)texture;
++      return [tex newTextureViewWithPixelFormat:(MTLPixelFormat)format];
++   }
++}
++
+ void
+ mtl_texture_get_bytes(mtl_texture *texture, void *host_ptr,
+                       struct mtl_texture_memory_copy *data)
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_texture.c b/src/kosmickrisp/bridge/stubs/mtl_texture.c
+--- a/src/kosmickrisp/bridge/stubs/mtl_texture.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_texture.c
+@@ -40,6 +40,13 @@ mtl_new_texture_view_with_no_swizzle(mtl_texture *texture,
+    return NULL;
+ }
+ 
++mtl_texture *
++mtl_new_texture_view_with_format(mtl_texture *texture,
++                                 enum mtl_pixel_format format)
++{
++   return NULL;
++}
++
+ void
+ mtl_texture_get_bytes(mtl_texture *texture, void *host_ptr,
+                       struct mtl_texture_memory_copy *data)
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_copy.c b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_copy.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+@@ -304,15 +304,54 @@ kk_buffered_copy_emit(mtl_compute_encoder *encoder,
+    }
+ }
+ 
+-static bool
+-can_do_image_to_image_copy(struct kk_image *src, uint32_t src_index,
+-                           struct kk_image *dst, uint32_t dst_index,
+-                           const VkImageCopy2 *region)
++enum kk_copy_path {
++   KK_COPY_BUFFER,
++   KK_COPY_DIRECT,
++   /* Through a view of one image in the format of the other */
++   KK_COPY_SRC_VIEW,
++   KK_COPY_DST_VIEW,
++};
++
++/* How to copy between two formats of the same size. Metal copies between
++ * textures of one format only, and makes a view in another format if the
++ * texture was made for it, or if only sRGB differs. */
++static enum kk_copy_path
++kk_copy_path_for_formats(const struct kk_image *src,
++                         const struct kk_image_layout *src_layout,
++                         const struct kk_image *dst,
++                         const struct kk_image_layout *dst_layout)
++{
++   const enum pipe_format src_format = src_layout->format.pipe;
++   const enum pipe_format dst_format = dst_layout->format.pipe;
++
++   if (src_format == dst_format)
++      return KK_COPY_DIRECT;
++   if (util_format_is_depth_or_stencil(src_format) ||
++       util_format_is_depth_or_stencil(dst_format) ||
++       ((src->vk.create_flags | dst->vk.create_flags) &
++        VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
++      return KK_COPY_BUFFER;
++   if (util_format_linear(src_format) == util_format_linear(dst_format))
++      return KK_COPY_SRC_VIEW;
++   if (util_format_is_compressed(src_format) ||
++       util_format_is_compressed(dst_format) ||
++       util_format_get_blocksize(src_format) !=
++          util_format_get_blocksize(dst_format))
++      return KK_COPY_BUFFER;
++   if (src_layout->usage & MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW)
++      return KK_COPY_SRC_VIEW;
++   if (dst_layout->usage & MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW)
++      return KK_COPY_DST_VIEW;
++   return KK_COPY_BUFFER;
++}
++
++static enum kk_copy_path
++kk_copy_path(struct kk_image *src, uint32_t src_index, struct kk_image *dst,
++             uint32_t dst_index, const VkImageCopy2 *region)
+ {
+    struct kk_image_plane *src_plane = &src->planes[src_index];
+    struct kk_image_plane *dst_plane = &dst->planes[dst_index];
+    enum pipe_format src_format = src_plane->layout.format.pipe;
+-   enum pipe_format dst_format = dst_plane->layout.format.pipe;
+ 
+    /* Metal validation fails for image-to-image copies if the dimension is
+     * relevant to the image type and not a multiple of the block dimension.
+@@ -329,13 +368,13 @@ can_do_image_to_image_copy(struct kk_image *src, uint32_t src_index,
+     */
+    if (src->vk.image_type == VK_IMAGE_TYPE_1D &&
+        util_format_is_compressed(src_format))
+-      return false;
++      return KK_COPY_BUFFER;
+ 
+    /* Metal's image to image copy always takes depth and stencil. */
+    if (util_format_is_depth_and_stencil(src_format) &&
+        region->srcSubresource.aspectMask !=
+           (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+-      return false;
++      return KK_COPY_BUFFER;
+ 
+    /* A copy of one block into or out of a level that is a single block ignores
+     * the offset in the other texture if the level is of a mipmapped one
+@@ -346,20 +385,21 @@ can_do_image_to_image_copy(struct kk_image *src, uint32_t src_index,
+        region->extent.height <= util_format_get_blockheight(src_format) &&
+        (region->srcOffset.x || region->srcOffset.y || region->dstOffset.x ||
+         region->dstOffset.y))
+-      return false;
++      return KK_COPY_BUFFER;
+ 
+-   return src_format == dst_format && src_plane->layout.sample_count_sa ==
+-                                         dst_plane->layout.sample_count_sa;
++   if (src_plane->layout.sample_count_sa != dst_plane->layout.sample_count_sa)
++      return KK_COPY_BUFFER;
++   return kk_copy_path_for_formats(src, &src_plane->layout, dst,
++                                   &dst_plane->layout);
+ }
+ 
+ /* Copies images through Metal's texture->texture copy mechanism */
+ static void
+-copy_image(struct kk_cmd_buffer *cmd, struct kk_image *src, uint32_t src_index,
+-           struct kk_image *dst, uint32_t dst_index, const VkImageCopy2 *region)
++copy_image(struct kk_cmd_buffer *cmd, struct kk_image *src,
++           mtl_texture *src_texture, struct kk_image *dst,
++           mtl_texture *dst_texture, const VkImageCopy2 *region)
+ {
+    mtl_compute_encoder *encoder = cs_get_compute(cmd);
+-   struct kk_image_plane *src_plane = &src->planes[src_index];
+-   struct kk_image_plane *dst_plane = &dst->planes[dst_index];
+ 
+    /* From the Vulkan 1.3.217 spec:
+     *
+@@ -403,8 +443,8 @@ copy_image(struct kk_cmd_buffer *cmd, struct kk_image *src, uint32_t src_index,
+    for (uint32_t l = 0; l < layer_count;
+         ++l, ++(*src_increase), ++(*dst_increase)) {
+       mtl_copy_from_texture_to_texture(
+-         encoder, src_plane->mtl_handle, src_slice, src_level, src_origin, size,
+-         dst_plane->mtl_handle, dst_slice, dst_level, dst_origin);
++         encoder, src_texture, src_slice, src_level, src_origin, size,
++         dst_texture, dst_slice, dst_level, dst_origin);
+    }
+ }
+ 
+@@ -430,7 +470,8 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, const VkCopyImageInfo2 *info,
+       const uint8_t dst_index =
+          kk_image_aspects_to_plane(dst, region->dstSubresource.aspectMask);
+       struct kk_buffered_copy copy;
+-      if (can_do_image_to_image_copy(src, src_index, dst, dst_index, region) ||
++      if (kk_copy_path(src, src_index, dst, dst_index, region) !=
++             KK_COPY_BUFFER ||
+           !kk_buffered_copy_init(&copy, src, src_index, dst, dst_index, region))
+          continue;
+ 
+@@ -458,8 +499,10 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(kk_image, src, pCopyImageInfo->srcImage);
+    VK_FROM_HANDLE(kk_image, dst, pCopyImageInfo->dstImage);
+ 
+-   /* Copy as much as we can through Metal's image to image copy that only
+-    * supports same format and sample count. */
++   /* Copy as much as we can through Metal's image to image copy. */
++   struct kk_image_plane *view_plane = NULL;
++   enum mtl_pixel_format view_format = 0;
++   mtl_texture *view = NULL;
+    for (uint32_t i = 0u; i < pCopyImageInfo->regionCount; ++i) {
+       const VkImageCopy2 *region = &pCopyImageInfo->pRegions[i];
+       uint8_t src_index =
+@@ -467,8 +510,37 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
+       uint8_t dst_index =
+          kk_image_aspects_to_plane(dst, region->dstSubresource.aspectMask);
+ 
+-      if (can_do_image_to_image_copy(src, src_index, dst, dst_index, region))
+-         copy_image(cmd, src, src_index, dst, dst_index, region);
++      const enum kk_copy_path path =
++         kk_copy_path(src, src_index, dst, dst_index, region);
++      if (path == KK_COPY_BUFFER)
++         continue;
++
++      struct kk_image_plane *src_plane = &src->planes[src_index];
++      struct kk_image_plane *dst_plane = &dst->planes[dst_index];
++      if (path != KK_COPY_DIRECT) {
++         struct kk_image_plane *plane =
++            path == KK_COPY_SRC_VIEW ? src_plane : dst_plane;
++         const enum mtl_pixel_format format =
++            (path == KK_COPY_SRC_VIEW ? dst_plane : src_plane)
++               ->layout.format.mtl;
++         if (plane != view_plane || format != view_format) {
++            view = mtl_new_texture_view_with_format(plane->mtl_handle, format);
++            if (!view) {
++               vk_command_buffer_set_error(&cmd->vk,
++                                           VK_ERROR_OUT_OF_DEVICE_MEMORY);
++               return;
++            }
++            view_plane = plane;
++            view_format = format;
++            /* Released with the command buffer */
++            util_dynarray_append(&cmd->transient_allocations,
++                                 (mtl_allocation *)view);
++         }
++      }
++      copy_image(cmd, src,
++                 path == KK_COPY_SRC_VIEW ? view : src_plane->mtl_handle, dst,
++                 path == KK_COPY_DST_VIEW ? view : dst_plane->mtl_handle,
++                 region);
+    }
+ 
+    const uint64_t size_B =

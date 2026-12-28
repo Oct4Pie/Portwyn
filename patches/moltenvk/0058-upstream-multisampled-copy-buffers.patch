@@ -1,0 +1,38 @@
+Size copy buffers for every sample (upstream MoltenVK #2933).
+
+Copies between multisampled images of different formats go through a buffer.
+Metal copies every sample, but the rows and the buffer had room for one.
+
+From: RageMC (2026-12-02)
+Upstream: https://github.com/KhronosGroup/MoltenVK/pull/2933, open at
+c238177460e9ee121c7773e092a5d7b7505af6db without a review (2026-12-24),
+unchanged.
+Report: https://github.com/KhronosGroup/MoltenVK/issues/2881
+Apache-2.0.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm b/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
+index a3ef8cb..f3b193f 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
+@@ -207,7 +207,8 @@ void MVKCmdCopyImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+ 
+             size_t bytesPerRow = pixFmts->getBytesPerRow(srcMTLPixFmt, vkIC.extent.width);
+             size_t bytesPerRegion = pixFmts->getBytesPerLayer(srcMTLPixFmt, bytesPerRow, vkIC.extent.height);
+-            tmpBuffSize += bytesPerRegion * vkIC.extent.depth * layerCount;
++            // Metal copies every sample of a multisampled texture to/from a buffer, so the buffer holds sampleCount times the texels.
++            tmpBuffSize += bytesPerRegion * vkIC.extent.depth * layerCount * (size_t)mvkSampleCountFromVkSampleCountFlagBits(_srcImage->getSampleCount());
+         } else {
+             // Map the source pixel format to the dest pixel format through a texture view on the reinterpretable texture.
+             // If the source and dest pixel formats are the same, this will simply degenerate to the texture itself.
+@@ -1182,6 +1183,11 @@ void MVKCmdBufferImageCopy<N>::encode(MVKCommandEncoder* cmdEncoder) {
+ 			blitOptions |= MTLBlitOptionRowLinearPVRTC;
+ 		}
+ 
++		// Metal copies every sample of a multisampled texture, so each row and image holds sampleCount times the data.
++		uint32_t sampleCnt = mvkSampleCountFromVkSampleCountFlagBits(_image->getSampleCount());
++		bytesPerRow *= sampleCnt;
++		bytesPerImg *= sampleCnt;
++
+ 		// Don't supply bytes per image if not an arrayed texture
+ 		if ( !isArrayTexture() ) { bytesPerImg = 0; }
+ 

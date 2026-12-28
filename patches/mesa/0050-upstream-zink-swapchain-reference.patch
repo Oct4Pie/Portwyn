@@ -1,0 +1,74 @@
+From 18b8ad0b923a1af555deff8899a8d7976c2fe184 Mon Sep 17 00:00:00 2001
+From: Mike Blumenkrantz <michael.blumenkrantz@gmail.com>
+Date: Thu, 22 Oct 2026 16:28:57 -0400
+Subject: [PATCH] zink: hold a reference on the context swapchain resource
+
+ctx->swapchain was an unowned pointer, so a window destroyed before the
+context's last batch ended left it dangling and zink_end_batch crashed
+
+Fixes: 7f56fd96550 ("zink: it's kopperin' time")
+Generated-by: LLM
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45730>
+Base: Mesa 26.2.3 31e9a6b2e95e and 26.2.4 7b5c29eef7a7, after 0049. Adapted: 26.2 has
+obj->dt_idx where main has zink_kopper_get_dt_idx().
+Upstream: merged 2026-10-30, not in staging/26.2.
+
+diff --git a/src/gallium/drivers/zink/zink_batch.c b/src/gallium/drivers/zink/zink_batch.c
+index 9d9f1b3..1eb17ef 100644
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -135,7 +135,6 @@ reset_batch_state_internal(struct zink_screen *screen, struct zink_batch_state *
+       util_dynarray_clear(&bs->fd_wait_semaphores);
+       simple_mtx_unlock(&screen->semaphores_lock);
+    }
+-   bs->swapchain = NULL;
+ 
+    util_dynarray_foreach(&bs->fences, struct zink_tc_fence*, mfence)
+       zink_fence_reference(screen, mfence, NULL);
+@@ -898,11 +897,9 @@ zink_end_batch(struct zink_context *ctx)
+ 
+    /* this is swapchain presentation semaphore handling */
+    if (ctx->swapchain) {
+-      if (zink_kopper_acquired(ctx->swapchain->obj->dt, ctx->swapchain->obj->dt_idx) && !ctx->swapchain->obj->present) {
++      if (zink_kopper_acquired(ctx->swapchain->obj->dt, ctx->swapchain->obj->dt_idx) && !ctx->swapchain->obj->present)
+          bs->present = zink_kopper_present(screen, ctx->swapchain);
+-         bs->swapchain = ctx->swapchain;
+-      }
+-      ctx->swapchain = NULL;
++      zink_resource_reference(&ctx->swapchain, NULL);
+    }
+ 
+    if (screen->device_lost)
+diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
+index a1f51d3..f01417f 100644
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -157,6 +157,7 @@ zink_context_destroy(struct pipe_context *pctx)
+       util_blitter_destroy(ctx->blitter);
+ 
+    pipe_resource_reference(&ctx->dummy_xfb_buffer, NULL);
++   zink_resource_reference(&ctx->swapchain, NULL);
+ 
+    zink_descriptors_deinit_bindless(ctx);
+ 
+@@ -4797,7 +4798,7 @@ zink_flush_resource(struct pipe_context *pctx,
+       } else {
+          zink_resource_reference(&ctx->needs_present, res);
+       }
+-      ctx->swapchain = res;
++      zink_resource_reference(&ctx->swapchain, res);
+    } else if (res->dmabuf)
+       res->queue = VK_QUEUE_FAMILY_FOREIGN_EXT;
+ }
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index adbe012..95f9e89 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -643,7 +643,6 @@ struct zink_batch_state {
+    struct util_dynarray fences; //zink_tc_fence refs
+ 
+    VkSemaphore present;
+-   struct zink_resource *swapchain;
+    struct util_dynarray acquires;
+    struct util_dynarray acquire_flags;
+ 

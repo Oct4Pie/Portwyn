@@ -1,0 +1,42 @@
+// Compile twice against GPUOpen FidelityFX FSR 1 (EASU, then RCAS).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define A_GPU 1
+#define A_GLSL 1
+#include "ffx_a.h"
+
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) uniform sampler2D source;
+layout(binding=1, rgba8) uniform writeonly image2D target;
+
+#ifdef EASU
+#define FSR_EASU_F 1
+vec4 FsrEasuRF(vec2 p) { return textureGather(source, p, 0); }
+vec4 FsrEasuGF(vec2 p) { return textureGather(source, p, 1); }
+vec4 FsrEasuBF(vec2 p) { return textureGather(source, p, 2); }
+#else
+#define FSR_RCAS_F 1
+vec4 FsrRcasLoadF(ivec2 p) {
+    return texelFetch(source, clamp(p, ivec2(0), textureSize(source, 0) - 1), 0);
+}
+void FsrRcasInputF(inout float r, inout float g, inout float b) {}
+#endif
+#include "ffx_fsr1.h"
+
+void main() {
+    uvec2 pos = gl_GlobalInvocationID.xy;
+    ivec2 size = imageSize(target);
+    if (any(greaterThanEqual(pos, uvec2(size)))) return;
+    vec3 color;
+    uvec4 con;
+#ifdef EASU
+    vec2 src = vec2(textureSize(source, 0));
+    uvec4 c1, c2, c3;
+    FsrEasuCon(con, c1, c2, c3, src.x, src.y, src.x, src.y, float(size.x), float(size.y));
+    FsrEasuF(color, pos, con, c1, c2, c3);
+#else
+    FsrRcasCon(con, 0.5);
+    FsrRcasF(color.r, color.g, color.b, pos, con);
+#endif
+    imageStore(target, ivec2(pos), vec4(color, 1.0));
+}

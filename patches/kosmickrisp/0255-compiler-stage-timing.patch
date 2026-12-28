@@ -1,0 +1,212 @@
+Subject: kk: attribute conversion and Metal build time to the owning pipeline
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 after Portwyn 0254.
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47564
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47559
+
+Local to Portwyn's converter and pipeline futures. Time the actual stage
+conversion in the existing worker, excluding queueing and transport.
+Private protocol v9 pairs that interval with its response. Time Metal
+pipeline requests at the caller, excluding shader cache lookup. Return
+the phase totals in the existing completion record, without new events.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1238,8 +1238,11 @@ msc_finish_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+    } else {
+       mtl_function_descriptor *fn = mtl_new_library_function_descriptor((void *)library, abi->entry);
+       const uint16_t *local = info->nir->info.workgroup_size;
++      const int64_t build_start = kk_active_timings ? os_time_get_nano() : 0;
+       mtl_compute_pipeline_state *pipeline = mtl_new_compute_pipeline_state(dev->mtl_compiler_handle, fn,
+          local[0] * local[1] * local[2]);
++      if (build_start)
++         kk_active_timings->metal_build_ns += os_time_get_nano() - build_start;
+       mtl_release(fn);
+       *reason = "Metal compute PSO creation failed";
+       if (!pipeline) { [library release]; vk_shader_free(&dev->vk, alloc, &shader->vk); return false; }
+@@ -3533,7 +3536,10 @@ kk_msc_graphics_pipeline(struct kk_device *dev, struct kk_shader **shaders,
+       desc.alphaToCoverageState = state->ms && state->ms->alpha_to_coverage_enable ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
+       desc.alphaToOneState = state->ms && state->ms->alpha_to_one_enable ? MTL4AlphaToOneStateEnabled : MTL4AlphaToOneStateDisabled;
+       msc_set_color_attachments(desc.colorAttachments, vs, state);
++      const int64_t build_start = kk_active_timings ? os_time_get_nano() : 0;
+       vs->pipeline.gfx.render = mtl_new_render_pipeline(dev->mtl_compiler_handle, (void *)desc);
++      if (build_start)
++         kk_active_timings->metal_build_ns += os_time_get_nano() - build_start;
+       mtl_release(vertex_fn);
+       mtl_release(fragment_fn);
+       [desc release];
+@@ -3711,10 +3717,13 @@ msc_tess_pipeline(struct kk_device *dev, struct kk_shader **shaders, uint32_t co
+       desc.alphaToOneState = state->ms && state->ms->alpha_to_one_enable ? MTL4AlphaToOneStateEnabled : MTL4AlphaToOneStateDisabled;
+       msc_set_color_attachments(desc.colorAttachments, vs, state);
+       NSError *error = nil;
++      const int64_t build_start = kk_active_timings ? os_time_get_nano() : 0;
+       id<MTLRenderPipelineState> pipeline =
+          [(id<MTL4Compiler>)dev->mtl_compiler_handle newRenderPipelineStateWithDescriptor:desc
+                                                                    compilerTaskOptions:nil
+                                                                                  error:&error];
++      if (build_start)
++         kk_active_timings->metal_build_ns += os_time_get_nano() - build_start;
+       *reason = "Metal mesh PSO creation failed";
+       if (!pipeline) {
+          fprintf(stderr, "PORTWYN_KK_MSC_TESS pipeline-error=%s\n",
+diff --git a/src/kosmickrisp/vulkan/kk_msc_futures.h b/src/kosmickrisp/vulkan/kk_msc_futures.h
+--- a/src/kosmickrisp/vulkan/kk_msc_futures.h
++++ b/src/kosmickrisp/vulkan/kk_msc_futures.h
+@@ -12,6 +12,7 @@ struct kk_msc_future_data {
+    struct kk_msc_recipe *recipe;
+    struct vk_shader *out[MESA_SHADER_STAGES];
+    uint64_t id, creator_thread;
++   struct kk_compile_timings timings;
+    uint32_t count;
+    bool ran, full_emulation;
+    uint32_t target_emulation;
+@@ -48,11 +49,16 @@ msc_future_event(struct kk_msc_future_data *data, const char *phase,
+                    VkResult result, int64_t elapsed)
+ {
+    char line[512];
+-   int size = snprintf(line, sizeof(line), "PORTWYN_PIPELINE_FUTURE:{\"worker\":%u,\"id\":%llu,\"creator_thread\":%llu,\"thread\":%llu,\"phase\":\"%s\",\"count\":%u,\"result\":%d,\"elapsed_ns\":%lld,\"timestamp_ns\":%lld}\n",
++   char timings[112] = "";
++   if (strcmp(phase, "end") == 0)
++      snprintf(timings, sizeof(timings), ",\"conversion_ns\":%llu,\"metal_build_ns\":%llu",
++               (unsigned long long)data->timings.conversion_ns,
++               (unsigned long long)data->timings.metal_build_ns);
++   int size = snprintf(line, sizeof(line), "PORTWYN_PIPELINE_FUTURE:{\"worker\":%u,\"id\":%llu,\"creator_thread\":%llu,\"thread\":%llu,\"phase\":\"%s\",\"count\":%u,\"result\":%d,\"elapsed_ns\":%lld,\"timestamp_ns\":%lld%s}\n",
+       (unsigned)getpid(), (unsigned long long)data->id,
+       (unsigned long long)data->creator_thread, (unsigned long long)msc_future_thread(),
+       phase, data->count, result, (long long)elapsed,
+-      (long long)os_time_get_nano());
++      (long long)os_time_get_nano(), timings);
+    if (size > 0 && size < (int)sizeof(line)) {
+       ssize_t written;
+       do {
+@@ -245,6 +251,9 @@ msc_future_run(void *ptr)
+    int64_t started = os_time_get_nano();
+    data->ran = true;
+    msc_future_event(data, "begin", VK_SUCCESS, 0);
++   struct kk_compile_timings *saved_timings = kk_active_timings;
++   data->timings = (struct kk_compile_timings){0};
++   kk_active_timings = &data->timings;
+    VkResult result = VK_SUCCESS;
+    const char *failure_app = getenv("PORTWYN_KK_PIPELINE_TEST_FAIL_APP");
+    const char *app_name = data->dev->vk.physical->instance->app_info.app_name;
+@@ -313,6 +322,7 @@ msc_future_run(void *ptr)
+          kk_pipeline_future_id = 0;
+       }
+    }
++   kk_active_timings = saved_timings;
+    msc_future_event(data, "end", result, os_time_get_nano() - started);
+    __atomic_store_n(&data->finished_ns, os_time_get_nano(), __ATOMIC_RELEASE);
+    /* A skipped draw might never be issued again. Failure cannot depend on a
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -446,7 +446,8 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+    uint32_t response_size = 0;
+    struct blob request;
+    blob_init(&request);
+-   blob_write_uint32(&request, 8);
++   /* Version 9 returns the worker's conversion interval with the result. */
++   blob_write_uint32(&request, 9);
+    size_t priority_offset = request.size;
+    uint64_t request_sequence = 0;
+    uint32_t request_urgent = 0;
+@@ -569,6 +570,7 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+    struct blob_reader reader;
+    blob_reader_init(&reader, response, response_size);
+    uint32_t worker_rejection = blob_read_uint32(&reader);
++   const uint64_t conversion_ns = blob_read_uint64(&reader);
+    const char *failure = blob_read_string(&reader);
+    const char *diagnostic = blob_read_string(&reader);
+    uint32_t size = blob_read_uint32(&reader);
+@@ -586,6 +588,8 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+    if (reader.overrun || reader.current != reader.end || !failure || !diagnostic ||
+        worker_rejection > KK_MSC_CACHE_REJECT_FP64 ||
+        (!size && !*failure) || (size && (*failure || worker_rejection))) goto done;
++   if (kk_active_timings && conversion_ns <= UINT64_C(120000000000))
++      kk_active_timings->conversion_ns += conversion_ns;
+    snprintf(msc_dump_diagnostic, sizeof(msc_dump_diagnostic), "%s%s%s",
+             failure, *failure && *diagnostic ? ": " : "", diagnostic);
+    if (!size) {
+@@ -706,7 +710,7 @@ kk_msc_worker_run(int input, int output)
+       @autoreleasepool {
+          struct blob_reader r;
+          blob_reader_init(&r, request, size);
+-         if (blob_read_uint32(&r) != 8) { free(request); return 2; }
++         if (blob_read_uint32(&r) != 9) { free(request); return 2; }
+          uint64_t request_sequence;
+          const void *sequence_bytes = blob_read_bytes(&r, sizeof(request_sequence));
+          if (r.overrun) { free(request); return 2; }
+@@ -840,9 +844,10 @@ kk_msc_worker_run(int input, int output)
+             if (tess_mode == MSC_TESS_BACK)
+                msc_tess_nir = nir_shader_clone(NULL, info.nir);
+          }
+-         int64_t prepared = profile ? msc_worker_now() : 0;
++         int64_t prepared = msc_worker_now();
+          bool ok = !bad_rejection && msc_compile_stage_uncached(&dev, &info,
+             graphics ? &state : NULL, NULL, &unused, &reason, NULL, &rejection, true);
++         const int64_t converted = msc_worker_now();
+          if (tess_mode == MSC_TESS_FRONT && msc_tess_nir) {
+             nir_serialize(&compiled, msc_tess_nir, false);
+             ok = !compiled.out_of_memory && compiled.size;
+@@ -864,6 +869,8 @@ kk_msc_worker_run(int input, int output)
+          if (ok && msc_worker_test_fault == MSC_WORKER_FAULT_BAD_CACHE)
+             ((uint8_t *)compiled.data)[0] ^= 0xff;
+          blob_write_uint32(&response, bad_rejection ? KK_MSC_CACHE_REJECT_FP64 : rejection);
++         blob_write_uint64(&response, prepared > 0 && converted > prepared && !bad_rejection
++                                      ? converted - prepared : 0);
+          blob_write_string(&response, ok ? "" : reason);
+          blob_write_string(&response, msc_dump_diagnostic);
+          blob_write_uint32(&response, ok && !compiled.out_of_memory ? compiled.size : 0);
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -37,8 +37,10 @@
+ 
+ #include <pthread.h>
+ #include <unistd.h>
++#include "util/os_time.h"
+ 
+ _Thread_local uint64_t kk_pipeline_future_id;
++_Thread_local struct kk_compile_timings *kk_active_timings;
+ 
+ static const char *
+ kk_compiler_reason_category(const char *reason)
+@@ -1934,8 +1936,11 @@ kk_compile_compute_pipeline(struct kk_device *device,
+ 
+    mtl_function_descriptor *function =
+       mtl_new_library_function_descriptor(library, data->entrypoint_name);
++   const int64_t build_start = kk_active_timings ? os_time_get_nano() : 0;
+    mtl_compute_pipeline_state *pipeline = mtl_new_compute_pipeline_state(
+       device->mtl_compiler_handle, function, local_size_threads);
++   if (build_start)
++      kk_active_timings->metal_build_ns += os_time_get_nano() - build_start;
+    mtl_release(function);
+    mtl_release(library);
+ 
+@@ -2307,8 +2312,11 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+          pipeline_descriptor, vs->info.vs.sample_count);
+    }
+ 
++   const int64_t build_start = kk_active_timings ? os_time_get_nano() : 0;
+    pipe->gfx.render =
+       mtl_new_render_pipeline(device->mtl_compiler_handle, pipeline_descriptor);
++   if (build_start)
++      kk_active_timings->metal_build_ns += os_time_get_nano() - build_start;
+    if (pipe->gfx.render == NULL)
+       result = VK_ERROR_INVALID_SHADER_NV;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -202,6 +202,10 @@ extern const struct vk_device_shader_ops kk_device_shader_ops;
+ void kk_shader_info_gather_access(struct kk_shader_info *info,
+                                   const struct nir_shader *nir);
+ extern _Thread_local uint64_t kk_pipeline_future_id;
++struct kk_compile_timings {
++   uint64_t conversion_ns, metal_build_ns;
++};
++extern _Thread_local struct kk_compile_timings *kk_active_timings;
+ VkResult kk_compile_shaders_now(struct vk_device *device, uint32_t count,
+    struct vk_shader_compile_info *infos,
+    const struct vk_graphics_pipeline_state *state,

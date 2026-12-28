@@ -1,0 +1,353 @@
+From: Portwyn contributors
+Subject: [LOCAL] xwayland: hold unsynced resizes until the window is drawn
+Base: wlroots 0.20.3 with patches 0001-0008
+Upstream: none as of 2026-12-13. No wlroots or labwc issue or MR covers
+X11 clients without _NET_WM_SYNC_REQUEST; wlroots #3361 and labwc #808
+(both open) ask only for the sync protocol (0006). wlroots !5476 (open)
+handles BadWindow teardown races with checked requests; this patch avoids
+the round trips. Mutter freezes commits on every X11 resize and thaws
+after its next paint, without watching the client; KWin holds only for
+sync clients.
+https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/3361
+https://gitlab.freedesktop.org/wlroots/wlroots/-/merge_requests/5476
+https://github.com/labwc/labwc/issues/808
+https://gitlab.gnome.org/GNOME/mutter/-/blob/main/src/x11/window-x11.c
+https://invent.kde.org/plasma/kwin/-/blob/master/src/x11window.cpp
+
+Steam (CEF) and Wine windows don't advertise _NET_WM_SYNC_REQUEST, so a
+maximize or resize showed one frame at the new size with the old content
+and an undrawn area. For a mapped, managed, non-fullscreen window without
+the protocol, a size change now sets _XWAYLAND_ALLOW_COMMITS to 0 and
+watches the window with XDamage. After each ConfigureWindow a subtract
+marks the size; only damage at or after it counts as the client drawing
+that size, so the create's own border-clip report, the resize's damage
+and drawing for an earlier size are ignored, and get no subtract that
+could hide newer drawing. The hold ends 40 ms after the client's last
+drawing at the latest size (8 ms once a drag has sent a second size), on
+the latest size's first drawing if an earlier size's wait already ran
+out, or 200 ms after the first size. sync_timer, from 0006, times both.
+A BadDamage for a live hold (failed create) releases it; damage errors
+and BadWindow on ChangeProperty after the client destroyed the window
+are logged at debug level.
+
+diff --git a/include/wlr/xwayland/xwayland.h b/include/wlr/xwayland/xwayland.h
+index b7b208f..8741416 100644
+--- a/include/wlr/xwayland/xwayland.h
++++ b/include/wlr/xwayland/xwayland.h
+@@ -186,6 +186,16 @@ struct wlr_xwayland_surface {
+ 	uint64_t sync_value;
+ 	bool sync_pending;
+ 	struct wl_event_source *sync_timer;
++	// Clients without it: commits are held from a resize until the client
++	// has drawn at the latest size and stayed quiet for a moment, or until
++	// resize_deadline_msec; sync_timer serves both. Damage reported before
++	// resize_damage_sequence predates the latest size. resize_settled: a
++	// quiet period ended before the latest size was drawn. resize_dragging
++	// is set once a hold sees a second size.
++	uint32_t resize_damage;
++	uint32_t resize_damage_sequence;
++	int64_t resize_deadline_msec;
++	bool resize_drawn, resize_settled, resize_dragging;
+ 
+ 	// _NET_WM_STATE
+ 	bool modal;
+diff --git a/include/xwayland/xwm.h b/include/xwayland/xwm.h
+index e491701..b6abfa3 100644
+--- a/include/xwayland/xwm.h
++++ b/include/xwayland/xwm.h
+@@ -149,6 +149,7 @@ struct wlr_xwm {
+ 	const xcb_query_extension_reply_t *xfixes;
+ 	const xcb_query_extension_reply_t *xres;
+ 	const xcb_query_extension_reply_t *sync;
++	const xcb_query_extension_reply_t *damage;
+ 	uint32_t xfixes_major_version;
+ #if HAVE_XCB_ERRORS
+ 	xcb_errors_context_t *errors_context;
+diff --git a/xwayland/meson.build b/xwayland/meson.build
+index 5b8b207..6fa7028 100644
+--- a/xwayland/meson.build
++++ b/xwayland/meson.build
+@@ -2,6 +2,7 @@ xwayland_libs = []
+ xwayland_required = {
+ 	'xcb': [],
+ 	'xcb-composite': [],
++	'xcb-damage': [],
+ 	'xcb-ewmh': [],
+ 	'xcb-icccm': [],
+ 	'xcb-render': [],
+diff --git a/xwayland/xwm.c b/xwayland/xwm.c
+index 3c5e221..27dc4a9 100644
+--- a/xwayland/xwm.c
++++ b/xwayland/xwm.c
+@@ -13,6 +13,7 @@
+ #include <wlr/xwayland/shell.h>
+ #include <wlr/xwayland/xwayland.h>
+ #include <xcb/composite.h>
++#include <xcb/damage.h>
+ #include <xcb/render.h>
+ #include <xcb/res.h>
+ #include <xcb/sync.h>
+@@ -224,13 +225,33 @@ static void xwayland_surface_end_sync(struct wlr_xwayland_surface *xsurface) {
+ 	}
+ 	xsurface->sync_pending = false;
+ 	wl_event_source_timer_update(xsurface->sync_timer, 0);
++	if (xsurface->resize_damage != XCB_NONE) {
++		xcb_damage_destroy(xsurface->xwm->xcb_conn, xsurface->resize_damage);
++		xsurface->resize_damage = XCB_NONE;
++	}
++	xsurface->resize_drawn = false;
++	xsurface->resize_settled = false;
++	xsurface->resize_dragging = false;
+ 	xwayland_surface_set_allow_commits(xsurface, true);
+ }
+ 
+ static int xwayland_surface_handle_sync_timeout(void *data) {
+ 	struct wlr_xwayland_surface *xsurface = data;
+-	wlr_log(WLR_DEBUG, "Window %" PRIu32 " did not answer _NET_WM_SYNC_REQUEST",
+-		xsurface->window_id);
++	if (xsurface->resize_damage != XCB_NONE && !xsurface->resize_drawn) {
++		// An earlier size's quiet period ended: release on the latest
++		// size's first drawing, or at the deadline.
++		int64_t left = xsurface->resize_deadline_msec - get_current_time_msec();
++		if (left > 0) {
++			xsurface->resize_settled = true;
++			wl_event_source_timer_update(xsurface->sync_timer, (int)left);
++			return 0;
++		}
++		wlr_log(WLR_DEBUG, "Window %" PRIu32 " was not redrawn after a resize",
++			xsurface->window_id);
++	} else if (xsurface->resize_damage == XCB_NONE) {
++		wlr_log(WLR_DEBUG, "Window %" PRIu32 " did not answer _NET_WM_SYNC_REQUEST",
++			xsurface->window_id);
++	}
+ 	xwayland_surface_end_sync(xsurface);
+ 	return 0;
+ }
+@@ -716,6 +737,7 @@ static void xwayland_surface_destroy(struct wlr_xwayland_surface *xsurface) {
+ 		xcb_sync_destroy_alarm(xsurface->xwm->xcb_conn, xsurface->sync_alarm);
+ 	}
+ 	wl_event_source_remove(xsurface->sync_timer);
++	// The server frees the damage object with the window.
+ 
+ 	free(xsurface->wm_name);
+ 	free(xsurface->net_wm_name);
+@@ -2132,7 +2154,41 @@ static void xwm_handle_focus_in(struct wlr_xwm *xwm,
+ 	}
+ }
+ 
++// Damage requests fail once the client has destroyed its window, which
++// frees the damage object; its DestroyNotify has already been handled.
++// A BadDamage for a live hold means the create failed: release it now.
++static bool xwm_handle_damage_error(struct wlr_xwm *xwm,
++		xcb_value_error_t *ev) {
++	if (xwm->damage == NULL || ev->major_opcode != xwm->damage->major_opcode) {
++		return false;
++	}
++	if (ev->error_code == xwm->damage->first_error + XCB_DAMAGE_BAD_DAMAGE &&
++			ev->bad_value != XCB_NONE) {
++		struct wlr_xwayland_surface *xsurface;
++		wl_list_for_each(xsurface, &xwm->surfaces, link) {
++			if (xsurface->resize_damage == ev->bad_value) {
++				xsurface->resize_damage = XCB_NONE;
++				xwayland_surface_end_sync(xsurface);
++				break;
++			}
++		}
++	}
++	wlr_log(WLR_DEBUG, "Damage request %" PRIu16 " failed with code %" PRIu8,
++		ev->minor_opcode, ev->error_code);
++	return true;
++}
++
+ static void xwm_handle_xcb_error(struct wlr_xwm *xwm, xcb_value_error_t *ev) {
++	if (xwm_handle_damage_error(xwm, ev)) {
++		return;
++	}
++	// Releasing a hold on unmap races the client destroying the window.
++	if (ev->error_code == XCB_WINDOW && ev->major_opcode == XCB_CHANGE_PROPERTY &&
++			lookup_surface(xwm, ev->bad_value) == NULL) {
++		wlr_log(WLR_DEBUG, "Window %" PRIu32 " was destroyed before a property change",
++			ev->bad_value);
++		return;
++	}
+ #if HAVE_XCB_ERRORS
+ 	const char *major_name =
+ 		xcb_errors_get_name_for_major_code(xwm->errors_context,
+@@ -2209,6 +2265,51 @@ static bool xwm_handle_sync_event(struct wlr_xwm *xwm,
+ 	return true;
+ }
+ 
++// A DamageNotify at or after resize_damage_sequence is drawing at the
++// latest size; it is answered with a subtract so the next drawing reports
++// again, and the hold ends once the client has been quiet for the settle
++// time. Earlier notifications (the create's own border-clip report, the
++// previous size) get no subtract: the request that set the sequence
++// already emptied the damage, and another would hide newer drawing.
++// Steam (CEF) and Wine draw a resize in passes up to ~30 ms apart, so a
++// single resize waits longer; during a drag the window follows each size.
++#define RESIZE_SETTLE_MS 40
++#define RESIZE_DRAG_SETTLE_MS 8
++
++static bool xwm_handle_damage_event(struct wlr_xwm *xwm,
++		xcb_generic_event_t *event) {
++	if (xwm->damage == NULL || (event->response_type & ~0x80) !=
++			xwm->damage->first_event + XCB_DAMAGE_NOTIFY) {
++		return false;
++	}
++	xcb_damage_notify_event_t *ev = (xcb_damage_notify_event_t *)event;
++	struct wlr_xwayland_surface *xsurface;
++	wl_list_for_each(xsurface, &xwm->surfaces, link) {
++		if (xsurface->resize_damage == XCB_NONE ||
++				xsurface->resize_damage != ev->damage) {
++			continue;
++		}
++		if ((int32_t)(event->full_sequence -
++				xsurface->resize_damage_sequence) < 0) {
++			break;
++		}
++		if (xsurface->resize_settled) {
++			xwayland_surface_end_sync(xsurface);
++			break;
++		}
++		xcb_damage_subtract(xwm->xcb_conn, ev->damage, XCB_NONE, XCB_NONE);
++		xwm_schedule_flush(xwm);
++		xsurface->resize_drawn = true;
++		int64_t left = xsurface->resize_deadline_msec - get_current_time_msec();
++		int settle = xsurface->resize_dragging ?
++			RESIZE_DRAG_SETTLE_MS : RESIZE_SETTLE_MS;
++		wl_event_source_timer_update(xsurface->sync_timer,
++			left < settle ? (left > 1 ? (int)left : 1) : settle);
++		break;
++	}
++	return true;
++}
++
+ static int read_x11_events(struct wlr_xwm *xwm, bool queued_only) {
+ 	int count = 0;
+ 
+@@ -2235,6 +2336,11 @@ static int read_x11_events(struct wlr_xwm *xwm, bool queued_only) {
+ 			continue;
+ 		}
+ 
++		if (xwm_handle_damage_event(xwm, event)) {
++			free(event);
++			continue;
++		}
++
+ 		if (xwm_handle_selection_event(xwm, event)) {
+ 			free(event);
+ 			continue;
+@@ -2388,13 +2494,13 @@ void wlr_xwayland_surface_activate(struct wlr_xwayland_surface *xsurface,
+ // an undrawn one. sync_timer bounds the wait for slow or broken clients.
+ #define SYNC_REQUEST_TIMEOUT_MS 200
+ 
+-static void xwayland_surface_request_sync(struct wlr_xwayland_surface *xsurface) {
++static bool xwayland_surface_request_sync(struct wlr_xwayland_surface *xsurface) {
+ 	struct wlr_xwm *xwm = xsurface->xwm;
+ 	if (xsurface->sync_alarm == XCB_NONE || xsurface->override_redirect ||
+ 			xsurface->surface == NULL || !xsurface->surface->mapped ||
+ 			!xwm_atoms_contains(xwm, xsurface->protocols,
+ 				xsurface->protocols_len, NET_WM_SYNC_REQUEST)) {
+-		return;
++		return false;
+ 	}
+ 
+ 	xsurface->sync_value++;
+@@ -2422,6 +2528,47 @@ static void xwayland_surface_request_sync(struct wlr_xwayland_surface *xsurface)
+ 		wl_event_source_timer_update(xsurface->sync_timer,
+ 			SYNC_REQUEST_TIMEOUT_MS);
+ 	}
++	return true;
++}
++
++// Without the sync protocol, hold commits until the client draws after the
++// resize (XDamage). Fullscreen windows are left alone: games redraw anyway.
++static bool xwayland_surface_hold_unsynced(
++		struct wlr_xwayland_surface *xsurface) {
++	if (xsurface->xwm->damage == NULL || xsurface->override_redirect ||
++			xsurface->fullscreen || xsurface->surface == NULL ||
++			!xsurface->surface->mapped ||
++			(xsurface->sync_pending && xsurface->resize_damage == XCB_NONE)) {
++		return false;
++	}
++	if (!xsurface->sync_pending) {
++		xsurface->sync_pending = true;
++		xwayland_surface_set_allow_commits(xsurface, false);
++		xsurface->resize_deadline_msec =
++			get_current_time_msec() + SYNC_REQUEST_TIMEOUT_MS;
++		wl_event_source_timer_update(xsurface->sync_timer,
++			SYNC_REQUEST_TIMEOUT_MS);
++	}
++	return true;
++}
++
++// Called after the ConfigureWindow request. The subtract is requested
++// after it (and after the create, which reports the window's border clip
++// itself), so damage from the resize or from an earlier size carries an
++// earlier sequence number than drawing by the client at this size.
++static void xwayland_surface_watch_damage(
++		struct wlr_xwayland_surface *xsurface) {
++	xcb_connection_t *conn = xsurface->xwm->xcb_conn;
++	if (xsurface->resize_damage == XCB_NONE) {
++		xsurface->resize_damage = xcb_generate_id(conn);
++		xcb_damage_create(conn, xsurface->resize_damage,
++			xsurface->window_id, XCB_DAMAGE_REPORT_LEVEL_NON_EMPTY);
++	} else {
++		xsurface->resize_dragging = true;
++	}
++	xsurface->resize_drawn = false;
++	xsurface->resize_damage_sequence = xcb_damage_subtract(conn,
++		xsurface->resize_damage, XCB_NONE, XCB_NONE).sequence;
+ }
+ 
+ void wlr_xwayland_surface_configure(struct wlr_xwayland_surface *xsurface,
+@@ -2443,8 +2590,10 @@ void wlr_xwayland_surface_configure(struct wlr_xwayland_surface *xsurface,
+ 	xsurface->x11_height = x11_height;
+ 
+ 	struct wlr_xwm *xwm = xsurface->xwm;
++	bool watch_damage = false;
+ 	if (x11_width != old_w || x11_height != old_h) {
+-		xwayland_surface_request_sync(xsurface);
++		watch_damage = !xwayland_surface_request_sync(xsurface) &&
++			xwayland_surface_hold_unsynced(xsurface);
+ 	}
+ 
+ 	uint32_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
+@@ -2452,6 +2601,9 @@ void wlr_xwayland_surface_configure(struct wlr_xwayland_surface *xsurface,
+ 		XCB_CONFIG_WINDOW_BORDER_WIDTH;
+ 	uint32_t values[] = {x11_x, x11_y, x11_width, x11_height, 0};
+ 	xcb_configure_window(xwm->xcb_conn, xsurface->window_id, mask, values);
++	if (watch_damage) {
++		xwayland_surface_watch_damage(xsurface);
++	}
+ 
+ 	// If the window size did not change, then we cannot rely on
+ 	// the X server to generate a ConfigureNotify event. Instead,
+@@ -2575,6 +2727,7 @@ static void xwm_get_resources(struct wlr_xwm *xwm) {
+ 	xcb_prefetch_extension_data(xwm->xcb_conn, &xcb_composite_id);
+ 	xcb_prefetch_extension_data(xwm->xcb_conn, &xcb_res_id);
+ 	xcb_prefetch_extension_data(xwm->xcb_conn, &xcb_sync_id);
++	xcb_prefetch_extension_data(xwm->xcb_conn, &xcb_damage_id);
+ 
+ 	size_t i;
+ 	xcb_intern_atom_cookie_t cookies[ATOM_LAST];
+@@ -2632,6 +2785,19 @@ static void xwm_get_resources(struct wlr_xwm *xwm) {
+ 		}
+ 	}
+ 
++	const xcb_query_extension_reply_t *damage =
++		xcb_get_extension_data(xwm->xcb_conn, &xcb_damage_id);
++	if (damage && damage->present) {
++		xcb_damage_query_version_reply_t *damage_reply =
++			xcb_damage_query_version_reply(xwm->xcb_conn,
++				xcb_damage_query_version(xwm->xcb_conn,
++					XCB_DAMAGE_MAJOR_VERSION, XCB_DAMAGE_MINOR_VERSION), NULL);
++		if (damage_reply != NULL) {
++			xwm->damage = damage;
++			free(damage_reply);
++		}
++	}
++
+ 	const xcb_query_extension_reply_t *xres =
+ 		xcb_get_extension_data(xwm->xcb_conn, &xcb_res_id);
+ 	if (!xres || !xres->present) {

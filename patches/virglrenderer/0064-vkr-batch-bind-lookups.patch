@@ -1,0 +1,115 @@
+Subject: [PATCH] vkr: group handle lookups within one bind command
+
+Take the object mutex once per bind or push instead of once per handle.
+Use the existing descriptor lookup batch state. Keep object validation
+and drop the lock before callbacks, even on a short or failed decode.
+The pinned fork vendors these generated headers from protocol 70991d4c.
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e through 0063
+Keep ring and main thread synchronization.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1045
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1702
+https://gitlab.freedesktop.org/virgl/venus-protocol/-/merge_requests/18
+https://gitlab.freedesktop.org/virgl/venus-protocol/-/merge_requests/86
+
+--- a/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
+@@ -10,6 +10,23 @@
+ 
+ #include "vn_protocol_renderer_structs.h"
+ 
++/* Keep each bind's handle lookups together. Never hold the table lock
++ * into a driver callback. Array decoders can return early, so bracket
++ * those at their call sites instead of inside the generated loops. */
++static inline void vn_begin_bind_lookups(struct vn_cs_decoder *decoder)
++{
++    struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)decoder;
++    if (!dec->objects_locked) {
++        mtx_lock(dec->object_mutex);
++        dec->objects_locked = true;
++    }
++}
++
++static inline void vn_end_bind_lookups(struct vn_cs_decoder *decoder)
++{
++    vkr_cs_decoder_end_object_batch((struct vkr_cs_decoder *)decoder);
++}
++
+ #pragma GCC diagnostic push
+ #if !defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 12
+ #pragma GCC diagnostic ignored "-Wdangling-pointer"
+@@ -3837,9 +3854,11 @@
+ 
+ static inline void vn_decode_vkCmdBindPipeline_args_temp(struct vn_cs_decoder *dec, struct vn_command_vkCmdBindPipeline *args)
+ {
++    vn_begin_bind_lookups(dec);
+     vn_decode_VkCommandBuffer_lookup(dec, &args->commandBuffer);
+     vn_decode_VkPipelineBindPoint(dec, &args->pipelineBindPoint);
+     vn_decode_VkPipeline_lookup(dec, &args->pipeline);
++    vn_end_bind_lookups(dec);
+ }
+ 
+ static inline void vn_replace_vkCmdBindPipeline_args_handle(struct vn_command_vkCmdBindPipeline *args)
+@@ -4175,8 +4194,10 @@
+ 
+ static inline void vn_decode_vkCmdBindIndexBuffer_args_temp(struct vn_cs_decoder *dec, struct vn_command_vkCmdBindIndexBuffer *args)
+ {
++    vn_begin_bind_lookups(dec);
+     vn_decode_VkCommandBuffer_lookup(dec, &args->commandBuffer);
+     vn_decode_VkBuffer_lookup(dec, &args->buffer);
++    vn_end_bind_lookups(dec);
+     vn_decode_VkDeviceSize(dec, &args->offset);
+     vn_decode_VkIndexType(dec, &args->indexType);
+ }
+@@ -5414,8 +5435,10 @@
+ 
+ static inline void vn_decode_vkCmdPushConstants_args_temp(struct vn_cs_decoder *dec, struct vn_command_vkCmdPushConstants *args)
+ {
++    vn_begin_bind_lookups(dec);
+     vn_decode_VkCommandBuffer_lookup(dec, &args->commandBuffer);
+     vn_decode_VkPipelineLayout_lookup(dec, &args->layout);
++    vn_end_bind_lookups(dec);
+     vn_decode_VkFlags(dec, &args->stageFlags);
+     vn_decode_uint32_t(dec, &args->offset);
+     vn_decode_uint32_t(dec, &args->size);
+@@ -6783,8 +6806,10 @@
+ 
+ static inline void vn_decode_vkCmdBindIndexBuffer2_args_temp(struct vn_cs_decoder *dec, struct vn_command_vkCmdBindIndexBuffer2 *args)
+ {
++    vn_begin_bind_lookups(dec);
+     vn_decode_VkCommandBuffer_lookup(dec, &args->commandBuffer);
+     vn_decode_VkBuffer_lookup(dec, &args->buffer);
++    vn_end_bind_lookups(dec);
+     vn_decode_VkDeviceSize(dec, &args->offset);
+     vn_decode_VkDeviceSize(dec, &args->size);
+     vn_decode_VkIndexType(dec, &args->indexType);
+@@ -8857,7 +8882,9 @@
+         return;
+     }
+ 
++    vn_begin_bind_lookups(ctx->decoder);
+     vn_decode_vkCmdBindDescriptorSets_args_temp(ctx->decoder, &args);
++    vn_end_bind_lookups(ctx->decoder);
+     if (!args.commandBuffer) {
+         vn_cs_decoder_set_fatal(ctx->decoder);
+         return;
+@@ -8913,7 +8940,9 @@
+         return;
+     }
+ 
++    vn_begin_bind_lookups(ctx->decoder);
+     vn_decode_vkCmdBindVertexBuffers_args_temp(ctx->decoder, &args);
++    vn_end_bind_lookups(ctx->decoder);
+     if (!args.commandBuffer) {
+         vn_cs_decoder_set_fatal(ctx->decoder);
+         return;
+@@ -10901,7 +10930,9 @@
+         return;
+     }
+ 
++    vn_begin_bind_lookups(ctx->decoder);
+     vn_decode_vkCmdBindVertexBuffers2_args_temp(ctx->decoder, &args);
++    vn_end_bind_lookups(ctx->decoder);
+     if (!args.commandBuffer) {
+         vn_cs_decoder_set_fatal(ctx->decoder);
+         return;

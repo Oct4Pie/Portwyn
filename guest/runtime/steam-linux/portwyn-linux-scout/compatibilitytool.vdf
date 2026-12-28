@@ -1,0 +1,13 @@
+"compatibilitytools"
+{
+  "compat_tools"
+  {
+    "portwyn-linux-scout"
+    {
+      "install_path" "."
+      "display_name" "Portwyn Linux (scout)"
+      "from_oslist" "linux"
+      "to_oslist" "linux"
+    }
+  }
+}

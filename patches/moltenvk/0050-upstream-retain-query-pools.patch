@@ -1,0 +1,40 @@
+Retain query pools until their Metal command buffer completes (upstream MoltenVK #2839).
+
+The completion handler used a query pool that the application could already
+have destroyed.
+
+From: hstdt (2026-09-25)
+Upstream: https://github.com/KhronosGroup/MoltenVK/pull/2839, merged 2026-09-26 as
+50b3cbf373f4165947e0e315c0c37cfb658dfd51. This is its commit
+c0af3a5658ba03b6006fdeb14efd1b21b2ad91b2 unchanged; our UTM pin predates it.
+Apache-2.0.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+index aa6e89f..9547d49 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -1343,9 +1343,15 @@ void MVKCommandEncoder::resetQueries(MVKQueryPool* pQueryPool, uint32_t firstQue
+ // Marks the specified queries as activated
+ void MVKCommandEncoder::addActivatedQueries(MVKQueryPool* pQueryPool, uint32_t query, uint32_t queryCount) {
+     if ( !_pActivatedQueries ) { _pActivatedQueries = new MVKActivatedQueries(); }
++    // The Metal completion handler may run after the Vulkan submission signals.
++    // Keep each pool alive until the handler has finished marking its queries.
++    auto [it, inserted] = _pActivatedQueries->try_emplace(pQueryPool);
++    if (inserted) {
++        pQueryPool->retain();
++    }
+     uint32_t endQuery = query + queryCount;
+     while (query < endQuery) {
+-        (*_pActivatedQueries)[pQueryPool].push_back(query++);
++        it->second.push_back(query++);
+     }
+ }
+ 
+@@ -1358,6 +1364,7 @@ void MVKCommandEncoder::finishQueries() {
+     [_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mtlCmdBuff) {
+         for (auto& qryPair : *pAQs) {
+             qryPair.first->finishQueries(qryPair.second.contents());
++            qryPair.first->release();
+         }
+         delete pAQs;
+     }];

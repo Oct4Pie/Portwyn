@@ -1,0 +1,33 @@
+[package]
+name = "portwyn-xpc"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+build = "build.rs"
+
+[features]
+# For other crates' tests only.
+test-home = []
+
+[[bin]]
+name = "portwyn-vmm-service"
+path = "src/bin/portwyn-vmm-service.rs"
+
+[dependencies]
+portwyn-core = { path = "../portwyn-core" }
+portwyn-host-tools = { path = "../portwyn-host-tools" }
+portwyn-presentation-protocol = { path = "../portwyn-presentation-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+cc = "1.2"
+
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

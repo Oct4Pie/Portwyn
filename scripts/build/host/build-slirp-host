@@ -1,0 +1,90 @@
+#!/bin/sh
+# Build the libslirp that the VMM links and the app bundles, for the app's
+# oldest supported macOS, against the pinned GLib. Homebrew's bottle targets the
+# build Mac's macOS. Run scripts/build/host/build-pcre2-host and scripts/build/host/build-glib-host
+# first; build-macos-app links the VMM through this output's slirp.pc.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
+version=4.9.9
+source_sha=687025a9920bbb2ac22359b7fba0a29f445d2707d40e3177b1c4609f5cadf2e3
+meson_version=1.8.2
+minimum_macos=26.0
+archive="$project_dir/build/upstream/libslirp-v$version.tar.gz"
+work="$project_dir/build/build/slirp-host"
+output="$project_dir/build/runtime/slirp-host"
+glib_build="$project_dir/build/build/glib-host/build"
+pcre2="$project_dir/build/runtime/pcre2-host"
+test "$(uname -s):$(uname -m)" = Darwin:arm64 || { echo 'build-slirp-host requires an ARM64 Mac' >&2; exit 2; }
+test -f "$glib_build/meson-uninstalled/glib-2.0-uninstalled.pc" && test -f "$pcre2/build.lock" || {
+    echo 'run scripts/build/host/build-pcre2-host and scripts/build/host/build-glib-host first' >&2; exit 1;
+}
+mkdir -p "$(dirname -- "$archive")" "$work"
+if ! test -f "$archive"; then
+    curl --fail --location --retry 4 --retry-all-errors --output "$archive.download" \
+        "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v$version/libslirp-v$version.tar.gz"
+    mv "$archive.download" "$archive"
+fi
+test "$(shasum -a 256 "$archive" | awk '{print $1}')" = "$source_sha" || { echo 'libslirp source checksum mismatch' >&2; exit 1; }
+# These generated directories never contain user files.
+rm -rf "$work/source" "$work/build" "$output"
+mkdir "$work/source"
+tar -xf "$archive" -C "$work/source" --strip-components=1
+if ! test -x "$work/venv/bin/meson" || test "$("$work/venv/bin/meson" --version)" != "$meson_version"; then
+    rm -rf "$work/venv"
+    python3 -m venv "$work/venv"
+    "$work/venv/bin/pip" install --quiet "meson==$meson_version"
+fi
+export MACOSX_DEPLOYMENT_TARGET="$minimum_macos"
+export CFLAGS="-mmacosx-version-min=$minimum_macos -Werror=unguarded-availability-new -ffile-prefix-map=$work/source=/build/source"
+export LDFLAGS="-mmacosx-version-min=$minimum_macos"
+# GLib's uninstalled pkg-config file points at its build tree, whose library
+# is the one the app bundles.
+export PKG_CONFIG_PATH="$glib_build/meson-uninstalled:$pcre2/lib/pkgconfig"
+test "$(pkg-config --modversion glib-2.0)" = "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$project_dir/build/runtime/glib-host/build.lock")" || {
+    echo 'pkg-config does not resolve the pinned GLib build' >&2; exit 1;
+}
+"$work/venv/bin/meson" setup "$work/build" "$work/source" --buildtype=release -Ddefault_library=shared
+ninja -C "$work/build" libslirp.0.dylib
+mkdir -p "$output/lib/pkgconfig" "$output/include/slirp"
+cp "$work/build/libslirp.0.dylib" "$output/lib/"
+ln -s libslirp.0.dylib "$output/lib/libslirp.dylib"
+cp "$work/source/src/libslirp.h" "$work/build/libslirp-version.h" "$output/include/slirp/"
+cp "$work/source/COPYRIGHT" "$output/LICENSE"
+# libslirp.h doesn't include GLib, so consumers need no GLib flags; without
+# Requires the VMM links only libslirp, never Homebrew's GLib or libintl.
+cat > "$output/lib/pkgconfig/slirp.pc" <<EOF
+prefix=$output
+includedir=\${prefix}/include
+libdir=\${prefix}/lib
+
+Name: slirp
+Description: User-space network stack
+Version: $version
+Libs: -L\${libdir} -lslirp
+Cflags: -I\${includedir}/slirp
+EOF
+library="$output/lib/libslirp.0.dylib"
+# Meson's build-tree rpath to GLib; the bundle supplies @loader_path.
+install_name_tool -delete_rpath "$glib_build/glib" "$library"
+! otool -l "$library" | grep -q LC_RPATH || { echo 'libslirp keeps an rpath' >&2; exit 1; }
+test "$(otool -D "$library" | sed -n 2p)" = '@rpath/libslirp.0.dylib' || { echo 'libslirp install name is not @rpath' >&2; exit 1; }
+deps=$(otool -L "$library" | awk 'NR>2{print $1}' | grep -v -E '^/usr/lib/|^/System/' || true)
+test "$deps" = '@rpath/libglib-2.0.0.dylib' || { echo "libslirp links unexpected libraries: $deps" >&2; exit 1; }
+minos=$(otool -l "$library" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}')
+test "$minos" = "$minimum_macos" || { echo "libslirp targets macOS $minos, not $minimum_macos" >&2; exit 1; }
+if strings -a "$library" | grep -E -q "$project_dir|/Users/"; then
+    echo 'libslirp embeds a build-machine path' >&2
+    exit 1
+fi
+python3 - "$output" "$version" "$source_sha" "$project_dir" "$meson_version" "$minimum_macos" <<'PY'
+import hashlib,json,sys
+from pathlib import Path
+out,version,digest,root,meson,minimum=Path(sys.argv[1]),sys.argv[2],sys.argv[3],Path(sys.argv[4]),sys.argv[5],sys.argv[6]
+sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+(out/'build.lock').write_text(json.dumps({'version':version,'source_sha256':digest,
+    'meson':meson,'minimum_macos':minimum,
+    'builder_sha256':sha(root/'scripts/build/host/build-slirp-host'),
+    'glib_library_sha256':sha(root/'build/runtime/glib-host/lib/libglib-2.0.0.dylib'),
+    'library_sha256':sha(out/'lib/libslirp.0.dylib')},sort_keys=True)+'\n')
+PY
+echo "built $library for macOS $minimum_macos"

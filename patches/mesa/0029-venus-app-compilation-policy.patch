@@ -1,0 +1,28 @@
+Subject: [PATCH] venus: publish per-instance compilation policy before host creation
+
+Data-only control bridge for Portwyn. Before the instance is created, publish
+the compilation policy for the application name from the actual
+VkApplicationInfo ("unknown" when absent), so native Vulkan and translated
+APIs use the same policy mechanism. Instance creation fails with
+VK_ERROR_INITIALIZATION_FAILED if publishing fails. No Vulkan application
+metadata is rewritten.
+
+--- a/src/virtio/vulkan/vn_instance.c
++++ b/src/virtio/vulkan/vn_instance.c
+@@ -6,3 +6,5 @@
+ #include "vn_instance.h"
++#define PORTWYN_COMPILATION_POLICY_GUEST
++#include "portwyn_compilation_policy.h"
+ 
+ #include "vn_drirc.h"
+@@ -264,4 +266,10 @@
+    vn_env_init();
+ 
++   const char *policy_app = pCreateInfo->pApplicationInfo &&
++      pCreateInfo->pApplicationInfo->pApplicationName ?
++      pCreateInfo->pApplicationInfo->pApplicationName : "unknown";
++   if (!portwyn_publish_compilation_policy(policy_app))
++      return VK_ERROR_INITIALIZATION_FAILED;
++
+    instance = vk_zalloc(alloc, sizeof(*instance), VN_DEFAULT_ALIGN,
+                         VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);

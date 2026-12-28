@@ -1,0 +1,130 @@
+Subject: kk: snapshot only live MSC vertex buffer ranges
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0233
+
+Only bindings in the current layout can affect the draw record. Refresh
+those ranges on a miss, including null ranges, and keep the existing
+layout and strides across address changes. Write new layouts directly
+into command-owned storage. Keep the same full size and zero fill.
+
+Checked against Mesa fc1b3ddee238. The upstream discussion
+concerns dynamic input lowering and linked functions. This changes only
+the CPU recording work in Portwyn's MSC path, absent upstream.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45831
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/16881
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc_vertex.h b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+--- a/src/kosmickrisp/vulkan/kk_msc_vertex.h
++++ b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+@@ -212,6 +212,25 @@
+    return true;
+ }
+ 
++static bool
++msc_vertex_ranges_match(const struct msc_vertex_snapshot *snapshot,
++                        const struct kk_addr_range *ranges)
++{
++   /* A change in the set of live bindings also invalidates the layout. */
++   const uint32_t used = snapshot->used_bindings;
++   /* At 16 consecutive inputs a bulk comparison catches up with the loop.
++    * Check for a dense prefix so we never compare an inactive slot. */
++   if (used >= 0xffffu && !(used & (used + 1u)))
++      return !memcmp(snapshot->ranges, ranges, util_last_bit(used) * sizeof(*ranges));
++
++   u_foreach_bit(binding, used) {
++      if (snapshot->ranges[binding].addr != ranges[binding].addr ||
++          snapshot->ranges[binding].range != ranges[binding].range)
++         return false;
++   }
++   return true;
++}
++
+ /* Layout and binding state have separate lifetimes.  Old heap entries and
+  * uploaded layouts stay owned by the command buffer until reset.  A later bind
+  * must never rewrite data referenced by an earlier recorded draw.
+@@ -241,7 +260,7 @@
+          fprintf(stderr, "PORTWYN_KK_MSC_VERTEX_LAYOUT_REUSE mismatch layout\n");
+    }
+    if (!layout_changed &&
+-       !memcmp(snapshot->ranges, cmd->state.gfx.vb.addr_range, sizeof(snapshot->ranges))) {
++       msc_vertex_ranges_match(snapshot, cmd->state.gfx.vb.addr_range)) {
+       *metadata_index = snapshot->metadata_index;
+       if (debug_get_option_msc_vertex_log())
+          fprintf(stderr, "PORTWYN_KK_MSC_VERTEX metadata=reuse\n");
+@@ -250,9 +269,15 @@
+ 
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    uint32_t used_bindings = layout_changed ? 0 : snapshot->used_bindings;
+-   struct msc_vertex_attribute data[KK_MAX_ATTRIBS];
++   const uint32_t layout_bytes = KK_MAX_ATTRIBS * sizeof(struct msc_vertex_attribute);
++   struct kk_ptr upload = {0};
++   struct msc_vertex_attribute *data = NULL;
+    if (layout_changed) {
+-      memset(data, 0, sizeof(data));
++      upload = kk_pool_alloc(cmd, layout_bytes, 16);
++      if (!upload.cpu || !upload.gpu)
++         return false;
++      data = upload.cpu;
++      memset(data, 0, layout_bytes);
+       u_foreach_bit(location, attributes) {
+          for (unsigned c = 0; c < 4; c++) {
+             data[location].channel[c].encoding = MSC_VERTEX_CONSTANT << 16;
+@@ -311,7 +336,6 @@
+       cmd->msc_vertex_snapshot = snapshot;
+    }
+ 
+-   struct kk_ptr upload = {0};
+    if (layout_changed) {
+       u_foreach_bit(location, attributes & dyn->vi->attributes_valid) {
+          const struct vk_vertex_attribute_state *a = &dyn->vi->attributes[location];
+@@ -323,9 +347,6 @@
+          out->divisor = b->divisor;
+          out->instanced = b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
+       }
+-      upload = kk_pool_upload(cmd, data, sizeof(data), 16);
+-      if (!upload.gpu)
+-         return false;
+    }
+ 
+    uint32_t base = msc_cmd_slots(cmd, count, 2);
+@@ -342,7 +363,7 @@
+    if (layout_changed) {
+       layout_index = next++;
+       heap[layout_index] = (struct kk_msc_entry) {
+-         .address = upload.gpu, .metadata = sizeof(data),
++         .address = upload.gpu, .metadata = layout_bytes,
+       };
+    }
+    draw->layout_index = layout_index;
+@@ -352,6 +373,7 @@
+    u_foreach_bit(binding, used_bindings) {
+       const struct kk_addr_range *range = &cmd->state.gfx.vb.addr_range[binding];
+       struct msc_vertex_binding *out = &draw->bindings[binding_index[binding]];
++      snapshot->ranges[binding] = *range;
+       uint64_t logical_size = range->addr ? range->range + (range->addr & 3) : 0;
+       out->offset = range->addr & 3;
+       out->size_lo = logical_size;
+@@ -375,12 +397,11 @@
+       .metadata = draw_bytes,
+    };
+ 
+-   if (!layout_mode || layout_changed) {
++   if (layout_changed) {
+       snapshot->vi = *dyn->vi;
+       memcpy(snapshot->strides, dyn->vi_binding_strides, sizeof(snapshot->strides));
+    }
+    snapshot->layout_gen = cmd->msc_vertex_layout_gen;
+-   memcpy(snapshot->ranges, cmd->state.gfx.vb.addr_range, sizeof(snapshot->ranges));
+    snapshot->attributes = attributes;
+    snapshot->used_bindings = used_bindings;
+    snapshot->layout_index = layout_index;
+@@ -388,7 +409,7 @@
+    if (debug_get_option_msc_vertex_log()) {
+       if (layout_changed)
+          fprintf(stderr, "PORTWYN_KK_MSC_VERTEX metadata=upload entries=%u bytes=%zu\n",
+-                 count, sizeof(data));
++                 count, (size_t)layout_bytes);
+       fprintf(stderr, "PORTWYN_KK_MSC_VERTEX metadata=bindings entries=%u bytes=%zu layout_reused=%u\n",
+               count, draw_bytes, !layout_changed);
+    }

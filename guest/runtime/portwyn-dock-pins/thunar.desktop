@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Exec=env -u GTK_THEME /usr/bin/thunar
+Icon=system-file-manager
+NoDisplay=true
+StartupWMClass=thunar

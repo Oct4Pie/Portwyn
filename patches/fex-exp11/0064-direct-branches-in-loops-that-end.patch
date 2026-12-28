@@ -1,0 +1,386 @@
+Subject: Use direct branches in short loops that end by themselves
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0063
+Upstream: no report or fix found
+
+The second branch from 0063 slowed short loops. A loop
+in which every address moves by a constant distance from pass to pass, and at
+least one does move, runs out of mapped memory in the end. If it is also
+short, it gets no suspend check and keeps its one branch.
+
+Other loops can enter it in the middle or share blocks with it if they have a
+check. An entry in the middle only shortens the first pass. Two loops without
+a check never share a block, and a loop with two branches to its start keeps
+its check.
+
+Short is at most 18 IR operations, where a vector divide or square root
+counts as 8. Loops
+with calls, x87 helpers, REP, integer divides, atomics or other addresses keep
+their check: the branch costs them little and a suspend could wait for
+seconds.
+
+A suspend waits until a loop without a check is done.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 6bc38c7..2a59aad 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -34,8 +34,11 @@ $end_info$
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ 
++#include <algorithm>
+ #include <cstdio>
+ #include <cstring>
++#include <functional>
++#include <iterator>
+ #include <optional>
+ #include <type_traits>
+ #include <unistd.h>
+@@ -1039,25 +1042,281 @@ void Arm64JITCore::FindAFPReadyBlocks() {
+   }
+ }
+ 
++// The longest pass that is still worth saving a branch in.
++constexpr uint32_t MaxWalkingLoopCost = 18;
++
++static uint32_t LoopCost(const IR::IROp_Header* IROp) {
++  switch (IROp->Op) {
++  case IR::OP_BEGINBLOCK:
++  case IR::OP_ENDBLOCK:
++  case IR::OP_GUESTOPCODE:
++  case IR::OP_INLINECONSTANT: return 0;
++
++  case IR::OP_VFDIV:
++  case IR::OP_VFSQRT:
++  case IR::OP_VFDIVSCALARINSERT:
++  case IR::OP_VFSQRTSCALARINSERT: return 8;
++
++  // These call out, loop or wait.
++  case IR::OP_SYSCALL:
++  case IR::OP_THUNK:
++  case IR::OP_CPUID:
++  case IR::OP_XGETBV:
++  case IR::OP_PROCESSORID:
++  case IR::OP_RDRAND:
++  case IR::OP_PRINT:
++  case IR::OP_PRINTMSG:
++  case IR::OP_YIELD:
++  case IR::OP_WFET:
++  case IR::OP_FENCE:
++  case IR::OP_MONOBACKPATCHERWRITE:
++  case IR::OP_SETROUNDINGMODE:
++  case IR::OP_PUSHROUNDINGMODE:
++  case IR::OP_POPROUNDINGMODE:
++  case IR::OP_MEMSET:
++  case IR::OP_MEMCPY:
++  case IR::OP_CACHELINECLEAR:
++  case IR::OP_CACHELINECLEAN:
++  case IR::OP_CACHELINEZERO:
++  case IR::OP_VLOADVECTORGATHERMASKED:
++  case IR::OP_VLOADVECTORGATHERMASKEDQPS:
++
++  // IsWalkingLoop doesn't follow the addresses of these.
++  case IR::OP_LOADMEMPAIR:
++  case IR::OP_STOREMEMPAIR:
++  case IR::OP_LOADMEMX87SVEOPTPREDICATE:
++  case IR::OP_STOREMEMX87SVEOPTPREDICATE:
++  case IR::OP_VLOADVECTORMASKED:
++  case IR::OP_VSTOREVECTORMASKED:
++  case IR::OP_VLOADVECTORELEMENT:
++  case IR::OP_VSTOREVECTORELEMENT:
++  case IR::OP_VBROADCASTFROMMEM:
++  case IR::OP_VLOADNONTEMPORAL:
++  case IR::OP_VSTORENONTEMPORAL:
++  case IR::OP_VSTORENONTEMPORALPAIR:
++  case IR::OP_PUSH:
++  case IR::OP_PUSHTWO:
++  case IR::OP_POP:
++  case IR::OP_POPTWO:
++  case IR::OP_CAS:
++  case IR::OP_CASPAIR:
++  case IR::OP_ATOMICSWAP:
++  case IR::OP_ATOMICFETCHADD:
++  case IR::OP_ATOMICFETCHSUB:
++  case IR::OP_ATOMICFETCHAND:
++  case IR::OP_ATOMICFETCHCLR:
++  case IR::OP_ATOMICFETCHOR:
++  case IR::OP_ATOMICFETCHXOR:
++  case IR::OP_ATOMICFETCHNEG:
++  case IR::OP_PDEP:
++  case IR::OP_PEXT:
++  case IR::OP_DIV:
++  case IR::OP_UDIV: return MaxWalkingLoopCost + 1;
++  default: break;
++  }
++
++  // Such as most of x87.
++  FallbackInfo Info;
++  return InterpreterOps::GetFallbackHandler(IROp, &Info) ? MaxWalkingLoopCost + 1 : 1;
++}
++
++// True if each pass from the first block to the last is short, every address it accesses moves by a constant distance from
++// pass to pass, and at least one does move. Such a loop ends by itself, at the latest where the mapped memory ends, so a
++// suspend can wait for the next check.
++// Other loops keep their check. A pass that is long, calls out or misses the cache costs far more than the extra branch, and
++// the wait could be seconds.
++// Entering in the middle only shortens the first pass. Every other backward branch over these blocks must have a check.
++bool Arm64JITCore::IsWalkingLoop(std::span<const IR::Ref> Blocks) const {
++  const auto GetReg = [](IR::OrderedNodeWrapper Arg) {
++    return !Arg.IsInvalid() && Arg.IsImmediate() ? IR::PhysicalRegister(Arg) : IR::PhysicalRegister::Invalid();
++  };
++
++  // With such steps, 32-bit addresses can't jump over an unmapped 64 KiB block. There always is one.
++  constexpr int64_t MaxStep = 0x1000;
++  const auto AddressSize = CTX->Config.Is64BitMode() ? IR::OpSize::i64Bit : IR::OpSize::i32Bit;
++
++  // How each register changes in the loop.
++  struct Change {
++    uint32_t Writes;
++    int64_t Step;  // If its only write adds a constant.
++    bool EachPass; // The last write runs in each pass.
++    bool FullSize;
++  };
++  std::array<Change, 256> Changes {};
++  static_assert(sizeof(IR::PhysicalRegister) == 1);
++
++  const auto KeepsArguments = [](IR::IROps Op) {
++    return Op == IR::OP_STOREMEM || Op == IR::OP_STOREMEMTSO || Op == IR::OP_SUBNZCV || Op == IR::OP_TESTNZ || Op == IR::OP_CONDJUMP;
++  };
++
++  uint32_t Cost = 0;
++  for (auto Block : Blocks) {
++    // The first and the last block run in each pass. Others can be skipped.
++    const bool EachPass = Block == Blocks.front() || Block == Blocks.back();
++
++    for (auto [CodeNode, IROp] : IR->GetCode(Block)) {
++      // This also rules out SYSCALL, THUNK and CPUID, which write registers that they don't name.
++      Cost += LoopCost(IROp);
++      if (Cost > MaxWalkingLoopCost) {
++        return false;
++      }
++
++      if (IR::GetHasDest(IROp->Op)) {
++        const auto Dest = IR::PhysicalRegister(CodeNode);
++        if (!Dest.IsInvalid()) {
++          auto& Entry = Changes[Dest.Raw];
++          uint64_t Step {};
++          const bool Adds = IROp->Op == IR::OP_ADD || IROp->Op == IR::OP_ADDWITHFLAGS;
++          const bool Subtracts = IROp->Op == IR::OP_SUB || IROp->Op == IR::OP_SUBWITHFLAGS;
++          if ((Adds || Subtracts) && GetReg(IROp->Args[0]) == Dest && IsInlineConstant(IROp->Args[1], &Step)) {
++            Entry.Step = Adds ? Step : -Step;
++          }
++          ++Entry.Writes;
++          Entry.EachPass = EachPass;
++          Entry.FullSize = IROp->Size == AddressSize;
++        }
++      } else if (!KeepsArguments(IROp->Op)) {
++        for (int i = 0; i < IR::GetRAArgs(IROp->Op); ++i) {
++          Changes[GetReg(IROp->Args[i]).Raw].Writes += 2;
++        }
++      }
++    }
++  }
++
++  // How far a value moves from one pass to the next.
++  struct Move {
++    bool Known;
++    bool Wraps; // At 32 bits, in 64-bit code. Added to a base, it could stay in mapped memory.
++    int64_t Step;
++  };
++  constexpr Move Unknown {};
++  constexpr Move Still {.Known = true};
++
++  std::array<Move, 256> AtStart {};
++  for (size_t i = 0; i < Changes.size(); ++i) {
++    IR::PhysicalRegister Reg = IR::PhysicalRegister::Invalid();
++    Reg.Raw = i;
++    const auto& Entry = Changes[i];
++    // Only guest registers keep their value between blocks.
++    if (Reg.IsInvalid() || Reg.AsRegClass() != IR::RegClass::GPRFixed) {
++      continue;
++    }
++    if (!Entry.Writes) {
++      AtStart[i] = Still;
++    } else if (Entry.Writes == 1 && Entry.EachPass && Entry.Step && std::abs(Entry.Step) <= MaxStep) {
++      AtStart[i] = {.Known = true, .Wraps = !Entry.FullSize, .Step = Entry.Step};
++    }
++  }
++
++  // A + B * Scale
++  const auto Sum = [&](Move A, Move B, int64_t Scale, IR::OpSize Size) -> Move {
++    if (!A.Known || !B.Known) {
++      return Unknown;
++    }
++    if (!A.Step && !B.Step) {
++      return Still;
++    }
++    const auto Step = A.Step + B.Step * Scale;
++    if (A.Wraps || B.Wraps || Size != AddressSize || std::abs(Step) > MaxStep) {
++      return Unknown;
++    }
++    return {.Known = true, .Step = Step};
++  };
++
++  bool Walks = false;
++  for (auto Block : Blocks) {
++    const bool EachPass = Block == Blocks.front() || Block == Blocks.back();
++    auto Moves = AtStart;
++    const auto Get = [&](IR::OrderedNodeWrapper Arg) { return IsInlineConstant(Arg) ? Still : Moves[GetReg(Arg).Raw]; };
++
++    // False if the address can be anywhere.
++    const auto Access = [&](const auto* Op) {
++      auto Address = Get(Op->Addr);
++      if (!Op->Offset.IsInvalid() && !IsInlineConstant(Op->Offset)) {
++        // The sum of two registers has 64 bits.
++        Address = Op->OffsetType == IR::MemOffsetType::SXTX ? Sum(Address, Get(Op->Offset), Op->OffsetScale, IR::OpSize::i64Bit) : Unknown;
++      }
++      Walks |= EachPass && Address.Step;
++      return Address.Known;
++    };
++
++    for (auto [CodeNode, IROp] : IR->GetCode(Block)) {
++      auto Result = Unknown;
++      bool Follows = true;
++      switch (IROp->Op) {
++      case IR::OP_LOADMEM: Follows = Access(IROp->C<IR::IROp_LoadMem>()); break;
++      case IR::OP_LOADMEMTSO: Follows = Access(IROp->C<IR::IROp_LoadMemTSO>()); break;
++      case IR::OP_LOADMEMSEXT: Follows = Access(IROp->C<IR::IROp_LoadMemSext>()); break;
++      case IR::OP_STOREMEM: Follows = Access(IROp->C<IR::IROp_StoreMem>()); break;
++      case IR::OP_STOREMEMTSO: Follows = Access(IROp->C<IR::IROp_StoreMemTSO>()); break;
++      case IR::OP_CONSTANT:
++      case IR::OP_ENTRYPOINTOFFSET: Result = Still; break;
++      case IR::OP_STOREREGISTER: Result = Sum(Get(IROp->Args[0]), Still, 1, IROp->Size); break;
++      case IR::OP_ADD: Result = Sum(Get(IROp->Args[0]), Get(IROp->Args[1]), 1, IROp->Size); break;
++      case IR::OP_SUB: Result = Sum(Get(IROp->Args[0]), Get(IROp->Args[1]), -1, IROp->Size); break;
++      case IR::OP_LSHL: {
++        uint64_t Shift {};
++        if (IsInlineConstant(IROp->Args[1], &Shift) && Shift <= 12) {
++          Result = Sum(Still, Get(IROp->Args[0]), 1 << Shift, IROp->Size);
++        }
++        break;
++      }
++      case IR::OP_ADDSHIFT: {
++        const auto Op = IROp->C<IR::IROp_AddShift>();
++        if (Op->Shift == IR::ShiftType::LSL && Op->ShiftAmount <= 12) {
++          Result = Sum(Get(Op->Src1), Get(Op->Src2), 1 << Op->ShiftAmount, IROp->Size);
++        }
++        break;
++      }
++      default: break;
++      }
++      if (!Follows) {
++        return false;
++      }
++
++      if (IR::GetHasDest(IROp->Op)) {
++        const auto Dest = IR::PhysicalRegister(CodeNode);
++        // Those that move by a constant do so wherever they are read.
++        if (!Dest.IsInvalid() && !AtStart[Dest.Raw].Known) {
++          Moves[Dest.Raw] = Result;
++        }
++      } else if (!KeepsArguments(IROp->Op)) {
++        for (int i = 0; i < IR::GetRAArgs(IROp->Op); ++i) {
++          Moves[GetReg(IROp->Args[i]).Raw] = Unknown;
++        }
++      }
++    }
++  }
++  return Walks;
++}
++
+ void Arm64JITCore::FindLoopHeads() {
+   const auto BlockCount = IR->GetHeader()->BlockCount;
+   LoopHead.assign(BlockCount, false);
+   LoopHeadRIPOffset.assign(BlockCount, 0);
+   LoopEdges.clear();
+-  fextl::vector<bool> Emitted(BlockCount, false);
++
++  // In the order in which they are emitted.
++  fextl::vector<IR::Ref> Blocks;
++  Blocks.reserve(BlockCount);
++  fextl::vector<int32_t> Index(BlockCount, -1);
++
++  struct BackEdge {
++    int32_t First, Last;
++  };
++  fextl::vector<BackEdge> BackEdges;
+ 
+   const auto Branch = [&](IR::OrderedNodeWrapper Node) {
+-    const auto Target = IR->GetOp<IR::IROp_CodeBlock>(Node);
+-    // Blocks inside one instruction have no RIP of their own. Their loops, such as REP, end by themselves.
+-    if (Emitted[Target->ID] && (Target->EntryPoint || Target->GuestEntryOffset)) {
+-      LoopHead[Target->ID] = true;
+-      LoopHeadRIPOffset[Target->ID] = Target->GuestEntryOffset;
++    const auto Target = Index[IR->GetOp<IR::IROp_CodeBlock>(Node)->ID];
++    if (Target >= 0) {
++      BackEdges.push_back({Target, static_cast<int32_t>(Blocks.size()) - 1});
+     }
+   };
+ 
+   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+     const auto BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
+-    Emitted[BlockIROp->ID] = true;
++    Index[BlockIROp->ID] = Blocks.size();
++    Blocks.push_back(BlockNode);
+ 
+     auto CodeLast = IR->at(BlockIROp->Last);
+     --CodeLast;
+@@ -1069,6 +1328,36 @@ void Arm64JITCore::FindLoopHeads() {
+       Branch(ExitOp->C<IR::IROp_CondJump>()->FalseBlock);
+     }
+   }
++
++  // Blocks inside one instruction have no RIP of their own. Their loops, such as REP, end by themselves.
++  const auto HasRIP = [&](const BackEdge& Edge) {
++    const auto Target = IR->GetOp<IR::IROp_CodeBlock>(Blocks[Edge.First]);
++    return Target->EntryPoint || Target->GuestEntryOffset;
++  };
++
++  // These have no check and must not overlap, or together they could go on for ever.
++  fextl::vector<BackEdge> Unchecked;
++  std::copy_if(BackEdges.begin(), BackEdges.end(), std::back_inserter(Unchecked), std::not_fn(HasRIP));
++
++  for (const auto& Edge : BackEdges) {
++    if (!HasRIP(Edge)) {
++      continue;
++    }
++
++    // A check is for all branches to a block.
++    const bool OnlyOne =
++      std::count_if(BackEdges.begin(), BackEdges.end(), [&](const BackEdge& Other) { return Other.First == Edge.First; }) == 1;
++    const bool Overlaps = std::any_of(Unchecked.begin(), Unchecked.end(),
++                                      [&](const BackEdge& Other) { return Other.First <= Edge.Last && Edge.First <= Other.Last; });
++    if (OnlyOne && !Overlaps && IsWalkingLoop(std::span(Blocks).subspan(Edge.First, Edge.Last - Edge.First + 1))) {
++      Unchecked.push_back(Edge);
++      continue;
++    }
++
++    const auto Target = IR->GetOp<IR::IROp_CodeBlock>(Blocks[Edge.First]);
++    LoopHead[Target->ID] = true;
++    LoopHeadRIPOffset[Target->ID] = Target->GuestEntryOffset;
++  }
+ }
+ 
+ bool Arm64JITCore::IsLoopEdge(const ARMEmitter::BiDirectionalLabel* Target) const {
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 88fbe33..d96848d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -31,6 +31,7 @@ $end_info$
+ #include <cstdint>
+ #include <functional>
+ #include <optional>
++#include <span>
+ #include <utility>
+ #include <variant>
+ 
+@@ -137,6 +138,8 @@ private:
+   // Per block: a later block branches back here.
+   fextl::vector<bool> LoopHead;
+   void FindLoopHeads();
++  [[nodiscard]]
++  bool IsWalkingLoop(std::span<const IR::Ref> Blocks) const;
+ 
+   struct PendingJumpThunk {
+     uint64_t CallerAddress;

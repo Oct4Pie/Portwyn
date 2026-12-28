@@ -1,0 +1,7 @@
+#!/bin/sh
+# docker for the builders: containers carry the build's name, so they can be stopped with it.
+real=$(PATH=${PATH#*"${0%/*}:"}; command -v docker) && test "$real" != "$0" || { echo 'docker: not found' >&2; exit 127; }
+case ${1:-} in
+    run|create) command=$1; shift; exec "$real" "$command" --label "portwyn.build=${PORTWYN_BUILD_LOCK:-}" "$@" ;;
+esac
+exec "$real" "$@"

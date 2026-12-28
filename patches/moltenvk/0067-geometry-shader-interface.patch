@@ -1,0 +1,111 @@
+Give geometry shaders every built-in they read.
+
+PrimitiveId written by a geometry shader had the wrong type, strips it emitted
+had every other triangle facing backwards, and point size and clip distances
+didn't reach it.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0066.
+Upstream: no report or fix found.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 0ffd54a..263f2f6 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2051,6 +2051,12 @@ void CompilerMSL::emit_mesh_wrapper()
+ 			    has_decoration(type.self, DecorationBlock))
+ 				per_vertex_type_id = type.self;
+ 		});
++		// The mesh stage's payload holds each builtin the geometry shader reads, so this one must too.
++		auto is_payload_builtin = [&](uint32_t index) {
++			BuiltIn builtin = BuiltInMax;
++			return is_member_builtin(out_var_type, index, &builtin) && outputs_by_builtin.count(builtin) &&
++			       !has_member_decoration(out_var_type.self, index, DecorationIndex);
++		};
+ 
+ 		// Emit the payload struct
+ 		statement("struct Payload");
+@@ -2063,8 +2069,7 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		uint32_t member_index = 0;
+ 		for (auto &member : out_var_type.member_types)
+ 		{
+-			if ((!per_vertex_type_id && has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
+-			     get_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) == BuiltInPosition) ||
++			if ((!per_vertex_type_id && is_payload_builtin(member_index)) ||
+ 			    (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
+ 			    (outputs_by_location.empty() || outputs_by_location.count({ get_member_location(out_var_type.self, member_index),
+ 			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) }))))
+@@ -2426,8 +2431,7 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 		member_index = 0;
+ 		for (auto &member : out_var_type.member_types)
+ 		{
+-			if ((!per_vertex_type_id && has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
+-			     get_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) == BuiltInPosition) ||
++			if ((!per_vertex_type_id && is_payload_builtin(member_index)) ||
+ 			    (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
+ 			    (outputs_by_location.empty() || outputs_by_location.count({ get_member_location(out_var_type.self, member_index),
+ 			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) }))))
+@@ -5343,6 +5347,8 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch, bool
+ 
+ 		bool builtin_is_stage_in_out = builtin_is_gl_in_out ||
+ 		                               bi_type == BuiltInLayer || bi_type == BuiltInViewportIndex ||
++		                               (bi_type == BuiltInPrimitiveId && storage == StorageClassOutput &&
++		                                get_execution_model() == ExecutionModelGeometry) ||
+ 		                               bi_type == BuiltInBaryCoordKHR || bi_type == BuiltInBaryCoordNoPerspKHR ||
+ 		                               bi_type == BuiltInFragDepth ||
+ 		                               bi_type == BuiltInFragStencilRefEXT || bi_type == BuiltInSampleMask;
+@@ -6001,7 +6007,8 @@ uint32_t CompilerMSL::ensure_correct_builtin_type(uint32_t type_id, BuiltIn buil
+ 	auto &pointee_type = get_pointee_type(type);
+ 
+ 	if ((builtin == BuiltInSampleMask && is_array(pointee_type)) ||
+-	    ((builtin == BuiltInLayer || builtin == BuiltInViewportIndex || builtin == BuiltInFragStencilRefEXT) &&
++	    ((builtin == BuiltInLayer || builtin == BuiltInViewportIndex || builtin == BuiltInFragStencilRefEXT ||
++	      (builtin == BuiltInPrimitiveId && get_execution_model() == ExecutionModelGeometry)) &&
+ 	     pointee_type.basetype != SPIRType::UInt))
+ 	{
+ 		uint32_t next_id = ir.increase_bound_by(is_pointer(type) ? 2 : 1);
+@@ -7242,9 +7249,11 @@ void CompilerMSL::emit_custom_templates()
+ 			statement("currentVertexInPrimitive++;");
+ 			statement("if (currentVertexInPrimitive >= VperP())");
+ 			begin_scope();
++			statement("// Every other triangle of a strip swaps its last two vertices, which keeps the winding.");
++			statement("int odd = T == metal::topology::triangle ? (currentVertexInPrimitive - 3) & 1 : 0;");
+ 			statement("if (T == metal::topology::triangle) meshOut.set_index(currentIndex++, currentVertex-3);");
+-			statement("if (T == metal::topology::triangle || T == metal::topology::line) meshOut.set_index(currentIndex++, currentVertex-2);");
+-			statement("meshOut.set_index(currentIndex++, currentVertex-1);");
++			statement("if (T == metal::topology::triangle || T == metal::topology::line) meshOut.set_index(currentIndex++, currentVertex-2+odd);");
++			statement("meshOut.set_index(currentIndex++, currentVertex-1-odd);");
+ 			statement("meshOut.set_primitive(currentPrimitive++, primitiveData);");
+ 			end_scope();
+ 			end_scope();
+@@ -20263,6 +20272,13 @@ string CompilerMSL::builtin_to_glsl(BuiltIn builtin, StorageClass storage)
+ 	case BuiltInDrawIndex:
+ 		return "gl_DrawID";
+ 
++	case BuiltInPrimitiveId:
++		// A geometry shader reads its own PrimitiveId and writes the fragment shader's.
++		if (get_execution_model() == ExecutionModelGeometry && storage == StorageClassOutput && current_function &&
++		    current_function->self == ir.default_entry_point)
++			return stage_out_mesh_primitive_var_name + ".gl_PrimitiveID";
++		return "gl_PrimitiveID";
++
+ 	// When used in the entry function, output builtins are qualified with output struct name.
+ 	// Test storage class as NOT Input, as output builtins might be part of generic type.
+ 	// Also don't do this for tessellation control shaders.
+@@ -20356,9 +20372,6 @@ string CompilerMSL::builtin_to_glsl(BuiltIn builtin, StorageClass storage)
+ 		// In SPIR-V 1.6 with Volatile HelperInvocation, we cannot emit a fixup early.
+ 		return "simd_is_helper_thread()";
+ 
+-	case BuiltInPrimitiveId:
+-		return "gl_PrimitiveID";
+-
+ 	default:
+ 		break;
+ 	}
+@@ -20439,6 +20452,7 @@ string CompilerMSL::builtin_qualifier(BuiltIn builtin)
+ 			else if (msl_options.is_macos() && !msl_options.supports_msl_version(2, 2))
+ 				SPIRV_CROSS_THROW("PrimitiveId on macOS requires MSL 2.2.");
+ 			return "primitive_id";
++		case ExecutionModelGeometry:
+ 		case ExecutionModelMeshEXT:
+ 			return "primitive_id";
+ 		default:

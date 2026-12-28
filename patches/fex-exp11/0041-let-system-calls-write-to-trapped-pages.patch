@@ -1,0 +1,390 @@
+Subject: Let system calls write to trapped pages
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0040
+Upstream: https://github.com/FEX-Emu/FEX/issues/6023 (open, no fix)
+reports the protection. None found for the system calls.
+
+Needs proton-exp11/0053. Traps no longer change the protection that Wine and
+the program see. Wine ends the trap when a system call writes there and lists
+the page. The code on it is dropped before x86 code runs again: the list stays
+marked until that is done, so no thread runs the old code in between. This also
+corrects the protection reported to 32-bit programs.
+Without 0053, and for MEM_WRITE_WATCH memory, it works as before.
+
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 4eb7d58..8826b36 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -33,12 +33,60 @@ ExitToX64:
+   str lr, [sp, #-8]! // Push return address to stack, this will be popped by the x86 RET instr.
+ 
+ enter_jit:
++  adrp x17, KernelWrites
++  add x17, x17, #:lo12:KernelWrites
++  ldar w17, [x17] // Pending. Another thread may have just cleared it.
++  cbnz w17, 2f
++1:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   mov w16, #1
+   strb w16, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x16, [x17, #0x40] // ChpeV2CpuAreaInfo->EmulatorData[2] - DispatcherLoopTopEnterEC
+   br x16 // DispatcherLoopTopEnterEC(RIP:x9, CPUArea:x17)
+ 
++2:
++  // Keep everything x64 code can see. sp may only be 8-byte aligned here.
++  mov x16, sp
++  sub x17, x16, #400
++  and sp, x17, #~15
++  stp x0, x1, [sp, #0]
++  stp x2, x3, [sp, #16]
++  stp x4, x5, [sp, #32]
++  stp x6, x7, [sp, #48]
++  stp x8, x9, [sp, #64]
++  stp x10, x11, [sp, #80]
++  stp x12, x13, [sp, #96]
++  stp x14, x15, [sp, #112]
++  stp q0, q1, [sp, #128]
++  stp q2, q3, [sp, #160]
++  stp q4, q5, [sp, #192]
++  stp q6, q7, [sp, #224]
++  stp q8, q9, [sp, #256]
++  stp q10, q11, [sp, #288]
++  stp q12, q13, [sp, #320]
++  stp q14, q15, [sp, #352]
++  stp x16, x30, [sp, #384]
++  bl "#ProcessKernelWrites"
++  ldp x0, x1, [sp, #0]
++  ldp x2, x3, [sp, #16]
++  ldp x4, x5, [sp, #32]
++  ldp x6, x7, [sp, #48]
++  ldp x8, x9, [sp, #64]
++  ldp x10, x11, [sp, #80]
++  ldp x12, x13, [sp, #96]
++  ldp x14, x15, [sp, #112]
++  ldp q0, q1, [sp, #128]
++  ldp q2, q3, [sp, #160]
++  ldp q4, q5, [sp, #192]
++  ldp q6, q7, [sp, #224]
++  ldp q8, q9, [sp, #256]
++  ldp q10, q11, [sp, #288]
++  ldp q12, q13, [sp, #320]
++  ldp q14, q15, [sp, #352]
++  ldp x16, x30, [sp, #384]
++  mov sp, x16
++  b 1b
++
+   // Invoked by KiUserEmulationDispatcher after e.g. an NtContinue to x86 code
+ .global BeginSimulation
+ BeginSimulation:
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index c70bc6b..276e5d4 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1042,7 +1042,23 @@ extern "C" NTSTATUS NtProtectVirtualMemoryHooked(HANDLE Process, PVOID* AddressP
+   return Status;
+ }
+ 
++// Called from Module.S before x64 code runs, as that code may be what a system call wrote over.
++extern "C" void ProcessKernelWrites() {
++  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
++    return;
++  }
++  const auto CPUArea = GetCPUArea();
++  const bool Prev = CPUArea.Area->InSyscallCallback;
++  CPUArea.Area->InSyscallCallback = true;
++  {
++    std::scoped_lock Lock(ThreadCreationMutex);
++    InvalidationTracker->ProcessKernelWrites();
++  }
++  CPUArea.Area->InSyscallCallback = Prev;
++}
++
+ extern "C" void SyncThreadContext(CONTEXT* Context) {
++  ProcessKernelWrites();
+   ProcessPendingCrossProcessEmulatorWork();
+   auto* Thread = GetCPUArea().ThreadState();
+   // All other EFlags bits are lost when converting to/from an ARM64EC context, so merge them in from the current JIT state.
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 697e3da..2696ce5 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -9,14 +9,21 @@
+ #include "InvalidationTracker.h"
+ #include <windef.h>
+ #include <winternl.h>
++#include <ntstatus.h>
+ 
+ namespace FEX::Windows {
++extern "C" {
++WINE_EMULATOR_WRITES KernelWrites;
++}
++
+ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads)
+   : CTX {CTX}
+   , Threads {Threads} {
+   FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
+   SMCDetectionDisabled = (SMCChecks == FEXCore::Config::CONFIG_SMC_NONE);
+ 
++  WineTraps = !SetWineTrap(0, 0, true);
++
+   MEMORY_BASIC_INFORMATION Info;
+   uint64_t Address = 0;
+ 
+@@ -30,6 +37,58 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
+   }
+ }
+ 
++NTSTATUS InvalidationTracker::SetWineTrap(uint64_t Address, uint64_t Size, bool Trap) {
++  WINE_MEMORY_RANGE Range {reinterpret_cast<void*>(Address), Size};
++  WINE_EMULATOR_TRAP_INFORMATION Info {&KernelWrites, Trap};
++  return NtSetInformationVirtualMemory(NtCurrentProcess(), VmWineEmulatorTrapInformation, Size ? 1 : 0, &Range, &Info, sizeof(Info));
++}
++
++bool InvalidationTracker::Untrap(uint64_t Address, uint64_t Size, ULONG UntrapProt) {
++  if (WineTraps) {
++    const NTSTATUS Status = SetWineTrap(Address, Size, false);
++    if (Status != STATUS_NOT_SUPPORTED) {
++      ForgetTrapped(Address, Size);
++      return !Status;
++    }
++  }
++  void* TmpAddress = reinterpret_cast<void*>(Address);
++  SIZE_T TmpSize = Size;
++  ULONG TmpProt;
++  if (!NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, UntrapProt, &TmpProt)) {
++    ForgetTrapped(reinterpret_cast<uint64_t>(TmpAddress), TmpSize);
++  }
++  return true;
++}
++
++void InvalidationTracker::ProcessKernelWrites() {
++  if (!__atomic_load_n(&KernelWrites.Pending, __ATOMIC_ACQUIRE)) {
++    return;
++  }
++
++  // Keep this set until the pages are dropped: a thread that sees zero runs code right away, one that sees 2 waits for
++  // ThreadCreationMutex. Wine sets it to 1 again if there is another write.
++  do {
++    InterlockedExchange(&KernelWrites.Pending, 2);
++    DropWrittenPages();
++  } while (InterlockedCompareExchange(&KernelWrites.Pending, 0, 2) != 2);
++}
++
++void InvalidationTracker::DropWrittenPages() {
++  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
++  if (InterlockedExchange(&KernelWrites.Overflow, 0)) {
++    InvalidateIntervalInternalLocked(0, std::numeric_limits<uint64_t>::max());
++    std::scoped_lock TLock(TrappedLock);
++    TrappedIntervals.Clear();
++    TrappedCopyIntervals.Clear();
++  }
++  for (auto& Slot : KernelWrites.Pages) {
++    if (const uint64_t Page = InterlockedExchange64(reinterpret_cast<LONG64*>(&Slot), 0)) {
++      InvalidateIntervalInternalLocked(Page, FEXCore::Utils::FEX_PAGE_SIZE);
++      ForgetTrapped(Page, FEXCore::Utils::FEX_PAGE_SIZE);
++    }
++  }
++}
++
+ static bool ProtHasExec(ULONG Prot) {
+   return (Prot & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+ }
+@@ -242,11 +301,8 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+       InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
+ 
+       // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
+-      ULONG TmpProt;
+-      void* TmpAddress = reinterpret_cast<void*>(FaultAddress);
+-      SIZE_T TmpSize = 1;
+-      if (!NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, UntrapProt, &TmpProt)) {
+-        ForgetTrapped(reinterpret_cast<uint64_t>(TmpAddress), TmpSize);
++      if (!Untrap(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE, UntrapProt)) {
++        return false;
+       }
+       DetectVolatileRegion(FaultAddress);
+     }
+@@ -317,12 +373,7 @@ void InvalidationTracker::DetectVolatileRegion(uint64_t FaultAddress) {
+         std::shared_lock Lock(IntervalsLock);
+         Prot = GetUntrapProt(Addr);
+       }
+-      void* TmpAddress = reinterpret_cast<void*>(Addr);
+-      SIZE_T TmpSize = End - Addr;
+-      ULONG TmpProt;
+-      if (!NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, Prot, &TmpProt)) {
+-        ForgetTrapped(Addr, End - Addr);
+-      }
++      Untrap(Addr, End - Addr, Prot);
+     }
+     Addr = End;
+   }
+@@ -425,10 +476,7 @@ void InvalidationTracker::DisableSMCDetection() {
+   do {
+     Query = RWXIntervals.Query(Address);
+     if (Query.Enclosed) {
+-      void* TmpAddress = reinterpret_cast<void*>(Address);
+-      SIZE_T TmpSize = static_cast<SIZE_T>(Query.Size);
+-      ULONG TmpProt;
+-      NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, GetUntrapProt(Address), &TmpProt);
++      Untrap(Address, Query.Size, GetUntrapProt(Address));
+     }
+     Address += Query.Size;
+   } while (Query.Size);
+@@ -489,12 +537,7 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+       }
+       const uint64_t RangeEnd = std::min(End, Address + Query.Size);
+       if (ForWriteLocked) {
+-        void* TmpAddress = reinterpret_cast<void*>(Address);
+-        SIZE_T TmpSize = static_cast<SIZE_T>(RangeEnd - Address);
+-        ULONG TmpProt;
+-        if (!NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, GetUntrapProt(Address), &TmpProt)) {
+-          ForgetTrapped(reinterpret_cast<uint64_t>(TmpAddress), TmpSize);
+-        }
++        Untrap(Address, RangeEnd - Address, GetUntrapProt(Address));
+       } else {
+         // Trap page by page: the old protection NtProtectVirtualMemory reports is that of the first page only, and a
+         // page is only recorded as trapped if the guest really had it writable (it may have set it read-only since).
+@@ -505,6 +548,16 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+               continue;
+             }
+           }
++          if (WineTraps) {
++            const NTSTATUS Status = SetWineTrap(Page, FEXCore::Utils::FEX_PAGE_SIZE, true);
++            if (!Status) {
++              RecordTrapped(Page, FEXCore::Utils::FEX_PAGE_SIZE, false);
++            }
++            // Memory the guest itself watches for writes can't have both.
++            if (Status != STATUS_NOT_SUPPORTED) {
++              continue;
++            }
++          }
+           void* TmpAddress = reinterpret_cast<void*>(Page);
+           SIZE_T TmpSize = FEXCore::Utils::FEX_PAGE_SIZE;
+           ULONG TmpProt = 0;
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 5f6f227..1a71d17 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -7,6 +7,8 @@
+ #include <shared_mutex>
+ #include <unordered_map>
+ #include <string_view>
++#include <windef.h>
++#include <winternl.h>
+ 
+ namespace FEXCore::Core {
+ struct InternalThreadState;
+@@ -17,6 +19,9 @@ class Context;
+ }
+ 
+ namespace FEX::Windows {
++// Written by Wine during system calls. Module.S reads Pending.
++extern "C" WINE_EMULATOR_WRITES KernelWrites;
++
+ /**
+  * @brief Handles SMC and regular code invalidation
+  */
+@@ -46,6 +51,10 @@ public:
+   // NOTE: ThreadCreationMutex must be locked when calling this.
+   void PrepareKernelWrite(uint64_t Address, uint64_t Size);
+ 
++  // Invalidates code on pages that system calls wrote to.
++  // NOTE: ThreadCreationMutex must be locked when calling this.
++  void ProcessKernelWrites();
++
+   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
+ 
+   // The SMC write trap changes the protection of guest pages behind the guest's back. These two report what the
+@@ -66,6 +75,13 @@ private:
+   // and any code in the range will be invalidated before protection as RWX, otherwise protects as RX if false.
+   bool ProtectRWXIntervalsInternal(uint64_t Address, uint64_t Size, bool ForWriteLocked);
+ 
++  void DropWrittenPages();
++
++  // Give a range its write permission back. Returns false if part of it isn't writable for the guest.
++  bool Untrap(uint64_t Address, uint64_t Size, ULONG UntrapProt);
++  static NTSTATUS SetWineTrap(uint64_t Address, uint64_t Size, bool Trap);
++  bool WineTraps {false}; // Wine keeps the traps apart from the guest's protection
++
+   // Returns the correct protection for trapping (removing write) or untrapping (restoring write) an RWX interval.
+   // For DEP-promoted regions (originally non-exec), uses PAGE_READONLY/PAGE_READWRITE instead of PAGE_EXECUTE_READ/PAGE_EXECUTE_READWRITE.
+   // NOTE: Must be called with IntervalsLock held.
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 5379a81..fbe929d 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -545,6 +545,19 @@ __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline2Args(void* Arg0, v
+       ".seh_endproc;");
+ }
+ 
++// Must run before guest code does, as that code may be what a system call wrote over.
++static void ProcessKernelWrites() {
++  if (!__atomic_load_n(&FEX::Windows::KernelWrites.Pending, __ATOMIC_ACQUIRE) || !InvalidationTracker) {
++    return;
++  }
++  Context::LockJITContext(Context::NeedStateSave::False);
++  {
++    std::scoped_lock Lock(ThreadCreationMutex);
++    InvalidationTracker->ProcessKernelWrites();
++  }
++  Context::UnlockJITContext();
++}
++
+ class WowSyscallHandler : public FEXCore::HLE::SyscallHandler, public FEXCore::Allocator::FEXAllocOperators {
+ public:
+   WowSyscallHandler() = default;
+@@ -567,6 +580,7 @@ public:
+       Context::FlushThreadStateContext();
+       Context::UnlockJITContext();
+       ReturnRAX = static_cast<uint32_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
++      ProcessKernelWrites();
+       Context::LockJITContext();
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+     } else if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::Syscall))) {
+@@ -579,6 +593,7 @@ public:
+       Context::UnlockJITContext();
+       Wow64ProcessPendingCrossProcessItems();
+       ReturnRAX = static_cast<uint32_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
++      ProcessKernelWrites();
+       Context::LockJITContext();
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+     }
+@@ -931,6 +946,7 @@ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
+   TLS.EntryContext() = entry_context;
+   TLS.CachedCallRetSp() = TLS.ThreadState()->CurrentFrame->State.callret_sp;
+ 
++  ProcessKernelWrites();
+   Context::LockJITContext();
+   CTX->ExecuteThread(TLS.ThreadState());
+   Context::UnlockJITContext();
+diff --git a/Source/Windows/include/winternl.h b/Source/Windows/include/winternl.h
+index 2534ee4..8fc3bc4 100644
+--- a/Source/Windows/include/winternl.h
++++ b/Source/Windows/include/winternl.h
+@@ -32,6 +32,27 @@ extern "C" {
+ 
+ #define STATUS_EMULATION_SYSCALL ((NTSTATUS)0x40000039)
+ 
++// Portwyn's Wine: write traps that system calls may write through. See virtual_set_emulator_traps in Wine.
++#define VmWineEmulatorTrapInformation 1000
++
++typedef struct {
++  LONG Pending; /* 1: pages listed, 2: FEX is dropping them */
++  LONG Overflow;    /* more pages than fit */
++  ULONG64 Pages[64]; /* pages a system call wrote to; their traps are gone */
++} WINE_EMULATOR_WRITES;
++
++typedef struct {
++  WINE_EMULATOR_WRITES* Writes;
++  ULONG Trap;
++} WINE_EMULATOR_TRAP_INFORMATION;
++
++typedef struct {
++  PVOID VirtualAddress;
++  SIZE_T NumberOfBytes;
++} WINE_MEMORY_RANGE;
++
++NTSTATUS WINAPI NtSetInformationVirtualMemory(HANDLE, ULONG, ULONG_PTR, WINE_MEMORY_RANGE*, PVOID, ULONG);
++
+ typedef struct _CHPE_V2_CPU_AREA_INFO {
+   BOOLEAN InSimulation;             /* 000 */
+   BOOLEAN InSyscallCallback;        /* 001 */

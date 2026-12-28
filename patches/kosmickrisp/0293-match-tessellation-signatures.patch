@@ -1,0 +1,86 @@
+Subject: kk: match the signatures of the tessellation stages
+
+Tessellated draws showed nothing when the evaluation shader left out the
+position or point size its control shader writes, or when linking removed the
+last use of a vertex output. The converter needs equal signatures. Give both
+stages the same members and gather inputs again after linking. Fragment shaders
+that read the primitive ID behind a tessellator use Metal text.
+
+CTS: pipeline.monolithic.empty_fs.tess_*, misc.primitive_id_from_tess,
+push_constant.graphics_pipeline.count_5_shaders_vert_tess_geom_frag.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0292.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4060,6 +4060,42 @@ msc_emulated_recipe(struct kk_device *dev, uint32_t count,
+    return msc_recipe_create(dev, count, infos, state, NULL);
+ }
+ 
++/* The linker leaves the control shader's position and point size alone, but
++ * the control point must have the same members in both signatures. */
++static bool
++msc_drop_output_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_store_deref || nir_intrinsic_get_var(intr, 0) != data)
++      return false;
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static void
++msc_match_control_points(nir_shader *tes, nir_shader *tcs)
++{
++   const uint64_t read = tes->info.inputs_read, own = tcs->info.outputs_read;
++   nir_foreach_variable_with_modes_safe(var, tcs, nir_var_shader_out) {
++      const unsigned slot = var->data.location;
++      if (var->data.patch || (slot != VARYING_SLOT_POS && slot != VARYING_SLOT_PSIZ) ||
++          (read & BITFIELD64_BIT(slot)))
++         continue;
++      if (own & BITFIELD64_BIT(slot)) {
++         nir_variable *in = nir_variable_create(tes, nir_var_shader_in, var->type, "unread");
++         in->data = var->data;
++         in->data.mode = nir_var_shader_in;
++         in->data.read_only = 1;
++         continue;
++      }
++      NIR_PASS(_, tcs, nir_shader_intrinsics_pass, msc_drop_output_store,
++               nir_metadata_control_flow, var);
++      NIR_PASS(_, tcs, nir_opt_dce);
++      NIR_PASS(_, tcs, nir_remove_dead_derefs);
++      exec_node_remove(&var->node);
++   }
++   nir_shader_gather_info(tcs, nir_shader_get_entrypoint(tcs));
++}
++
+ static bool
+ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile_info *infos,
+                  const struct vk_graphics_pipeline_state *state,
+@@ -4087,6 +4123,12 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+    if (dev->vk.enabled_features.depthClipControl &&
+        (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
+         (state->vp && state->vp->depth_clip_negative_one_to_one))) return false;
++   /* The fragment stage would read the emulated triangle's number. */
++   *reason = "MSC tessellation with a fragment primitive ID unsupported";
++   if (tcs >= 0 && gs < 0 && fs >= 0 &&
++       (nir_find_variable_with_location(infos[fs].nir, nir_var_shader_in, VARYING_SLOT_PRIMITIVE_ID) ||
++        nir_find_variable_with_location(infos[fs].nir, nir_var_system_value, SYSTEM_VALUE_PRIMITIVE_ID)))
++      return false;
+    /* The converter's mesh emulation clips against wrong distances. */
+    *reason = "MSC emulated stages with clip or cull distances unsupported";
+    for (unsigned i = 0; i < count; i++)
+@@ -4241,7 +4283,13 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+       link_conf.runtime_data_cbv.register_space = 31;
+       link_conf.push_constant_cbv.register_space = 30;
+       struct dxil_spirv_metadata link_metadata = {0};
++      if ((int)i == tes_index)
++         msc_match_control_points(post[i], post[i - 1]);
+       dxil_spirv_nir_link(post[i], post[i - 1], &link_conf, &link_metadata);
++      /* An input whose only use was an output removed above is not read. The
++       * signatures of two stages must match or the converter draws nothing. */
++      NIR_PASS(_, post[i - 1], nir_opt_dce);
++      nir_shader_gather_info(post[i - 1], nir_shader_get_entrypoint(post[i - 1]));
+    }
+    if (!cached && ok && getenv("PORTWYN_KK_MSC_TESS_DEBUG"))
+       for (unsigned i = 0; i < count; i++)

@@ -1,0 +1,90 @@
+Subject: kk: require explicit profiling for GPU heap samples
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn MSC through 0227
+
+Keep CPU encoder counts for worker selection. Only an explicit
+PORTWYN_KK_ENCODER_STATS=1 needs 0175's 64 KiB buffer, snapshot blits,
+barriers and completion callbacks. Omit those measurements when off.
+Limit the two encoder-local barriers to stages that access this buffer.
+
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46247
+          https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46524
+The extra snapshot is local to Portwyn. Leave queue barriers alone.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 2adccd3..44bc382 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1419,15 +1419,17 @@ kk_heap(struct kk_cmd_buffer *cmd)
+        * since this path is only taken by tessellation, GS and unroll, which
+        * already force a compute encoder break */
+       mtl_compute_encoder *encoder = cs_get_compute(cmd);
+-      if (kk_es_enabled()) {
++      if (kk_es_mode_get() == KK_ES_WITH_HEAP) {
+          if (!cmd->es_heap_samples)
+             kk_alloc_bo(dev, &cmd->vk.base, 65536, 0, &cmd->es_heap_samples);
+          if (cmd->es_heap_samples && cmd->es_heap_sample_count < 65536 / 4) {
+-            mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_BLIT);
++            /* Only dispatch and blit commands touch the heap in this encoder. */
++            const enum mtl_stages stages = MTL_STAGE_DISPATCH | MTL_STAGE_BLIT;
++            mtl_barrier_after_encoder_stages(encoder, stages, MTL_STAGE_BLIT);
+             mtl_copy_from_buffer_to_buffer(encoder, dev->heap->map,
+                offsetof(struct poly_heap, bottom), cmd->es_heap_samples->map,
+                cmd->es_heap_sample_count++ * 4, 4);
+-            mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_ALL);
++            mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, stages);
+          } else {
+             kk_es_add(KK_ES_HEAP_SAMPLES_DROPPED);
+          }
+diff --git a/src/kosmickrisp/vulkan/kk_encoder_stats.h b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+index 7f5ee80..dc0aea3 100644
+--- a/src/kosmickrisp/vulkan/kk_encoder_stats.h
++++ b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+@@ -110,15 +110,30 @@ struct kk_es_state {
+ 
+ extern struct kk_es_state kk_es;
+ 
+-static inline bool
+-kk_es_enabled(void)
++/* The profiler needs CPU counters for worker selection. Heap measurements
++ * also insert GPU work, so require an explicit profiling request. */
++enum kk_es_mode {
++   KK_ES_DISABLED, KK_ES_COUNTERS, KK_ES_WITH_HEAP
++};
++
++static inline int
++kk_es_mode_get(void)
+ {
+-   static int enabled = -1;
+-   if (enabled < 0) {
++   static atomic_int cached = -1;
++   int mode = atomic_load_explicit(&cached, memory_order_relaxed);
++   if (mode < 0) {
+       const char *value = getenv("PORTWYN_KK_ENCODER_STATS");
+-      enabled = !(value && !strcmp(value, "0"));
++      mode = value && !strcmp(value, "0") ? KK_ES_DISABLED :
++             value && !strcmp(value, "1") ? KK_ES_WITH_HEAP : KK_ES_COUNTERS;
++      atomic_store_explicit(&cached, mode, memory_order_relaxed);
+    }
+-   return enabled;
++   return mode;
++}
++
++static inline bool
++kk_es_enabled(void)
++{
++   return kk_es_mode_get() != KK_ES_DISABLED;
+ }
+ 
+ static inline bool
+@@ -215,6 +230,9 @@ kk_es_maybe_print(void)
+    int size = snprintf(line, sizeof(line), "PORTWYN_KK_ENCODERS:{\"worker\":%d,\"seconds\":%.2f",
+                        (int)getpid(), (now - last) / 1e9);
+    for (unsigned i = 0; i < KK_ES_COUNT && size < (int)sizeof(line); i++) {
++      if ((i == KK_ES_HEAP_PEAK_KB || i == KK_ES_HEAP_SAMPLES ||
++           i == KK_ES_HEAP_SAMPLES_DROPPED) && kk_es_mode_get() != KK_ES_WITH_HEAP)
++         continue;
+       uint64_t value = atomic_load_explicit(&kk_es.counts[i], memory_order_relaxed);
+       if (i == KK_ES_HEAP_PEAK_KB) {
+          size += snprintf(line + size, sizeof(line) - size, ",\"%s\":%llu", names[i],

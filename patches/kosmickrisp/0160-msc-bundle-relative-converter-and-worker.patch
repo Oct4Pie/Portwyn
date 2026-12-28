@@ -1,0 +1,63 @@
+From: Portwyn contributors
+Subject: [PATCH] kk/msc: load the packaged converter and locate the app worker
+
+Without a PORTWYN_KK_MSC_DYLIB override, resolve the converter beside the
+loaded driver. Explicit overrides keep the absolute-path and loaded-image
+checks. Use Contents/MacOS for a driver in Contents/Frameworks and keep the
+ordinary lib/../bin layout for standalone drivers. Worker transport and QoS
+are unchanged. The converter binary is not modified.
+
+Upstream: Mesa main 9b8e8c73516369b2ad929a153c8e71d26ef49838 has no Metal
+shader converter support, and no MR or issue covers it.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -91,7 +91,27 @@
+    if (!kk_msc_requested())
+       return;
+    const char *path = getenv("PORTWYN_KK_MSC_DYLIB");
+-   if (!path || path[0] != '/') {
++   char bundled_path[PATH_MAX];
++   if (!path) {
++      /* Resolve beside this driver, including in the isolated worker. Never
++       * search the working directory, SDK cache, or another installed runtime. */
++      Dl_info image;
++      if (!dladdr((void *)msc_load, &image) || !image.dli_fname ||
++          !realpath(image.dli_fname, bundled_path)) {
++         msc_load_reason = "cannot resolve driver for bundled converter";
++         return;
++      }
++      char *name = strrchr(bundled_path, '/');
++      const char library[] = "libmetalirconverter.dylib";
++      if (!name || (size_t)(name + 1 - bundled_path) + sizeof(library) > sizeof(bundled_path)) {
++         msc_load_reason = "bundled converter path is too long";
++         return;
++      }
++      memcpy(name + 1, library, sizeof(library));
++      path = bundled_path;
++   }
++   /* An explicit but invalid override must fail instead of falling back. */
++   if (path[0] != '/') {
+       msc_load_reason = "PORTWYN_KK_MSC_DYLIB must be an absolute path";
+       return;
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -34,8 +34,13 @@
+    Dl_info image;
+    if (!dladdr((void *)kk_msc_compile_stage, &image) || !image.dli_fname) return NULL;
+    NSString *driver = [@(image.dli_fname) stringByResolvingSymlinksInPath];
+-   NSString *helper = [[driver.stringByDeletingLastPathComponent stringByDeletingLastPathComponent]
+-      stringByAppendingPathComponent:@"bin/portwyn-msc-compile-worker"];
++   NSString *directory = driver.stringByDeletingLastPathComponent;
++   bool app_layout = [directory.lastPathComponent isEqualToString:@"Frameworks"] &&
++      [directory.stringByDeletingLastPathComponent.lastPathComponent isEqualToString:@"Contents"];
++   NSString *relative_helper = app_layout ?
++      @"MacOS/portwyn-msc-compile-worker" : @"bin/portwyn-msc-compile-worker";
++   NSString *helper = [directory.stringByDeletingLastPathComponent
++      stringByAppendingPathComponent:relative_helper];
+    bool inherit_std[3];
+    for (int fd = 0; fd < 3; fd++) inherit_std[fd] = fcntl(fd, F_GETFD) >= 0;
+    int input[2] = {-1, -1}, output[2] = {-1, -1};

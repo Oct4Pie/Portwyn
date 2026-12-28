@@ -1,0 +1,473 @@
+Subject: kk: fetch aligned vertex attributes with one check and one descriptor
+
+Converted vertex shaders read their own attributes. Every component looked up
+the binding, compared 64-bit offsets, picked a 2 GiB chunk and shifted words.
+In DXVK games this is the largest cost we add to a shader.
+
+Turn grouped fetch (0211) on and give it a short path. For each attribute the
+driver writes how many elements are in range, the first descriptor, the offset
+and the stride. A vertex below that count reads whole words through a
+descriptor that is the same for the draw. Unaligned attributes, buffers of
+4 GiB and more, null buffers and vertices out of range keep the full path with
+its zeros. That path adds a zero from the draw block to its offsets, or Metal
+would run its shared part once for every draw. Fetches now sit where all their
+uses are reached from, not at the start of the shader.
+
+PORTWYN_KK_MSC_VERTEX_GROUPED=0 restores a fetch per component.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0356.
+Upstream: main has no shader converter path; Metal text already
+reads whole attributes. Draft !45831 is about dynamic vertex input only.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45831
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -64,7 +64,7 @@ DEBUG_GET_ONCE_NUM_OPTION(msc_small_test, "PORTWYN_KK_TEST_WORKING_SET_MIB", 0)
+ 
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_vertex_log, "PORTWYN_KK_MSC_VERTEX_LOG", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_static_vertex, "PORTWYN_KK_MSC_STATIC_VERTEX", true)
+-DEBUG_GET_ONCE_BOOL_OPTION(msc_vertex_grouped, "PORTWYN_KK_MSC_VERTEX_GROUPED", false)
++DEBUG_GET_ONCE_BOOL_OPTION(msc_vertex_grouped, "PORTWYN_KK_MSC_VERTEX_GROUPED", true)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_address_log, "PORTWYN_KK_MSC_ADDRESS_LOG", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_address_share, "PORTWYN_KK_MSC_ADDRESS_SHARE", true)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_root_address, "PORTWYN_KK_MSC_ROOT_ADDRESS", true)
+diff --git a/src/kosmickrisp/vulkan/kk_msc_vertex.h b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+--- a/src/kosmickrisp/vulkan/kk_msc_vertex.h
++++ b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+@@ -15,6 +15,9 @@
+ /* Each chunk descriptor also covers the start of the next chunk, so an
+  * attribute that begins in a chunk can be read through that chunk alone. */
+ #define MSC_VERTEX_CHUNK_OVERLAP 16
++/* The first descriptor reaches as far as its 32-bit length allows.  Bindings
++ * that fit are read through it alone, so its index is the same for the draw. */
++#define MSC_VERTEX_FIRST_SPAN UINT64_C(0xfffffffc)
+ 
+ enum msc_vertex_kind {
+    MSC_VERTEX_UINT,
+@@ -45,23 +48,39 @@ struct msc_vertex_binding {
+    uint32_t heap_base, offset, size_lo, size_hi;
+ };
+ 
++/* What the short fetch of one attribute needs.  Elements below count are in
++ * range, word-aligned and within the binding's first descriptor.  All others
++ * take the full fetch, which needs only the stride from here; count is zero
++ * when none qualifies. */
++struct msc_vertex_near {
++   uint32_t count, heap_index, offset, stride;
++};
++
+ /* Captured in command-owned descriptor-heap slots, not the upload pool.
+  * Binding zero is a permanent null record for missing vertex attributes. */
+ struct msc_vertex_draw {
+-   uint32_t layout_index, reserved[3];
++   uint32_t layout_index;
++   uint32_t zero[3]; /* always 0, see msc_vertex_fetch_far() */
+    struct msc_vertex_binding bindings[];
++   /* With grouped fetch: one msc_vertex_near per attribute read, in location
++    * order. */
+ };
+ 
+ /* Descriptor entries are 24 bytes.  A two-slot-aligned allocation and a
+  * 32-byte data offset make all vec4 loads from the draw block 16-byte aligned. */
+ #define MSC_VERTEX_DRAW_OFFSET ALIGN_POT(sizeof(struct kk_msc_entry), 16)
+ 
++#define MSC_VERTEX_DRAW_RANGE (sizeof(struct msc_vertex_draw) + \
++   (KK_MAX_VBUFS + 1) * sizeof(struct msc_vertex_binding) + \
++   KK_MAX_ATTRIBS * sizeof(struct msc_vertex_near))
++
+ struct msc_vertex_snapshot {
+    struct vk_vertex_input_state vi;
+    struct kk_addr_range ranges[KK_MAX_VBUFS];
+    uint16_t strides[MESA_VK_MAX_VERTEX_BINDINGS];
+    uint32_t attributes, used_bindings, layout_index, metadata_index;
+    uint64_t layout_gen;
++   uint8_t format_size[KK_MAX_ATTRIBS];
+ };
+ 
+ static int
+@@ -81,6 +100,7 @@ static_assert(sizeof(struct dxil_spirv_vertex_runtime_data) <=
+               MSC_VERTEX_RUNTIME_WORD * sizeof(uint32_t), "runtime overlap");
+ static_assert(sizeof(struct msc_vertex_attribute) == 96, "vertex metadata ABI");
+ static_assert(sizeof(struct msc_vertex_binding) == 16, "vertex binding ABI");
++static_assert(sizeof(struct msc_vertex_near) == 16, "vertex near ABI");
+ static_assert(sizeof(struct msc_vertex_draw) == 16, "vertex draw ABI");
+ static_assert(2 * sizeof(struct kk_msc_entry) % 16 == 0, "heap alignment");
+ static_assert(KK_MAX_ATTRIBS == 32 && KK_MAX_VBUFS == 32, "vertex table bounds");
+@@ -136,7 +156,7 @@ msc_vertex_format_channels(VkFormat format, struct msc_vertex_attribute *out)
+ /* A pipeline's own vertex layout, folded into the vertex body when it is
+  * compiled.  Buffer addresses and ranges stay run-time data. */
+ struct msc_vertex_static {
+-   uint32_t attributes, stride_dynamic, grouped, reserved;
++   uint32_t attributes, stride_dynamic, grouped, bindings;
+    struct msc_vertex_attribute attribute[KK_MAX_ATTRIBS];
+ };
+ 
+@@ -198,6 +218,7 @@ msc_vertex_static_layout(const nir_shader *nir,
+          return false;
+       used_bindings |= BITFIELD_BIT(s->binding);
+    }
++   out->bindings = 1 + util_bitcount(used_bindings);
+    /* The same dense numbering as msc_vertex_metadata(). */
+    u_foreach_bit(location, out->attributes & vi->attributes_valid) {
+       const struct vk_vertex_attribute_state *s = &vi->attributes[location];
+@@ -231,6 +252,33 @@ msc_vertex_ranges_match(const struct msc_vertex_snapshot *snapshot,
+    return true;
+ }
+ 
++static void
++msc_vertex_write_near(const struct vk_dynamic_graphics_state *dyn,
++                      const struct msc_vertex_snapshot *snapshot, uint32_t attributes,
++                      const uint32_t *binding_index,
++                      const struct msc_vertex_binding *bindings,
++                      struct msc_vertex_near *out)
++{
++   u_foreach_bit(location, attributes) {
++      struct msc_vertex_near *near = out++;
++      if (!(dyn->vi->attributes_valid & BITFIELD_BIT(location)))
++         continue;
++      const struct vk_vertex_attribute_state *a = &dyn->vi->attributes[location];
++      const struct msc_vertex_binding *binding = &bindings[binding_index[a->binding]];
++      const uint32_t stride = dyn->vi_binding_strides[a->binding];
++      const uint64_t size = ((uint64_t)binding->size_hi << 32) | binding->size_lo;
++      const uint64_t first = (uint64_t)binding->offset + a->offset;
++      const uint64_t end = first + snapshot->format_size[location];
++      near->stride = stride;
++      if (!binding->heap_base || size > MSC_VERTEX_FIRST_SPAN || end > size ||
++          ((first | stride) & 3))
++         continue;
++      near->count = stride ? (size - end) / stride + 1 : UINT32_MAX;
++      near->heap_index = binding->heap_base;
++      near->offset = first;
++   }
++}
++
+ /* Layout and binding state have separate lifetimes.  Old heap entries and
+  * uploaded layouts stay owned by the command buffer until reset.  A later bind
+  * must never rewrite data referenced by an earlier recorded draw.
+@@ -301,8 +349,11 @@ msc_vertex_metadata(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+    u_foreach_bit(binding, used_bindings)
+       binding_index[binding] = binding_count++;
+ 
+-   size_t draw_bytes = sizeof(struct msc_vertex_draw) +
++   const bool grouped = debug_get_option_msc_vertex_grouped();
++   const size_t near_offset = sizeof(struct msc_vertex_draw) +
+       binding_count * sizeof(struct msc_vertex_binding);
++   size_t draw_bytes = near_offset +
++      (grouped ? util_bitcount(attributes) * sizeof(struct msc_vertex_near) : 0);
+    uint32_t draw_slots = DIV_ROUND_UP(MSC_VERTEX_DRAW_OFFSET + draw_bytes,
+                                      sizeof(struct kk_msc_entry));
+    uint32_t count = draw_slots + layout_changed;
+@@ -341,6 +392,7 @@ msc_vertex_metadata(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+          const struct vk_vertex_attribute_state *a = &dyn->vi->attributes[location];
+          const struct vk_vertex_binding_state *b = &dyn->vi->bindings[a->binding];
+          struct msc_vertex_attribute *out = &data[location];
++         snapshot->format_size[location] = out->format_size;
+          out->binding = binding_index[a->binding];
+          out->offset = a->offset;
+          out->stride = dyn->vi_binding_strides[a->binding];
+@@ -368,7 +420,8 @@ msc_vertex_metadata(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+    }
+    draw->layout_index = layout_index;
+    const uint64_t chunk_span = MSC_VERTEX_CHUNK_SIZE +
+-      (debug_get_option_msc_vertex_grouped() ? MSC_VERTEX_CHUNK_OVERLAP : 0);
++      (grouped ? MSC_VERTEX_CHUNK_OVERLAP : 0);
++   const uint64_t first_span = grouped ? MSC_VERTEX_FIRST_SPAN : chunk_span;
+ 
+    u_foreach_bit(binding, used_bindings) {
+       const struct kk_addr_range *range = &cmd->state.gfx.vb.addr_range[binding];
+@@ -387,11 +440,14 @@ msc_vertex_metadata(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+          uint64_t offset = (uint64_t)i << MSC_VERTEX_CHUNK_SHIFT;
+          heap[next++] = (struct kk_msc_entry) {
+             .address = address + offset,
+-            .metadata = MIN2(size - offset, chunk_span),
++            .metadata = MIN2(size - offset, i ? chunk_span : first_span),
+          };
+       }
+    }
+    assert(next == base + count);
++   if (grouped)
++      msc_vertex_write_near(dyn, snapshot, attributes, binding_index, draw->bindings,
++                            (void *)((char *)draw + near_offset));
+    heap[base] = (struct kk_msc_entry) {
+       .address = dev->msc->heap->gpu + base * sizeof(*heap) + MSC_VERTEX_DRAW_OFFSET,
+       .metadata = draw_bytes,
+@@ -508,50 +564,24 @@ msc_vertex_convert_static(nir_builder *b, nir_def *raw,
+    return nir_f2fN(b, value, bit_size);
+ }
+ 
+-/* Fetch one attribute of a static layout as 32-bit groups: one range check,
+- * one chunk descriptor and at most one word per group plus one.  Emitted once
+- * per location at the start of the function. */
++/* Every word of one attribute, wherever it starts.  Rarely taken, but Metal
++ * would still move everything here that is the same for all vertices into the
++ * work done once per draw.  Adding a zero it can't know keeps it here. */
+ static void
+-msc_vertex_fetch_grouped(nir_builder *b, struct msc_vertex_lowering *st,
+-                         unsigned location)
++msc_vertex_fetch_far(nir_builder *b, const struct msc_vertex_static *layout,
++                     unsigned location, nir_def *draw_cbv, nir_def *element,
++                     nir_def *stride, const bool need[4], nir_def *group[4])
+ {
+-   const struct msc_vertex_static *layout = st->layout;
+    const struct msc_vertex_attribute *known = &layout->attribute[location];
+-   nir_def *runtime_index = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, 0),
+-      .desc_set = 31, .binding = 0, .desc_type = nir_descriptor_type_uniform_buffer);
+-   nir_def *runtime = nir_load_vulkan_descriptor(b, 2, 32, runtime_index,
+-      .desc_type = nir_descriptor_type_uniform_buffer);
+-   nir_def *metadata_index = nir_load_ubo(b, 1, 32, nir_channel(b, runtime, 0),
+-      nir_imm_int(b, MSC_VERTEX_RUNTIME_WORD * 4), .align_mul = 4,
+-      .range_base = MSC_VERTEX_RUNTIME_WORD * 4, .range = 4);
+-   nir_def *metadata = nir_load_vulkan_descriptor(b, 2, 32,
+-      nir_vec2(b, metadata_index, nir_imm_int(b, 0)),
+-      .desc_type = nir_descriptor_type_uniform_buffer);
+-   nir_def *draw_cbv = nir_channel(b, metadata, 0);
+-   nir_def *stride = nir_imm_int(b, known->stride);
+-   if (layout->stride_dynamic) {
+-      nir_def *layout_index = nir_load_ubo(b, 1, 32, draw_cbv, nir_imm_int(b, 0),
+-         .align_mul = 16, .range = sizeof(uint32_t));
+-      nir_def *layout_cbv = nir_load_vulkan_descriptor(b, 2, 32,
+-         nir_vec2(b, layout_index, nir_imm_int(b, 0)),
+-         .desc_type = nir_descriptor_type_uniform_buffer);
+-      stride = nir_channel(b, msc_vertex_load_metadata(b,
+-         nir_channel(b, layout_cbv, 0), nir_imm_int(b, location), 0), 2);
+-   }
++   nir_def *zero_word = nir_load_ubo(b, 1, 32, draw_cbv,
++      nir_imm_int(b, offsetof(struct msc_vertex_draw, zero)),
++      .align_mul = 16, .align_offset = offsetof(struct msc_vertex_draw, zero),
++      .range = sizeof(struct msc_vertex_draw));
++   nir_def *varying_zero = nir_iand(b, element, zero_word);
+    nir_def *binding = nir_load_ubo(b, 4, 32, draw_cbv,
+-      nir_imm_int(b, sizeof(struct msc_vertex_draw) +
+-                     known->binding * sizeof(struct msc_vertex_binding)),
+-      .align_mul = 16, .range = sizeof(struct msc_vertex_draw) +
+-         (KK_MAX_VBUFS + 1) * sizeof(struct msc_vertex_binding));
+-   nir_def *element;
+-   if (!known->instanced) {
+-      element = nir_load_vertex_id(b);
+-   } else {
+-      nir_def *instance = known->divisor == 0 ? nir_imm_int(b, 0) :
+-         known->divisor == 1 ? nir_load_instance_id(b) :
+-         nir_udiv_imm(b, nir_load_instance_id(b), known->divisor);
+-      element = nir_iadd(b, instance, nir_load_base_instance(b));
+-   }
++      nir_iadd_imm(b, varying_zero, sizeof(struct msc_vertex_draw) +
++                                    known->binding * sizeof(struct msc_vertex_binding)),
++      .align_mul = 16, .range = MSC_VERTEX_DRAW_RANGE);
+    nir_def *offset = nir_iadd(b,
+       nir_imul(b, nir_u2u64(b, element), nir_u2u64(b, stride)),
+       nir_iadd_imm(b, nir_u2u64(b, nir_channel(b, binding, 1)), known->offset));
+@@ -560,28 +590,9 @@ msc_vertex_fetch_grouped(nir_builder *b, struct msc_vertex_lowering *st,
+       nir_iand(b, nir_uge_imm(b, size, known->format_size),
+                    nir_uge(b, nir_iadd_imm(b, size, -(int64_t)known->format_size), offset)));
+ 
+-   /* Which groups the shader reads, and whether every channel is a whole
+-    * 32-bit word.  Vulkan aligns each attribute address to its component
+-    * size, so whole-word formats need no shifting. */
+-   const unsigned groups = DIV_ROUND_UP(known->format_size, 4);
+-   bool need[4] = {false}, whole_words = true;
+-   for (unsigned c = 0; c < 4; c++) {
+-      const struct msc_vertex_channel *ch = &known->channel[c];
+-      if ((ch->encoding >> 16) == MSC_VERTEX_CONSTANT)
+-         continue;
+-      if ((ch->encoding & 255) != 32)
+-         whole_words = false;
+-      if (st->components[location] & BITFIELD_BIT(c))
+-         need[ch->offset / 4] = true;
+-   }
+    /* words[k] holds bytes 4k..4k+3 of the attribute when it is word-aligned;
+     * words[groups] is the word of the attribute's last byte. */
+-   bool load[5] = {false};
+-   for (unsigned k = 0; k < groups; k++) {
+-      if (!need[k]) continue;
+-      load[k] = true;
+-      if (!whole_words) load[k + 1] = true;
+-   }
++   const unsigned groups = DIV_ROUND_UP(known->format_size, 4);
+    nir_def *base = nir_iand_imm(b, nir_u2u32(b, offset), MSC_VERTEX_CHUNK_SIZE - 1);
+    nir_def *words[5] = {NULL};
+    nir_push_if(b, valid);
+@@ -592,7 +603,7 @@ msc_vertex_fetch_grouped(nir_builder *b, struct msc_vertex_lowering *st,
+          nir_vec2(b, heap_index, nir_imm_int(b, 0)),
+          .desc_type = nir_descriptor_type_storage_buffer);
+       for (unsigned k = 0; k <= groups; k++) {
+-         if (!load[k]) continue;
++         if (!(k < groups && need[k]) && !(k && need[k - 1])) continue;
+          unsigned delta = k < groups ? 4 * k : known->format_size - 1;
+          nir_def *word = nir_iand_imm(b, nir_iadd_imm(b, base, delta), ~3u);
+          words[k] = nir_load_ssbo(b, 1, 32, nir_channel(b, descriptor, 0), word,
+@@ -604,20 +615,85 @@ msc_vertex_fetch_grouped(nir_builder *b, struct msc_vertex_lowering *st,
+    nir_def *zero = nir_imm_int(b, 0);
+    nir_pop_if(b, NULL);
+    for (unsigned k = 0; k <= groups; k++)
+-      if (load[k]) words[k] = nir_if_phi(b, words[k], zero);
++      if (words[k]) words[k] = nir_if_phi(b, words[k], zero);
+ 
+    nir_def *shift = nir_ishl_imm(b, nir_iand_imm(b, base, 3), 3);
+    nir_def *aligned = nir_ieq_imm(b, shift, 0);
+    nir_def *left = nir_isub(b, nir_imm_int(b, 32), shift);
+    for (unsigned k = 0; k < groups; k++) {
+       if (!need[k]) continue;
+-      if (whole_words) {
+-         st->group[location][k] = words[k];
+-      } else {
+-         nir_def *high = nir_bcsel(b, aligned, zero, nir_ishl(b, words[k + 1], left));
+-         st->group[location][k] = nir_ior(b, nir_ushr(b, words[k], shift), high);
++      nir_def *high = nir_bcsel(b, aligned, zero, nir_ishl(b, words[k + 1], left));
++      group[k] = nir_ior(b, nir_ushr(b, words[k], shift), high);
++   }
++}
++
++/* Fetch one attribute of a static layout as 32-bit groups, once per location,
++ * in the block that all its loads are reached from. */
++static void
++msc_vertex_fetch_grouped(nir_builder *b, struct msc_vertex_lowering *st,
++                         unsigned location)
++{
++   const struct msc_vertex_static *layout = st->layout;
++   const struct msc_vertex_attribute *known = &layout->attribute[location];
++   nir_def *runtime_index = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, 0),
++      .desc_set = 31, .binding = 0, .desc_type = nir_descriptor_type_uniform_buffer);
++   nir_def *runtime = nir_load_vulkan_descriptor(b, 2, 32, runtime_index,
++      .desc_type = nir_descriptor_type_uniform_buffer);
++   nir_def *metadata_index = nir_load_ubo(b, 1, 32, nir_channel(b, runtime, 0),
++      nir_imm_int(b, MSC_VERTEX_RUNTIME_WORD * 4), .align_mul = 4,
++      .range_base = MSC_VERTEX_RUNTIME_WORD * 4, .range = 4);
++   nir_def *metadata = nir_load_vulkan_descriptor(b, 2, 32,
++      nir_vec2(b, metadata_index, nir_imm_int(b, 0)),
++      .desc_type = nir_descriptor_type_uniform_buffer);
++   nir_def *draw_cbv = nir_channel(b, metadata, 0);
++   nir_def *element;
++   if (!known->instanced) {
++      element = nir_load_vertex_id(b);
++   } else {
++      nir_def *instance = known->divisor == 0 ? nir_imm_int(b, 0) :
++         known->divisor == 1 ? nir_load_instance_id(b) :
++         nir_udiv_imm(b, nir_load_instance_id(b), known->divisor);
++      element = nir_iadd(b, instance, nir_load_base_instance(b));
++   }
++
++   /* Which groups the shader reads. */
++   const unsigned groups = DIV_ROUND_UP(known->format_size, 4);
++   bool need[4] = {false};
++   for (unsigned c = 0; c < 4; c++) {
++      const struct msc_vertex_channel *ch = &known->channel[c];
++      if ((ch->encoding >> 16) != MSC_VERTEX_CONSTANT &&
++          (st->components[location] & BITFIELD_BIT(c)))
++         need[ch->offset / 4] = true;
++   }
++
++   const unsigned dense = util_bitcount(layout->attributes & BITFIELD_MASK(location));
++   nir_def *near = nir_load_ubo(b, 4, 32, draw_cbv,
++      nir_imm_int(b, sizeof(struct msc_vertex_draw) +
++                     layout->bindings * sizeof(struct msc_vertex_binding) +
++                     dense * sizeof(struct msc_vertex_near)),
++      .align_mul = 16, .range = MSC_VERTEX_DRAW_RANGE);
++   nir_def *stride = layout->stride_dynamic ? nir_channel(b, near, 3) :
++                                              nir_imm_int(b, known->stride);
++   nir_def *words[4] = {NULL}, *far[4] = {NULL};
++   nir_push_if(b, nir_ult(b, element, nir_channel(b, near, 0)));
++   {
++      nir_def *descriptor = nir_load_vulkan_descriptor(b, 2, 32,
++         nir_vec2(b, nir_channel(b, near, 1), nir_imm_int(b, 0)),
++         .desc_type = nir_descriptor_type_storage_buffer);
++      nir_def *base = nir_iadd(b, nir_imul(b, element, stride),
++                                  nir_channel(b, near, 2));
++      for (unsigned k = 0; k < groups; k++) {
++         if (!need[k]) continue;
++         words[k] = nir_load_ssbo(b, 1, 32, nir_channel(b, descriptor, 0),
++            nir_iadd_imm(b, base, 4 * k), .align_mul = 4,
++            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_IN_BOUNDS);
+       }
+    }
++   nir_push_else(b, NULL);
++   msc_vertex_fetch_far(b, layout, location, draw_cbv, element, stride, need, far);
++   nir_pop_if(b, NULL);
++   for (unsigned k = 0; k < groups; k++)
++      if (need[k]) st->group[location][k] = nir_if_phi(b, words[k], far[k]);
+    st->fetched[location] = true;
+ }
+ 
+@@ -693,8 +769,7 @@ msc_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+       nir_imul_imm(b, nir_channel(b, h0, 0), sizeof(struct msc_vertex_binding)),
+       sizeof(struct msc_vertex_draw));
+    nir_def *binding = nir_load_ubo(b, 4, 32, draw_cbv, binding_offset,
+-      .align_mul = 16, .range = sizeof(struct msc_vertex_draw) +
+-         (KK_MAX_VBUFS + 1) * sizeof(struct msc_vertex_binding));
++      .align_mul = 16, .range = MSC_VERTEX_DRAW_RANGE);
+    nir_def *element;
+    if (known && !known->instanced) {
+       element = nir_load_vertex_id(b);
+@@ -798,27 +873,41 @@ msc_lower_vertex_inputs(nir_shader *nir, const struct msc_vertex_static *layout)
+    struct msc_vertex_lowering *st = &lowering;
+    nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+    if (layout && layout->grouped) {
+-      nir_foreach_function_impl(impl, nir) {
+-         nir_foreach_block(block, impl) {
+-            nir_foreach_instr(instr, block) {
+-               if (instr->type != nir_instr_type_intrinsic) continue;
+-               nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+-               if (load->intrinsic != nir_intrinsic_load_input ||
+-                   !nir_src_is_const(*nir_get_io_offset_src(load)))
+-                  continue;
+-               uint64_t location = nir_src_as_uint(*nir_get_io_offset_src(load)) +
+-                                   nir_intrinsic_base(load);
+-               if (location < KK_MAX_ATTRIBS)
+-                  st->components[location] |=
+-                     BITFIELD_MASK(load->num_components) << nir_intrinsic_component(load);
+-            }
++      nir_block *home[KK_MAX_ATTRIBS] = {NULL};
++      nir_instr *anchor[KK_MAX_ATTRIBS] = {NULL};
++      nir_metadata_require(entry, nir_metadata_dominance_lca);
++      nir_foreach_block(block, entry) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic) continue;
++            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
++            if (load->intrinsic != nir_intrinsic_load_input ||
++                !nir_src_is_const(*nir_get_io_offset_src(load)))
++               continue;
++            uint64_t location = nir_src_as_uint(*nir_get_io_offset_src(load)) +
++                                nir_intrinsic_base(load);
++            if (location >= KK_MAX_ATTRIBS ||
++                !(layout->attributes & BITFIELD_BIT(location)) ||
++                !msc_vertex_groupable(&layout->attribute[location]))
++               continue;
++            st->components[location] |=
++               BITFIELD_MASK(load->num_components) << nir_intrinsic_component(load);
++            nir_block *lca = nir_dominance_lca(home[location], block);
++            if (lca != home[location])
++               anchor[location] = lca == block ? instr : NULL;
++            home[location] = lca;
+          }
+       }
+-      nir_builder fetch = nir_builder_at(nir_before_impl(entry));
++      /* The fetches add blocks.  Hold every place by an instruction first. */
++      nir_builder fetch = nir_builder_create(entry);
++      for (unsigned location = 0; location < KK_MAX_ATTRIBS; location++) {
++         if (!home[location] || anchor[location]) continue;
++         fetch.cursor = nir_after_block_before_jump(home[location]);
++         anchor[location] = nir_def_instr(nir_undef(&fetch, 1, 32));
++      }
+       for (unsigned location = 0; location < KK_MAX_ATTRIBS; location++) {
+-         if (st->components[location] && (layout->attributes & BITFIELD_BIT(location)) &&
+-             msc_vertex_groupable(&layout->attribute[location]))
+-            msc_vertex_fetch_grouped(&fetch, st, location);
++         if (!anchor[location]) continue;
++         fetch.cursor = nir_before_instr(anchor[location]);
++         msc_vertex_fetch_grouped(&fetch, st, location);
+       }
+    }
+    bool progress = nir_shader_intrinsics_pass(nir, msc_lower_vertex_input,
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1042,7 +1042,7 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+ #endif
+       _mesa_blake3_update(&blake3_ctx, kk_msc_identity(), 32);
+       if (kk_msc_vertex_grouped_enabled()) {
+-         static const char lowering[] = "msc-grouped-vertex-v1";
++         static const char lowering[] = "msc-grouped-vertex-v2";
+          _mesa_blake3_update(&blake3_ctx, lowering, sizeof(lowering));
+       }
+       bool strict = kk_msc_strict();

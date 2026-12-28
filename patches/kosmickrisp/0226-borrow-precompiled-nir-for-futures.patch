@@ -1,0 +1,155 @@
+Subject: [PATCH] kk: reuse serialized vertex and fragment NIR for queued jobs
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn MSC through 0225
+
+The pipeline just deserialized these stages. Copy its bytes into the
+worker-owned recipe before returning, and hash the same bytes for
+in-flight deduplication. This may split jobs with different debug names.
+Disk keys still use stripped NIR. Leave modified stages, synchronous
+compilation and all other callers on the existing paths.
+
+Portwyn's local MSC path only. Upstream checked
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/2660
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/39454
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/16881
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14251
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+index 39600b2..18924f8 100644
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -821,9 +821,9 @@ msc_apply_output_retype(nir_shader *nir, uint32_t retype)
+ }
+ 
+ static bool
+-msc_cache_key(KKMSCCache *cache, const struct vk_shader_compile_info *info,
++msc_stage_key(KKMSCCache *cache, const struct vk_shader_compile_info *info,
+               const struct vk_graphics_pipeline_state *state, uint32_t emulation,
+-              uint8_t key[32])
++              const struct blob *precomp, uint8_t key[32])
+ {
+    if (!cache) return false;
+    struct blob b;
+@@ -886,13 +886,27 @@ msc_cache_key(KKMSCCache *cache, const struct vk_shader_compile_info *info,
+    if (!nonce) nonce = "";
+    if (strnlen(nonce, 81) > 80) { blob_finish(&b); return false; }
+    blob_write_bytes(&b, nonce, strlen(nonce) + 1);
+-   nir_serialize_for_msc_cache_key(&b, info->nir);
++   if (precomp) {
++      /* In-flight work can use the stricter full bytes, including labels.
++       * Persistent cache keys must keep stripping diagnostic data. */
++      blob_write_bytes(&b, precomp->data, precomp->size);
++   } else {
++      nir_serialize_for_msc_cache_key(&b, info->nir);
++   }
+    bool ok = !b.out_of_memory && b.size <= UINT32_MAX;
+    if (ok) CC_SHA256(b.data, (CC_LONG)b.size, key);
+    blob_finish(&b);
+    return ok;
+ }
+ 
++static bool
++msc_cache_key(KKMSCCache *cache, const struct vk_shader_compile_info *info,
++              const struct vk_graphics_pipeline_state *state, uint32_t emulation,
++              uint8_t key[32])
++{
++   return msc_stage_key(cache, info, state, emulation, NULL, key);
++}
++
+ #include "kk_msc_dump.h"
+ #include "kk_msc_audit.h"
+ #include "kk_msc_push.h"
+diff --git a/src/kosmickrisp/vulkan/kk_msc_futures.h b/src/kosmickrisp/vulkan/kk_msc_futures.h
+index ca420bb..062563b 100644
+--- a/src/kosmickrisp/vulkan/kk_msc_futures.h
++++ b/src/kosmickrisp/vulkan/kk_msc_futures.h
+@@ -445,8 +445,9 @@ kk_msc_defer(struct kk_device *dev, uint32_t count,
+    for (unsigned i = 0; i < count && keyed; ++i) {
+       uint8_t stage_key[32];
+       stages |= mesa_to_vk_shader_stage(infos[i].stage);
+-      keyed = msc_cache_key(dev->msc->cache, &infos[i], state,
+-                            msc_shader_emulation(dev, &infos[i]), stage_key);
++      keyed = msc_stage_key(dev->msc->cache, &infos[i], state,
++                            msc_shader_emulation(dev, &infos[i]),
++                            infos[i].portwyn_precomp_nir, stage_key);
+       if (keyed)
+          blob_write_bytes(&keys, stage_key, sizeof(stage_key));
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_msc_lean.h b/src/kosmickrisp/vulkan/kk_msc_lean.h
+index 4f9e1b1..01bcc0f 100644
+--- a/src/kosmickrisp/vulkan/kk_msc_lean.h
++++ b/src/kosmickrisp/vulkan/kk_msc_lean.h
+@@ -95,20 +95,25 @@ msc_recipe_create(struct kk_device *dev, uint32_t count,
+       dst->set_layout_count = 0;
+       recipe->count = i + 1;
+       dst->nir = NULL;
++      dst->portwyn_precomp_nir = NULL;
+       struct blob nir_blob;
+       blob_init(&nir_blob);
++      const struct blob *precomp = sources ? NULL : infos[i].portwyn_precomp_nir;
+       if (sources) {
+          recipe->nir_options[i] = sources[i]->nir_options[0];
+          blob_write_bytes(&nir_blob, sources[i]->nir_data[0], sources[i]->nir_size[0]);
+       } else {
+          recipe->nir_options[i] = infos[i].nir->options;
+-         nir_serialize(&nir_blob, infos[i].nir, false);
++         if (!precomp)
++            nir_serialize(&nir_blob, infos[i].nir, false);
+       }
+-      if (!nir_blob.out_of_memory) {
+-         recipe->nir_size[i] = nir_blob.size;
+-         recipe->nir_data[i] = ralloc_size(recipe, nir_blob.size);
++      /* The worker can outlive the pipeline cache entry. Own a copy. */
++      const struct blob *input = precomp ? precomp : &nir_blob;
++      if (!input->out_of_memory) {
++         recipe->nir_size[i] = input->size;
++         recipe->nir_data[i] = ralloc_size(recipe, input->size);
+          if (recipe->nir_data[i])
+-            memcpy(recipe->nir_data[i], nir_blob.data, nir_blob.size);
++            memcpy(recipe->nir_data[i], input->data, input->size);
+       }
+       blob_finish(&nir_blob);
+       if (!recipe->nir_data[i])
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 0918b40..f18aa95 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2773,6 +2773,9 @@ kk_compile_shaders(struct vk_device *device, uint32_t count,
+          return result;
+       }
+    }
++   /* Synchronous compilation can mutate NIR before making a recipe. */
++   for (unsigned i = 0; i < count; ++i)
++      infos[i].portwyn_precomp_nir = NULL;
+    return kk_compile_shaders_now(device, count, infos, state, features, alloc, out);
+ }
+ 
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index 6c9aa19..f4ab515 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -1836,6 +1836,10 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
+             .flags = shader_flags,
+             .next_stage_mask = next_stage,
+             .nir = nir,
++            /* Tessellation may have been rewritten since deserialization. */
++            .portwyn_precomp_nir = (stage->stage == MESA_SHADER_VERTEX ||
++                                  stage->stage == MESA_SHADER_FRAGMENT) ?
++                                 &stage->precomp->nir_blob : NULL,
+             .robustness = &stage->precomp->rs,
+             .set_layout_count = compile_info->set_layout_count,
+             .set_layouts = compile_info->set_layouts,
+diff --git a/src/vulkan/runtime/vk_shader.h b/src/vulkan/runtime/vk_shader.h
+index 6987d49..2eb9337 100644
+--- a/src/vulkan/runtime/vk_shader.h
++++ b/src/vulkan/runtime/vk_shader.h
+@@ -107,6 +107,9 @@ struct vk_shader_compile_info {
+ 
+    uint32_t push_constant_range_count;
+    const VkPushConstantRange *push_constant_ranges;
++
++   /* Borrowed until compile returns. Only valid for unchanged NIR. */
++   const struct blob *portwyn_precomp_nir;
+ };
+ 
+ struct vk_shader_ops;

@@ -1,0 +1,133 @@
+Subject: [PATCH] kk: serialize stripped shader input once for both cache keys
+
+The MSL fallback and AIR keys include the same stripped NIR. Borrow those
+bytes during ordinary deferred stage compilation. Keep the two key formats
+and both lookups intact. PORTWYN_KK_SHARE_KEY_NIR=0 uses the old path.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0244
+Local MSC queue only. Upstream checked
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/39454
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43021
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14251
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -834,6 +834,34 @@ msc_apply_output_retype(nir_shader *nir, uint32_t retype)
+    nir_shader_intrinsics_pass(nir, msc_convert_output_store, nir_metadata_control_flow, &stores);
+ }
+ 
++/* Borrow stripped NIR only during the original deferred compile. The full
++ * recipe used for queue deduplication may include names and debug data. */
++struct msc_key_input {
++   struct blob bytes;
++   const struct vk_shader_compile_info *infos;
++   unsigned count;
++   size_t start[2], size[2];
++};
++static _Thread_local const struct msc_key_input *msc_current_key_input;
++
++static void
++msc_write_key_nir(struct blob *b, const struct vk_shader_compile_info *info)
++{
++   const struct msc_key_input *input = msc_current_key_input;
++   if (input) {
++      for (unsigned i = 0; i < input->count; ++i) {
++         if (info != &input->infos[i])
++            continue;
++         /* NIR starts with a uint32_t and uses at most four-byte alignment.
++          * The variable-length compile nonce may leave the prefix unaligned. */
++         blob_align(b, sizeof(uint32_t));
++         blob_write_bytes(b, input->bytes.data + input->start[i], input->size[i]);
++         return;
++      }
++   }
++   nir_serialize_for_msc_cache_key(b, info->nir);
++}
++
+ static bool
+ msc_stage_key(KKMSCCache *cache, const struct vk_shader_compile_info *info,
+               const struct vk_graphics_pipeline_state *state, uint32_t emulation,
+@@ -905,7 +933,7 @@ msc_stage_key(KKMSCCache *cache, const struct vk_shader_compile_info *info,
+        * Persistent cache keys must keep stripping diagnostic data. */
+       blob_write_bytes(&b, precomp->data, precomp->size);
+    } else {
+-      nir_serialize_for_msc_cache_key(&b, info->nir);
++      msc_write_key_nir(&b, info);
+    }
+    bool ok = !b.out_of_memory && b.size <= UINT32_MAX;
+    if (ok) CC_SHA256(b.data, (CC_LONG)b.size, key);
+diff --git a/src/kosmickrisp/vulkan/kk_msc_futures.h b/src/kosmickrisp/vulkan/kk_msc_futures.h
+--- a/src/kosmickrisp/vulkan/kk_msc_futures.h
++++ b/src/kosmickrisp/vulkan/kk_msc_futures.h
+@@ -80,10 +80,12 @@ msc_future_use_event(struct kk_msc_future_data *data, const char *phase,
+ }
+ 
+ #define KK_FUTURE_MSL_MAGIC 0x4c534d46u
++DEBUG_GET_ONCE_BOOL_OPTION(msc_share_key_nir, "PORTWYN_KK_SHARE_KEY_NIR", true)
+ 
+ static bool
+ msc_future_msl_key(struct kk_msc_future_data *data,
+-                   const struct vk_shader_compile_info *infos, uint8_t key[32])
++                   const struct vk_shader_compile_info *infos, uint8_t key[32],
++                   struct msc_key_input *input)
+ {
+    struct kk_device *dev = data->dev;
+    struct kk_msc_recipe *recipe = data->recipe;
+@@ -137,13 +139,26 @@ msc_future_msl_key(struct kk_msc_future_data *data,
+          blob_write_uint32(&b, info->robustness->null_uniform_buffer_descriptor);
+          blob_write_uint32(&b, info->robustness->null_storage_buffer_descriptor);
+       }
+-      if (ok)
++      if (ok) {
++         const size_t start = b.size;
+          nir_serialize_for_msc_cache_key(&b, info->nir);
++         if (i < ARRAY_SIZE(input->start)) {
++            input->start[i] = start;
++            input->size[i] = b.size - start;
++         }
++      }
+    }
+    ok &= !b.out_of_memory && b.size <= UINT32_MAX;
+    if (ok)
+       CC_SHA256(b.data, (CC_LONG)b.size, key);
+-   blob_finish(&b);
++   if (ok && recipe->count <= ARRAY_SIZE(input->start) &&
++       debug_get_option_msc_share_key_nir()) {
++      input->infos = infos;
++      input->count = recipe->count;
++      input->bytes = b;
++   } else {
++      blob_finish(&b);
++   }
+    return ok;
+ }
+ 
+@@ -276,18 +291,25 @@ msc_future_run(void *ptr)
+       if (result == VK_SUCCESS && !data->full_emulation) {
+          kk_pipeline_future_id = data->id;
+          uint8_t msl_key[32];
+-         const bool msl_keyed = !kk_msc_strict() && msc_future_msl_key(data, infos, msl_key);
++         struct msc_key_input input = {0};
++         const bool msl_keyed = !kk_msc_strict() &&
++            msc_future_msl_key(data, infos, msl_key, &input);
+          if (msl_keyed && msc_future_msl_load(data, msl_key)) {
+             for (unsigned i = 0; i < recipe->count; ++i)
+                ralloc_free(infos[i].nir);
+          } else {
+             const uint64_t failures = msc_worker_failures;
++            const struct msc_key_input *saved = msc_current_key_input;
++            msc_current_key_input = input.count ? &input : NULL;
+             result = kk_compile_shaders_now(&data->dev->vk, recipe->count, infos,
+                recipe->has_state ? &recipe->state : NULL,
+                &data->dev->vk.enabled_features, &data->dev->vk.alloc, data->out);
++            msc_current_key_input = saved;
+             if (result == VK_SUCCESS && msl_keyed && failures == msc_worker_failures)
+                msc_future_msl_store(data, msl_key);
+          }
++         if (input.count)
++            blob_finish(&input.bytes);
+          kk_pipeline_future_id = 0;
+       }
+    }

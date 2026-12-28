@@ -1,0 +1,45 @@
+From: Portwyn contributors
+Subject: [LOCAL] xwayland: use the full XCB sequence for FocusIn
+Base: wlroots 0.20.3 with patches 0001-0011
+Upstream: https://github.com/swaywm/wlroots/pull/2355
+https://gitlab.freedesktop.org/wlroots/wlroots/-/merge_requests/5495
+https://gitlab.freedesktop.org/wlroots/wlroots/-/merge_requests/5487
+
+A globally active client can accept WM_TAKE_FOCUS long after the last
+WM-initiated SetInputFocus. After 32767 intervening requests, comparing
+the wire sequence rejects a fresh FocusIn for half of each 16-bit cycle.
+Use the expanded sequence provided by XCB, matching the request cookie.
+Keep rejecting stale events and keep the existing focus ownership checks.
+
+diff --git a/xwayland/xwm.c b/xwayland/xwm.c
+--- a/xwayland/xwm.c
++++ b/xwayland/xwm.c
+@@ -2057,9 +2057,5 @@
+-static bool validate_focus_serial(uint16_t last_focus_seq, uint16_t event_seq) {
+-	uint16_t rev_dist = event_seq - last_focus_seq;
+-	if (rev_dist >= UINT16_MAX / 2) {
+-		// Probably overflow or too old
+-		return false;
+-	}
+-
+-	return true;
++static bool validate_focus_serial(uint32_t last_focus_seq, uint32_t event_seq) {
++	// XCB expands the wire sequence to the same width as the request cookie.
++	uint32_t distance = event_seq - last_focus_seq;
++	return distance <= UINT32_MAX / 2;
+ }
+@@ -2089,3 +2085,3 @@
+ static void xwm_handle_focus_in(struct wlr_xwm *xwm,
+-		xcb_focus_in_event_t *ev) {
++		xcb_focus_in_event_t *ev, uint32_t full_sequence) {
+ 	// Ignore pointer focus change events
+@@ -2113,3 +2109,3 @@
+ 	// https://github.com/swaywm/wlroots/issues/2324
+-	if (!validate_focus_serial(xwm->last_focus_seq, ev->sequence)) {
++	if (!validate_focus_serial(xwm->last_focus_seq, full_sequence)) {
+ 		return;
+@@ -2348,3 +2344,3 @@
+ 		case XCB_FOCUS_IN:
+-			xwm_handle_focus_in(xwm, (xcb_focus_in_event_t *)event);
++			xwm_handle_focus_in(xwm, (xcb_focus_in_event_t *)event, event->full_sequence);
+ 			break;

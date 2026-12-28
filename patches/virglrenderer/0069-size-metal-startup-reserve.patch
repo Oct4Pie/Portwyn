@@ -1,0 +1,149 @@
+Subject: vkr: reserve what a KosmicKrisp device really uses on 8 GiB Macs
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0068.
+Upstream has no Metal budget, so nothing to adopt.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1706
+
+0067 reserves 450 MiB while a device is created. Mesa patch 0260 later cut
+the real size on 8 GiB Macs to 14 MiB for the desktop and 56 MiB for DXVK,
+winevulkan and Godot. With other programs open, a game or helper could be
+refused a device that would have fitted. Use the driver's own rule.
+
+diff --git a/src/venus/portwyn_kk_reserve.h b/src/venus/portwyn_kk_reserve.h
+new file mode 100644
+index 0000000..f2b55c8
+--- /dev/null
++++ b/src/venus/portwyn_kk_reserve.h
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include "venus-protocol/vulkan.h"
++
++/* What the driver knows about the program when it sizes its descriptor heap. */
++enum portwyn_kk_program {
++   PORTWYN_KK_OTHER,
++   PORTWYN_KK_DESKTOP,
++   PORTWYN_KK_DXVK,
++   PORTWYN_KK_BASIC,
++};
++
++static inline enum portwyn_kk_program
++portwyn_kk_program(const char *app, const char *engine)
++{
++   if (!app || !engine)
++      return PORTWYN_KK_OTHER;
++   if (!strcmp(engine, "mesa zink") &&
++       (!strcmp(app, "labwc") || !strcmp(app, "Xwayland") || !strcmp(app, "explorer.exe")))
++      return PORTWYN_KK_DESKTOP;
++   if (!strcmp(engine, "DXVK"))
++      return PORTWYN_KK_DXVK;
++   if (!strcmp(engine, "VulkanDrv") || !strcmp(engine, "Godot Engine"))
++      return PORTWYN_KK_BASIC;
++   return PORTWYN_KK_OTHER;
++}
++
++/* Bytes a KosmicKrisp device allocates before the first vkAllocateMemory.
++ * Keep in step with msc_heap_slots() in Mesa patch 0260: 56 bytes a slot,
++ * and 2 MiB for the rest. */
++static inline uint64_t
++portwyn_kk_device_reserve(uint64_t ram, enum portwyn_kk_program program,
++                          const VkDeviceCreateInfo *info)
++{
++   const uint64_t full = UINT64_C(450) << 20;
++   const char *test = getenv("PORTWYN_KK_TEST_WORKING_SET_MIB");
++   const long test_mib = test ? strtol(test, NULL, 10) : 0;
++   if (ram > (UINT64_C(8) << 30) && !(test_mib > 0 && test_mib <= 6144))
++      return full;
++   if (program == PORTWYN_KK_DESKTOP)
++      return UINT64_C(16) << 20;
++
++   bool variable_count = false, runtime_array = false;
++   for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
++      if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
++         const VkPhysicalDeviceVulkan12Features *f = (const void *)s;
++         variable_count |= f->descriptorBindingVariableDescriptorCount;
++         runtime_array |= f->runtimeDescriptorArray;
++      } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES) {
++         const VkPhysicalDeviceDescriptorIndexingFeatures *f = (const void *)s;
++         variable_count |= f->descriptorBindingVariableDescriptorCount;
++         runtime_array |= f->runtimeDescriptorArray;
++      }
++   }
++   if (variable_count ||
++       (program != PORTWYN_KK_DXVK && (program != PORTWYN_KK_BASIC || runtime_array)))
++      return full;
++   return UINT64_C(58) << 20;
++}
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 777024b..13ada42 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -12,6 +12,7 @@
+ #include "vkr_context.h"
+ #include "vkr_descriptor_set.h"
+ #include "vkr_device_memory.h"
++#include "vkr_instance.h"
+ #include "vkr_physical_device.h"
+ #include "portwyn_pipeline_cache.h"
+ #include "vkr_queue.h"
+@@ -27,6 +28,7 @@
+ #include <stdio.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
++#include <sys/sysctl.h>
+ #include <unistd.h>
+ 
+ /* Portwyn: one PORTWYN_RENDERER_SETTINGS line per worker, from what this process
+@@ -405,7 +407,13 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+     * during device creation, then replace the estimate with the live size. */
+    const bool kk = !ctx->debug_name ||
+       strncmp(ctx->debug_name, "portwyn-lane=moltenvk:", sizeof("portwyn-lane=moltenvk:") - 1);
+-   const uint64_t startup = (kk ? 450ull : 2ull) << 20;
++   uint64_t ram = 0;
++   size_t ram_size = sizeof(ram);
++   if (sysctlbyname("hw.memsize", &ram, &ram_size, NULL, 0))
++      ram = UINT64_MAX;
++   const uint64_t startup = kk ? portwyn_kk_device_reserve(ram, ctx->instance->kk_program,
++                                                           args->pCreateInfo) :
++                                 UINT64_C(2) << 20;
+    if (portwyn_metal_reserve_for(startup, portwyn_desktop(ctx->debug_name))) {
+       args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+                                    &dev->base.handle.device);
+diff --git a/src/venus/vkr_instance.c b/src/venus/vkr_instance.c
+index cf23ad9..68ad401 100644
+--- a/src/venus/vkr_instance.c
++++ b/src/venus/vkr_instance.c
+@@ -234,6 +234,7 @@ vkr_dispatch_vkCreateInstance(struct vn_dispatch_context *dispatch,
+    }
+ 
+    instance->api_version = app_info.apiVersion;
++   instance->kk_program = portwyn_kk_program(app_info.pApplicationName, app_info.pEngineName);
+ 
+    vn_replace_vkCreateInstance_args_handle(args);
+    args->ret = vk->CreateInstance(create_info, NULL, &instance->base.handle.instance);
+diff --git a/src/venus/vkr_instance.h b/src/venus/vkr_instance.h
+index e742124..a1c4e25 100644
+--- a/src/venus/vkr_instance.h
++++ b/src/venus/vkr_instance.h
+@@ -8,6 +8,8 @@
+ 
+ #include "vkr_common.h"
+ 
++#include "portwyn_kk_reserve.h"
++
+ #include "venus-protocol/vn_protocol_renderer_util.h"
+ 
+ struct vkr_instance {
+@@ -17,6 +19,7 @@ struct vkr_instance {
+    struct vn_instance_proc_table proc_table;
+ 
+    uint32_t api_version;
++   enum portwyn_kk_program kk_program;
+    PFN_vkCreateDebugUtilsMessengerEXT create_debug_utils_messenger;
+    PFN_vkDestroyDebugUtilsMessengerEXT destroy_debug_utils_messenger;
+    VkDebugUtilsMessengerEXT validation_messenger;

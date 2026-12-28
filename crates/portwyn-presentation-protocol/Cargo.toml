@@ -1,0 +1,15 @@
+[package]
+name = "portwyn-presentation-protocol"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+portwyn-ipc-framing = { path = "../portwyn-ipc-framing" }
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

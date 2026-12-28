@@ -1,0 +1,57 @@
+Subject: [LOCAL] winebus: Check for the first SDL controller every 10 ms
+
+Base: ValveSoftware/wine 4c5e47d409a8012da3c678f09650acef4a7a27a1.
+SDL 2.32.4 waits for events without a window in a 1 ms polling loop.
+Sleep once per existing timeout when SDL reports no joystick. Pump the
+queue first so a stream of events isn't processed one per sleep. Keep
+the regular wait for attached devices and enumeration errors.
+
+Upstream:
+https://github.com/libsdl-org/SDL/blob/release-2.32.4/src/events/SDL_events.c
+https://gitlab.winehq.org/wine/wine/-/merge_requests/11318
+https://gitlab.winehq.org/wine/wine/-/merge_requests/12543
+https://github.com/ValveSoftware/Proton/issues/10482
+These cover queued axes and device removal, not idle polling.
+
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -79,6 +79,7 @@
+ MAKE_FUNCPTR(SDL_JoystickName);
+ MAKE_FUNCPTR(SDL_JoystickNumAxes);
+ MAKE_FUNCPTR(SDL_JoystickOpen);
++MAKE_FUNCPTR(SDL_NumJoysticks);
+ MAKE_FUNCPTR(SDL_WaitEventTimeout);
+ MAKE_FUNCPTR(SDL_JoystickNumButtons);
+ MAKE_FUNCPTR(SDL_JoystickNumBalls);
+@@ -1128,6 +1129,7 @@
+     LOAD_FUNCPTR(SDL_JoystickName);
+     LOAD_FUNCPTR(SDL_JoystickNumAxes);
+     LOAD_FUNCPTR(SDL_JoystickOpen);
++    LOAD_FUNCPTR(SDL_NumJoysticks);
+     LOAD_FUNCPTR(SDL_WaitEventTimeout);
+     LOAD_FUNCPTR(SDL_JoystickNumButtons);
+     LOAD_FUNCPTR(SDL_JoystickNumBalls);
+@@ -1234,12 +1236,20 @@
+     /* cleanup previously returned event */
+     bus_event_cleanup(result);
+ 
+-    do
++    for (;;)
+     {
++        int timeout;
++
+         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+-        if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
++        timeout = pSDL_NumJoysticks() == 0 ? 0 : 10;
++        if (pSDL_WaitEventTimeout(&event, timeout))
++        {
++            if (event.type == quit_event) break;
++            process_device_event(&event);
++        }
++        else if (!timeout) usleep(10000);
+         else check_all_devices_effects_state();
+-    } while (event.type != quit_event);
++    }
+ 
+     TRACE("SDL main loop exiting\n");
+     bus_event_queue_destroy(&event_queue);

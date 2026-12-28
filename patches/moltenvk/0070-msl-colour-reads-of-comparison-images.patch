@@ -1,0 +1,68 @@
+Read colours from images that are also compared.
+
+DXVK's Direct3D 8 and 9 shaders sample one image both with and without a
+comparison. It is then a depth texture in Metal, which returned one component
+for the colour: every textured Direct3D 8 and 9 draw was white.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0069.
+Upstream: no report or fix found.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 263f2f6..677196d 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -13938,6 +13938,19 @@ static bool needs_chroma_reconstruction(const MSLConstexprSampler *constexpr_sam
+ 	return constexpr_sampler && constexpr_sampler->ycbcr_conversion_enable && constexpr_sampler->planes > 1;
+ }
+ 
++// An image that is sampled with a depth reference anywhere in the shader is declared as a depth texture,
++// whose other reads return one component. Returns its variable if this is such a read.
++const SPIRVariable *CompilerMSL::get_colour_read_of_comparison_image(const TextureFunctionBaseArguments &base,
++                                                                     bool has_dref)
++{
++	if (has_dref || base.imgtype->image.depth == 1)
++		return nullptr;
++
++	auto *combined = maybe_get<SPIRCombinedImageSampler>(base.img);
++	auto *var = maybe_get_backing_variable(combined ? combined->image : base.img);
++	return var && comparison_ids.count(var->self) ? var : nullptr;
++}
++
+ // Returns the texture sampling function string for the specified image and sampling characteristics.
+ string CompilerMSL::to_function_name(const TextureFunctionNameArguments &args)
+ {
+@@ -14078,7 +14091,11 @@ string CompilerMSL::to_function_name(const TextureFunctionNameArguments &args)
+ 	}
+ 	else
+ 	{
+-		fname = to_expression(combined ? combined->image : img) + ".";
++		fname = to_expression(combined ? combined->image : img);
++		if (auto *var = get_colour_read_of_comparison_image(args.base, args.has_dref))
++			fname = join("reinterpret_cast<", descriptor_address_space(var->self, StorageClassUniformConstant, "thread const"),
++			             " ", image_type_glsl(*args.base.imgtype, 0, false), "&>(", fname, ")");
++		fname += ".";
+ 
+ 		// Texture function and sampler
+ 		if (args.base.is_fetch)
+@@ -14654,7 +14671,8 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool
+ 				image_var = var->self;
+ 			}
+ 
+-			if (image_var == 0 || !is_depth_image(expression_type(image_var), image_var))
++			if (image_var == 0 || !is_depth_image(expression_type(image_var), image_var) ||
++			    get_colour_read_of_comparison_image(args.base, args.dref != 0))
+ 				farg_str += ", " + to_component_argument(args.component);
+ 		}
+ 	}
+diff --git a/External/SPIRV-Cross/spirv_msl.hpp b/External/SPIRV-Cross/spirv_msl.hpp
+index ff24ca6..725ee53 100644
+--- a/External/SPIRV-Cross/spirv_msl.hpp
++++ b/External/SPIRV-Cross/spirv_msl.hpp
+@@ -1336,6 +1336,7 @@ protected:
+ 	int get_primitive_vertex_count();
+ 
+ 	std::string convert_to_f32(const std::string &expr, uint32_t components);
++	const SPIRVariable *get_colour_read_of_comparison_image(const TextureFunctionBaseArguments &base, bool has_dref);
+ 
+ 	Options msl_options;
+ 	std::set<SPVFuncImpl> spv_function_implementations;

@@ -1,0 +1,104 @@
+Subject: kk: convert geometry shaders that write the primitive ID
+
+The converter has no output for it. Use a flat varying that neither stage uses.
+Triangle fans and strips with adjacency no longer need Metal text either when
+they are set in the pipeline: they are unrolled, as with dynamic topology.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0353.
+Upstream: main has no shader converter path.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4336,6 +4336,7 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+                  const char **reason, uint32_t emulation)
+ {
+    int tcs = -1, tes_index = -1, gs = -1, fs = -1;
++   int primitive_id = -1;
+    uint64_t provoking = 0;
+    for (unsigned i = 1; i < count; i++) {
+       if (infos[i].stage == MESA_SHADER_TESS_CTRL) tcs = i;
+@@ -4383,11 +4384,6 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+          fprintf(stderr, "PORTWYN_KK_MSC_TESS_DEBUG gs vertices_out=%u invocations=%u outputs=%llx slots=%u input=%u output=%u\n",
+                  g->gs.vertices_out, g->gs.invocations, (unsigned long long)g->outputs_written,
+                  util_bitcount64(g->outputs_written), g->gs.input_primitive, g->gs.output_primitive);
+-      *reason = "MSC geometry input topology unsupported";
+-      if (!BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) &&
+-          (state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
+-           state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY))
+-         return false;
+       *reason = "MSC tessellation with a large geometry output unsupported";
+       if (tcs >= 0 && g->gs.vertices_out * MAX2(g->gs.invocations, 1) > 256) return false;
+       *reason = "MSC geometry shader with the last vertex provoking unsupported";
+@@ -4395,7 +4391,10 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+           !msc_provoking_slots(infos[gs].nir, fs >= 0 ? infos[fs].nir : NULL, &provoking))
+          return false;
+       *reason = "MSC geometry primitive ID output unsupported";
+-      if (g->outputs_written & VARYING_BIT_PRIMITIVE_ID) return false;
++      if (g->outputs_written & VARYING_BIT_PRIMITIVE_ID) {
++         primitive_id = msc_primitive_id_slot(infos[gs].nir, fs >= 0 ? infos[fs].nir : NULL);
++         if (primitive_id < 0) return false;
++      }
+       *reason = "MSC point size output unsupported";
+       if (g->gs.output_primitive == MESA_PRIM_POINTS && msc_writes_point_size(infos[gs].nir))
+          return false;
+@@ -4470,6 +4469,11 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+       if (linked[i].nir)
+          nir_shader_gather_info(linked[i].nir, nir_shader_get_entrypoint(linked[i].nir));
+    }
++   if (!cached && ok && primitive_id >= 0) {
++      msc_move_primitive_id(linked[gs].nir, linked[fs].nir, primitive_id);
++      if (provoking & VARYING_BIT_PRIMITIVE_ID)
++         provoking |= BITFIELD64_BIT(primitive_id);
++   }
+    if (!cached && ok) {
+       msc_emulated_raster = true;
+       ok = msc_preflight_loop_policy(&infos[0], state, reason);
+diff --git a/src/kosmickrisp/vulkan/kk_msc_geometry.h b/src/kosmickrisp/vulkan/kk_msc_geometry.h
+--- a/src/kosmickrisp/vulkan/kk_msc_geometry.h
++++ b/src/kosmickrisp/vulkan/kk_msc_geometry.h
+@@ -25,6 +25,35 @@ msc_varying_slots(const nir_variable *var)
+    return BITFIELD64_RANGE(var->data.location, MIN2(slots, 64 - var->data.location));
+ }
+ 
++/* The converter has no primitive ID output. A flat varying that neither stage uses
++ * takes its place. */
++static int
++msc_primitive_id_slot(const nir_shader *gs, const nir_shader *fs)
++{
++   if (!fs) return -1;
++   uint64_t used = 0;
++   nir_foreach_shader_out_variable(var, gs) used |= msc_varying_slots(var);
++   nir_foreach_shader_in_variable(var, fs) used |= msc_varying_slots(var);
++   const uint64_t free = ~used & BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32);
++   return free ? ffsll(free) - 1 : -1;
++}
++
++static void
++msc_move_primitive_id(nir_shader *gs, nir_shader *fs, int slot)
++{
++   const struct nir_lower_sysvals_to_varyings_options options = {.primitive_id = true};
++   NIR_PASS(_, fs, nir_lower_sysvals_to_varyings, &options);
++   nir_shader *shaders[] = {gs, fs};
++   for (unsigned i = 0; i < 2; i++) {
++      nir_foreach_variable_with_modes(var, shaders[i], i ? nir_var_shader_in : nir_var_shader_out) {
++         if (var->data.location != VARYING_SLOT_PRIMITIVE_ID) continue;
++         var->data.location = slot;
++         var->data.interpolation = INTERP_MODE_FLAT;
++      }
++      nir_shader_gather_info(shaders[i], nir_shader_get_entrypoint(shaders[i]));
++   }
++}
++
+ /* The outputs whose value depends on which vertex provokes. */
+ static bool
+ msc_provoking_slots(const nir_shader *gs, const nir_shader *fs, uint64_t *slots)
+@@ -40,6 +69,7 @@ msc_provoking_slots(const nir_shader *gs, const nir_shader *fs, uint64_t *slots)
+       else
+          smooth |= msc_varying_slots(var);
+    }
++   *slots |= VARYING_BIT_PRIMITIVE_ID;
+    *slots &= gs->info.outputs_written;
+    if (*slots & smooth) return false;
+    nir_foreach_shader_out_variable(var, gs) {

@@ -1,0 +1,228 @@
+Subject: Hash the guest code that was decoded
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0060
+Upstream: no report or fix found
+
+Reused and cached translations were hashed from guest memory after decoding.
+If another thread or a system call wrote in between, the old translation was
+kept under the new code's hash. The decoder now keeps the bytes it read, and
+the reuse table (0009, 0053), the disk cache, the untracked blocks (0007) and
+the full code check use those.
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index cbef7ff..474af9b 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -154,7 +154,8 @@ static bool CodeReuseEnabled() {
+   return Enabled;
+ }
+ 
+-static uint64_t HashDecodedBlocks(const auto& Blocks) {
++// Code: the bytes of all blocks in order, or null to read guest memory.
++static uint64_t HashDecodedBlocks(const auto& Blocks, const uint8_t* Code) {
+   uint64_t H = 0x9E3779B97F4A7C15ULL ^ Blocks.size();
+   auto Mix = [&H](uint64_t V) {
+     H ^= V;
+@@ -164,7 +165,10 @@ static uint64_t HashDecodedBlocks(const auto& Blocks) {
+   for (const auto& Block : Blocks) {
+     Mix(Block.Entry);
+     Mix(Block.Size);
+-    const auto* P = reinterpret_cast<const uint8_t*>(Block.Entry);
++    const auto* P = Code ? Code : reinterpret_cast<const uint8_t*>(Block.Entry);
++    if (Code) {
++      Code += Block.Size;
++    }
+     uint64_t i = 0;
+     for (; i + 8 <= Block.Size; i += 8) {
+       uint64_t V;
+@@ -631,7 +635,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+ 
+     const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+     if (CodeReuseEnabled()) {
+-      Thread->ReuseDecodeHash = HashDecodedBlocks(BlockInfo->Blocks);
++      Thread->ReuseDecodeHash = HashDecodedBlocks(BlockInfo->Blocks, BlockInfo->Bytes.data());
+     }
+     const auto& CodeBlocks = BlockInfo->Blocks;
+ 
+@@ -730,7 +734,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
+           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
+ 
+-          auto Value = FEXCore::Utils::crc32(ExistingCodePtr, DecodedInfo->InstSize);
++          auto Value = FEXCore::Utils::crc32(DecodedInfo->InstSize <= sizeof(DecodedInfo->Bytes) ? DecodedInfo->Bytes : ExistingCodePtr,
++                                             DecodedInfo->InstSize);
+           auto CRC = WantsDiskCachePatching ?
+                        Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
+                        Thread->OpDispatcher->Constant(Value);
+@@ -1057,12 +1062,11 @@ std::optional<uintptr_t> ContextImpl::CompileVolatileBlock(FEXCore::Core::Intern
+         return Op.IsRIPRelative() || Op.IsRIPRelativeRelocation() || Op.IsLiteralRelocation() || Op.IsGPRIndirectRelocation() ||
+                Op.IsSIBRelocation() || Op.IsLiteralPatchable();
+       };
+-      const auto* P0 = reinterpret_cast<const uint8_t*>(GuestRIP);
++      const auto* P0 = BlockInfo->Bytes.data();
+       if (I0.TableInfo && I1.TableInfo && I0.PC == GuestRIP && I0.InstSize > 0 && I0.InstSize <= 15 &&
+           !(I0.TableInfo->Flags & (FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP | FEXCore::X86Tables::InstFlags::FLAGS_BLOCK_END)) &&
+           !PositionDependent(I0.Dest) && !PositionDependent(I0.Src[0]) && !PositionDependent(I0.Src[1]) &&
+           !PositionDependent(I0.Src[2]) && !(I0.OPRaw >= 0xD8 && I0.OPRaw <= 0xDF)) {
+-        // Work on one copy: another thread may be writing here.
+         Len = I0.InstSize;
+         JmpLen = std::min<uint8_t>(I1.InstSize, sizeof(JmpBytes));
+         memcpy(Bytes, P0, Len);
+@@ -1142,11 +1146,10 @@ std::optional<uintptr_t> ContextImpl::CompileVolatileBlock(FEXCore::Core::Intern
+   Thread->FrontendDecoder->ValidateDisownedOrFree();
+   Thread->OpDispatcher->ValidateDisownedOrFree();
+ 
+-  // The page isn't trapped, so the bytes may have changed since they were copied. Don't cache the block then.
++  // The page isn't trapped, so the compile may have read other bytes than the first decode. Don't cache the block then.
+   auto Unchanged = [&]() {
+-    std::atomic_thread_fence(std::memory_order_acquire);
+-    const auto* P = reinterpret_cast<const uint8_t*>(GuestRIP);
+-    return !memcmp(P, Bytes, Len) && !memcmp(P + Len, JmpBytes, JmpLen);
++    const auto& Compiled = BlockInfo->Bytes;
++    return Compiled.size() == size_t(Len) + JmpLen && !memcmp(Compiled.data(), Bytes, Len) && !memcmp(Compiled.data() + Len, JmpBytes, JmpLen);
+   };
+ 
+   if (Eligible && Unchanged()) {
+@@ -1226,7 +1229,7 @@ uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread,
+   }
+ 
+   // The bytes alone decide what is decoded, so there is no need to decode them again.
+-  if (!Thread->FrontendDecoder->PrepareRanges(Entry.Blocks) || HashDecodedBlocks(Entry.Blocks) != Entry.Hash) {
++  if (!Thread->FrontendDecoder->PrepareRanges(Entry.Blocks) || HashDecodedBlocks(Entry.Blocks, nullptr) != Entry.Hash) {
+     __atomic_fetch_add(&CodeReuseStats.Mismatch, 1, __ATOMIC_RELAXED);
+     return 0;
+   }
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index f4f32a9..7fb2432 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -1381,6 +1381,21 @@ namespace DiskCache {
+     const size_t GuestCodeOffset = ThunkRelocsOffset + ThunkRelocCount * sizeof(BlobThunkRelocation);
+     const size_t TotalSize = GuestCodeOffset + GuestCode.size();
+ 
++    // Hash the code that was compiled. Guest memory can have changed since.
++    fextl::vector<uint8_t> CompiledGuestCode(GuestCode.begin(), GuestCode.end());
++    {
++      const uint8_t* Bytes = DecodedBlockInfo->Bytes.data();
++      for (const auto& SubBlock : DecodedBlockInfo->Blocks) {
++        const uint64_t Offset = SubBlock.Entry - GuestRIP;
++        if (SubBlock.Entry < GuestRIP || Offset + SubBlock.Size > CompiledGuestCode.size()) {
++          return false;
++        }
++        memcpy(CompiledGuestCode.data() + Offset, Bytes, SubBlock.Size);
++        Bytes += SubBlock.Size;
++      }
++    }
++    GuestCode = CompiledGuestCode;
++
+     // we'll copy everything into here and pass it to the Writer, then return to caller quickly
+     auto BlobRef = fextl::make_shared<fextl::vector<uint8_t>>(TotalSize);
+     uint8_t* BlobData = BlobRef->data();
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 933f5dd..9072c5d 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -177,6 +177,11 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+   auto ReadableSize = CheckRangeExecutable(Address, Size);
+   if (ReadableSize == Size) {
+     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
++    // Without this the compiler makes the next copy from guest memory too, which can have changed.
++    asm volatile("" : "+m"(Res));
++    if (InstructionSize + Size <= MAX_INST_SIZE) {
++      std::memcpy(&Instruction[InstructionSize], &Res, Size);
++    }
+   } else {
+     HitNonExecutableRange = true;
+     // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
+@@ -185,13 +190,7 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+ 
+   // Skip the number of decoded bytes regardless to get instruction size.
+   // Even partially decoded instruction.
+-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+-  for (size_t i = 0; i < std::abs(ReadableSize); ++i) {
+-    ReadByte();
+-  }
+-#else
+   SkipBytes(std::abs(ReadableSize));
+-#endif
+ 
+   if (Relocations) {
+     uint32_t SectionOffset = static_cast<uint32_t>(Address - SectionMinAddress);
+@@ -702,6 +701,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
+   LOGMAN_THROW_A_FMT(Bytes == 0, "Inst at 0x{:x}: 0x{:04x} '{}' Had an instruction of size {} with {} remaining", DecodeInst->PC,
+                      DecodeInst->OP, DecodeInst->TableInfo->Name ?: "UND", InstructionSize, Bytes);
+   DecodeInst->InstSize = InstructionSize;
++  std::memcpy(DecodeInst->Bytes, Instruction.data(), sizeof(DecodeInst->Bytes));
+   return DecodedBlockStatus::SUCCESS;
+ }
+ 
+@@ -1578,6 +1578,17 @@ void Decoder::PruneInlinedBranchDataMasks() {
+   }
+ }
+ 
++void Decoder::CollectBytes() {
++  BlockInfo.Bytes.clear();
++  for (const auto& Block : BlockInfo.Blocks) {
++    for (uint64_t i = 0; i < Block.NumInstructions; ++i) {
++      const auto& Inst = Block.DecodedInstructions[i];
++      const auto* Bytes = Inst.InstSize <= sizeof(Inst.Bytes) ? Inst.Bytes : reinterpret_cast<const uint8_t*>(Inst.PC);
++      BlockInfo.Bytes.insert(BlockInfo.Bytes.end(), Bytes, Bytes + Inst.InstSize);
++    }
++  }
++}
++
+ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
+   bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
+@@ -1663,6 +1674,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+         BlockInfo.Blocks = {*BlockIt};
+         BlockInfo.EntryPoints.clear();
+         BlockInfo.CodePages.clear();
++        CollectBytes();
+         return;
+       }
+       uint64_t OpEndAddress = OpAddress + DecodeInst->InstSize;
+@@ -1786,6 +1798,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+   for (auto& Block : BlockInfo.Blocks) {
+     Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
+   }
++  CollectBytes();
+ 
+   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block
+   if (WantsDataMasks) {
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 60c1dee..36733d8 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -63,6 +63,8 @@ public:
+     fextl::vector<DecodedBlocks> Blocks;
+     fextl::set<uint64_t> EntryPoints;
+     fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
++    // The guest code of all blocks in order, as it was read for decoding. Guest memory can have changed since.
++    fextl::vector<uint8_t> Bytes;
+   };
+ 
+   Decoder(FEXCore::Core::InternalThreadState* Thread);
+@@ -133,6 +135,8 @@ private:
+   // Negative: Number of bytes that failed to decode.
+   int32_t CheckRangeExecutable(uint64_t Address, uint64_t Size);
+ 
++  void CollectBytes();
++
+   uint8_t ReadByte();
+   std::optional<uint8_t> PeekByte(uint8_t Offset);
+   std::pair<uint64_t, bool> ReadData(uint8_t Size);
+diff --git a/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h b/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h
+index 8a06c84..ad52bed 100644
+--- a/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h
++++ b/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h
+@@ -241,6 +241,9 @@ struct DecodedInst {
+   uint8_t SIB;
+   uint8_t InstSize;
+   int8_t REXIndex;
++
++  // As the decoder read them. Not all of them if InstSize is larger.
++  uint8_t Bytes[15];
+ };
+ 
+ union ModRMDecoded {

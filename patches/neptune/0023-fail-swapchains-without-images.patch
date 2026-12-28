@@ -1,0 +1,331 @@
+Subject: neptune: fail the swapchain when the host has no images for it
+
+Base: osy/virtio-win-mesa 9af316b3d8690c6f8a3026e4e88bd8035362d0b1 after 0022.
+Upstream: utmapp/mesa, branch neptune, ignores the failure too.
+
+CreateTexture2D doesn't wait for the host, so a swapchain whose backbuffer or
+present images were refused looked fine and the window stayed white. Wait for
+these few textures, make the present images with the swapchain, and return the
+host's error from its creation, from ResizeBuffers and from later presents.
+
+diff --git a/src/virtio/neptune/npt_overrides_d3d11_device.c b/src/virtio/neptune/npt_overrides_d3d11_device.c
+index 6bb3800..061e3e5 100644
+--- a/src/virtio/neptune/npt_overrides_d3d11_device.c
++++ b/src/virtio/neptune/npt_overrides_d3d11_device.c
+@@ -279,11 +279,10 @@ dev_CreateTexture1D_override(void *self,
+    return hr;
+ }
+ 
+-static HRESULT NPT_STDMETHODCALLTYPE
+-dev_CreateTexture2D_override(void *self,
+-                              const D3D11_TEXTURE2D_DESC *pDesc,
+-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
+-                              ID3D11Texture2D **ppTexture2D)
++static HRESULT
++create_texture2d(void *self, const D3D11_TEXTURE2D_DESC *pDesc,
++                 const D3D11_SUBRESOURCE_DATA *pInitialData,
++                 ID3D11Texture2D **ppTexture2D, bool wait)
+ {
+    struct npt_device *dev = npt_com_self_device(self);
+    uint64_t self_id = npt_com_self_id(self);
+@@ -291,7 +290,7 @@ dev_CreateTexture2D_override(void *self,
+    /* Sync/async policy: see dev_CreateBuffer_override. */
+    ID3D11Texture2D *raw = NULL;
+    HRESULT hr;
+-   if (dev->multi_ring_enabled) {
++   if (wait || dev->multi_ring_enabled) {
+       hr = npt_call_ID3D11Device_CreateTexture2D(
+          npt_device_method_ring(dev), self_id, pDesc, NULL, &raw);
+    } else {
+@@ -324,6 +323,25 @@ dev_CreateTexture2D_override(void *self,
+    return hr;
+ }
+ 
++static HRESULT NPT_STDMETHODCALLTYPE
++dev_CreateTexture2D_override(void *self,
++                              const D3D11_TEXTURE2D_DESC *pDesc,
++                              const D3D11_SUBRESOURCE_DATA *pInitialData,
++                              ID3D11Texture2D **ppTexture2D)
++{
++   return create_texture2d(self, pDesc, pInitialData, ppTexture2D, false);
++}
++
++HRESULT
++npt_d3d11_create_texture2d_wait(void *device,
++                                const D3D11_TEXTURE2D_DESC *desc,
++                                ID3D11Texture2D **out)
++{
++   *out = NULL;
++   HRESULT hr = create_texture2d(device, desc, NULL, out, true);
++   return NPT_SUCCEEDED(hr) && !*out ? NPT_E_FAIL : hr;
++}
++
+ static HRESULT NPT_STDMETHODCALLTYPE
+ dev_CreateTexture3D_override(void *self,
+                               const D3D11_TEXTURE3D_DESC *pDesc,
+diff --git a/src/virtio/neptune/npt_resource.h b/src/virtio/neptune/npt_resource.h
+index 449138c..14e5ab5 100644
+--- a/src/virtio/neptune/npt_resource.h
++++ b/src/virtio/neptune/npt_resource.h
+@@ -178,6 +178,12 @@ struct npt_d3d11_texture_desc {
+ /* The desc's mip count with MipLevels 0 resolved to the full chain. */
+ uint32_t npt_d3d11_texture_desc_mip_levels(const struct npt_d3d11_texture_desc *d);
+ 
++/* CreateTexture2D that waits for the host and returns its answer.  The app's
++ * own calls return S_OK before the host has seen them. */
++HRESULT npt_d3d11_create_texture2d_wait(void *device,
++                                        const D3D11_TEXTURE2D_DESC *desc,
++                                        ID3D11Texture2D **out);
++
+ /* Must be called before any Map(); otherwise dimensions are 0 and
+  * the cached bytes-per-pixel is 0. */
+ void npt_d3d11_texture_set_desc(struct npt_d3d11_texture *t,
+diff --git a/src/virtio/neptune/npt_shared_texture.c b/src/virtio/neptune/npt_shared_texture.c
+index a578772..e3d5177 100644
+--- a/src/virtio/neptune/npt_shared_texture.c
++++ b/src/virtio/neptune/npt_shared_texture.c
+@@ -17,6 +17,7 @@
+ #include "npt_device.h"
+ #include "npt_dispatch.h"
+ #include "npt_renderer.h"
++#include "npt_resource.h"
+ #include "npt_transport_defs.h"
+ 
+ #include "neptune-protocol/npt_protocol_client_id3d11device.h"
+@@ -122,8 +123,9 @@ npt_shared_texture_virgl_format(uint32_t dxgi_format)
+ void *
+ npt_shared_texture_create_exportable(void *device_wrapper,
+                                      uint32_t width, uint32_t height,
+-                                     uint32_t dxgi_format)
++                                     uint32_t dxgi_format, int32_t *hr)
+ {
++   *hr = NPT_E_INVALIDARG;
+    if (!device_wrapper || !width || !height)
+       return NULL;
+ 
+@@ -144,14 +146,10 @@ npt_shared_texture_create_exportable(void *device_wrapper,
+    d.MiscFlags        = D3D11_RESOURCE_MISC_SHARED |
+                         NPT_D3D11_MISC_LINEAR_EXPORT;
+ 
+-   const struct npt_id3d11device_client_vtbl *v =
+-      (const void *)((struct npt_com_base *)device_wrapper)->lpVtbl;
+-   ID3D11Texture2D *tex = NULL;
+-   HRESULT hr = v->CreateTexture2D(device_wrapper, &d, NULL, &tex);
+-   if (NPT_FAILED(hr) || !tex) {
++   ID3D11Texture2D *tex;
++   *hr = npt_d3d11_create_texture2d_wait(device_wrapper, &d, &tex);
++   if (NPT_FAILED(*hr))
+       npt_log("shared texture: exportable %ux%u fmt=%u create failed hr=0x%x",
+-              width, height, dxgi_format, hr);
+-      return NULL;
+-   }
++              width, height, dxgi_format, *hr);
+    return tex;
+ }
+diff --git a/src/virtio/neptune/npt_shared_texture.h b/src/virtio/neptune/npt_shared_texture.h
+index 862ffb5..7a1084b 100644
+--- a/src/virtio/neptune/npt_shared_texture.h
++++ b/src/virtio/neptune/npt_shared_texture.h
+@@ -84,10 +84,11 @@ uint32_t npt_shared_texture_virgl_format(uint32_t dxgi_format);
+  * vtbl (\p device_wrapper is an ID3D11Device* Neptune COM wrapper).
+  * \p dxgi_format should already be fixed up via
+  * npt_shared_texture_host_format.  Returns the ID3D11Texture2D*
+- * wrapper (caller owns one public reference) or NULL. */
++ * wrapper (caller owns one public reference) or NULL.  Waits for the host;
++ * *hr is its HRESULT. */
+ void *npt_shared_texture_create_exportable(void *device_wrapper,
+                                            uint32_t width, uint32_t height,
+-                                           uint32_t dxgi_format);
++                                           uint32_t dxgi_format, int32_t *hr);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/virtio/neptune/npt_swapchain.c b/src/virtio/neptune/npt_swapchain.c
+index 25ce30d..c986713 100644
+--- a/src/virtio/neptune/npt_swapchain.c
++++ b/src/virtio/neptune/npt_swapchain.c
+@@ -37,6 +37,7 @@
+ #include "npt_profile.h"
+ #include "npt_renderer.h"
+ #include "npt_ring.h"
++#include "npt_resource.h"
+ #include "npt_shared_texture.h"
+ #include "npt_swapchain_common.h"
+ 
+@@ -97,6 +98,10 @@ struct npt_guest_swapchain {
+    /* Pool rotation cursor; the pool itself lives in the common state. */
+    uint32_t next_image;
+ 
++   /* Why the host has no backbuffer or pool.  Presents return it, or the
++    * app would draw into a window that stays white. */
++   HRESULT lost;
++
+    /* Present conversion for backbuffer formats the pool cannot hold
+     * (gsc_pool_format): per pool image, a deferred-context command list
+     * that draws the backbuffer into it.  The held objects live and die
+@@ -289,37 +294,46 @@ gsc_teardown_wsi(struct npt_guest_swapchain *s, bool shutting_down)
+    s->next_image = 0;
+ }
+ 
+-/* First Present: build the exportable pool and hand its dmabufs to
+- * the WSI backend.  The window must exist by now (the app rendered a
+- * frame), which is why this is not done at creation time. */
+-static void
+-gsc_ensure_wsi(struct npt_guest_swapchain *s)
++/* The images X shows.  Made with the swapchain, not at the first Present, so
++ * the app learns from its own call that the host can't make them. */
++static HRESULT
++gsc_create_pool(struct npt_guest_swapchain *s)
+ {
+    struct npt_guest_swapchain_common *c = &s->base;
+ 
+    if (!npt_gsc_wsi_backend_available(c))
+-      return;
++      return NPT_S_OK;
+ 
+    const uint32_t fmt = gsc_pool_format(c->desc.Format);
+    for (uint32_t i = 0; i < NPT_SC_PRESENT_IMAGES; i++) {
++      int32_t hr;
+       void *tex = npt_shared_texture_create_exportable(
+-         s->device, c->desc.Width, c->desc.Height, fmt);
++         s->device, c->desc.Width, c->desc.Height, fmt, &hr);
+       if (!tex) {
+          npt_gsc_release_pool(c);
+-         c->wsi_failed = true;
+-         return;
++         return hr;
+       }
+       c->present_tex[i] = tex;
+       c->present_tex_id[i] = npt_com_self_id(tex);
+    }
++   return NPT_S_OK;
++}
++
++/* First Present: hand the pool's dmabufs to the WSI backend.  The window
++ * must exist by now (the app rendered a frame), which is why this is not
++ * done at creation time. */
++static void
++gsc_ensure_wsi(struct npt_guest_swapchain *s)
++{
++   struct npt_guest_swapchain_common *c = &s->base;
+ 
+    if (gsc_needs_convert(c->desc.Format) && !gsc_record_convert(s)) {
+       npt_gsc_release_pool(c);
+-      c->wsi_failed = true;
++      s->lost = NPT_E_FAIL;
+       return;
+    }
+ 
+-   if (!npt_gsc_wsi_bringup(c, fmt))
++   if (!npt_gsc_wsi_bringup(c, gsc_pool_format(c->desc.Format)))
+       gsc_release_convert(s, c->com->base.device);
+ }
+ 
+@@ -378,6 +392,11 @@ gsc_present_common(void *self, UINT SyncInterval, UINT Flags)
+    struct npt_guest_swapchain *s = gsc(self);
+    struct npt_guest_swapchain_common *c = &s->base;
+ 
++   if (NPT_FAILED(s->lost)) {
++      if (!(Flags & NPT_DXGI_PRESENT_TEST))
++         npt_gsc_frame_latency_release(c);
++      return s->lost;
++   }
+    if (Flags & NPT_DXGI_PRESENT_TEST)
+       return (c->wsi_failed || c->occluded_streak >= NPT_SC_OCCLUDED_STREAK)
+                 ? NPT_DXGI_STATUS_OCCLUDED : NPT_S_OK;
+@@ -390,8 +409,13 @@ gsc_present_common(void *self, UINT SyncInterval, UINT Flags)
+ 
+    mtx_lock(&c->present_mutex);
+ 
+-   if (!c->wsi_initialized && !c->wsi_failed)
++   if (!c->wsi_initialized && !c->wsi_failed && NPT_SUCCEEDED(s->lost))
+       gsc_ensure_wsi(s);
++   if (NPT_FAILED(s->lost)) {
++      mtx_unlock(&c->present_mutex);
++      npt_gsc_frame_latency_release(c);
++      return s->lost;
++   }
+    if (c->wsi_failed) {
+       c->present_count++;
+       const uint64_t deadline = npt_gsc_pace(c, SyncInterval);
+@@ -555,14 +579,12 @@ gsc_create_backbuffer(struct npt_guest_swapchain *s)
+    if (c->desc.BufferUsage & NPT_DXGI_USAGE_UNORDERED_ACCESS)
+       d.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+ 
+-   const struct npt_id3d11device_client_vtbl *v =
+-      (const void *)((struct npt_com_base *)s->device)->lpVtbl;
+-   ID3D11Texture2D *tex = NULL;
+-   HRESULT hr = v->CreateTexture2D(s->device, &d, NULL, &tex);
+-   if (NPT_FAILED(hr) || !tex) {
++   ID3D11Texture2D *tex;
++   HRESULT hr = npt_d3d11_create_texture2d_wait(s->device, &d, &tex);
++   if (NPT_FAILED(hr)) {
+       npt_log("guest swapchain: backbuffer %ux%u fmt=%u failed hr=0x%x",
+               d.Width, d.Height, d.Format, hr);
+-      return NPT_FAILED(hr) ? hr : NPT_E_FAIL;
++      return hr;
+    }
+    s->backbuffer = tex;
+    s->backbuffer_id = npt_com_self_id(tex);
+@@ -571,14 +593,13 @@ gsc_create_backbuffer(struct npt_guest_swapchain *s)
+       d.SampleDesc.Count = 1;
+       d.SampleDesc.Quality = 0;
+       d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+-      tex = NULL;
+-      hr = v->CreateTexture2D(s->device, &d, NULL, &tex);
+-      if (NPT_FAILED(hr) || !tex) {
++      hr = npt_d3d11_create_texture2d_wait(s->device, &d, &tex);
++      if (NPT_FAILED(hr)) {
+          npt_log("guest swapchain: resolve target %ux%u fmt=%u failed "
+                  "hr=0x%x", d.Width, d.Height, d.Format, hr);
+          npt_gsc_release_held(c->com->base.device, &s->backbuffer,
+                               &s->backbuffer_id);
+-         return NPT_FAILED(hr) ? hr : NPT_E_FAIL;
++         return hr;
+       }
+       s->resolved = tex;
+       s->resolved_id = npt_com_self_id(tex);
+@@ -586,6 +607,15 @@ gsc_create_backbuffer(struct npt_guest_swapchain *s)
+    return NPT_S_OK;
+ }
+ 
++static HRESULT
++gsc_create_images(struct npt_guest_swapchain *s)
++{
++   s->lost = gsc_create_backbuffer(s);
++   if (NPT_SUCCEEDED(s->lost))
++      s->lost = gsc_create_pool(s);
++   return s->lost;
++}
++
+ static HRESULT
+ gsc_resize_common(void *self, UINT BufferCount, UINT Width, UINT Height,
+                   DXGI_FORMAT NewFormat, UINT SwapChainFlags)
+@@ -597,8 +627,7 @@ gsc_resize_common(void *self, UINT BufferCount, UINT Width, UINT Height,
+ 
+    mtx_lock(&c->present_mutex);
+ 
+-   /* Old pool (and its X pixmaps) die here; the new pool is built
+-    * lazily on the next Present. */
++   /* Old pool (and its X pixmaps) die here. */
+    gsc_teardown_wsi(s, false);
+ 
+    if (BufferCount)
+@@ -619,7 +648,7 @@ gsc_resize_common(void *self, UINT BufferCount, UINT Width, UINT Height,
+     * lenient (refcounting keeps a straggler alive) but recreate. */
+    npt_gsc_release_held(dev, &s->resolved, &s->resolved_id);
+    npt_gsc_release_held(dev, &s->backbuffer, &s->backbuffer_id);
+-   HRESULT hr = gsc_create_backbuffer(s);
++   HRESULT hr = gsc_create_images(s);
+ 
+    mtx_unlock(&c->present_mutex);
+    return hr;
+@@ -1202,7 +1231,7 @@ npt_guest_swapchain_create(void *device_unknown,
+ 
+    gsc_setup_fence(s);
+ 
+-   HRESULT hr = gsc_create_backbuffer(s);
++   HRESULT hr = gsc_create_images(s);
+    if (NPT_FAILED(hr)) {
+       npt_com_default_release(com);
+       return hr;

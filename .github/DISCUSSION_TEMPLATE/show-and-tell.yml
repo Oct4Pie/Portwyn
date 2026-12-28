@@ -1,0 +1,14 @@
+body:
+  - type: input
+    id: game
+    attributes:
+      label: Game
+    validations:
+      required: true
+  - type: textarea
+    id: story
+    attributes:
+      label: How it runs
+      description: Your Mac, the settings you use, and a screenshot if you like.
+    validations:
+      required: true

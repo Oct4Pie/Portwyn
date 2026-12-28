@@ -1,0 +1,528 @@
+//! Host inventory and independent Settings resource limits.
+
+use anyhow::Result;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostResources {
+    pub cores: usize,
+    pub memory_mib: u64,
+    /// Metal's `recommendedMaxWorkingSetSize`: the most GPU memory macOS
+    /// suggests one app keep resident. A cap for graphics memory only.
+    pub gpu_working_set_mib: u64,
+    /// Size of the Mac drive that holds Portwyn's data, in GiB (0 if unknown).
+    pub drive_gib: u32,
+    /// Native pixel size of the main display.
+    pub display_pixels: Option<(u16, u16)>,
+}
+
+/// Explicit graphics memory sizes offered in Settings, in MiB.
+const GRAPHICS_MEMORY_PRESETS: [u32; 16] = [
+    512, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12_288, 16_384, 24_576, 32_768, 49_152, 65_536,
+    98_304, 131_072,
+];
+/// Automatic sizing gives games at least this much when it fits.
+pub(crate) const MIN_AUTOMATIC_GRAPHICS_MIB: u64 = 1024;
+/// The most an 8 GB Mac offers. The renderer's shared limit there is 2 GB,
+/// and the desktop and a game's own device take up to 700 MB of it.
+const SMALL_MAC_GRAPHICS_MIB: u64 = 1024;
+
+/// Base Apple chips have 8 (4 fast + 4 efficiency) or 10 (4 + 6) cores; Pro
+/// and Max chips have more.
+const BASE_CHIP_MAX_CORES: usize = 10;
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn main_display_native_pixels() -> Option<(u16, u16)> {
+    use objc2_core_foundation::{CFBoolean, CFDictionary};
+    use objc2_core_graphics::{
+        CGDisplayCopyAllDisplayModes, CGDisplayMode, CGMainDisplayID,
+        kCGDisplayShowDuplicateLowResolutionModes,
+    };
+    const NATIVE_FLAG: u32 = 0x0200_0000;
+    let key = unsafe { kCGDisplayShowDuplicateLowResolutionModes };
+    let options = CFDictionary::from_slices(&[key], &[CFBoolean::new(true)]);
+    let modes =
+        unsafe { CGDisplayCopyAllDisplayModes(CGMainDisplayID(), Some(options.as_opaque())) }?;
+    let modes = unsafe { modes.cast_unchecked::<CGDisplayMode>() };
+    let mut native = None;
+    let mut largest_unscaled: Option<(usize, usize)> = None;
+    for mode in modes {
+        let size = (
+            CGDisplayMode::pixel_width(Some(&mode)),
+            CGDisplayMode::pixel_height(Some(&mode)),
+        );
+        if CGDisplayMode::io_flags(Some(&mode)) & NATIVE_FLAG != 0 {
+            native = Some(size);
+            break;
+        }
+        if CGDisplayMode::width(Some(&mode)) == size.0
+            && largest_unscaled.is_none_or(|(w, h)| size.0 * size.1 > w * h)
+        {
+            largest_unscaled = Some(size);
+        }
+    }
+    let (width, height) = native.or(largest_unscaled)?;
+    Some((u16::try_from(width).ok()?, u16::try_from(height).ok()?))
+}
+
+impl HostResources {
+    /// Physical inventory, never current free RAM or a performance recommendation.
+    /// Inventory failures are errors; no guessed host capacity is substituted.
+    #[cfg(all(target_os = "macos", not(test)))]
+    pub fn detect() -> Result<Self> {
+        let info = objc2_foundation::NSProcessInfo::processInfo();
+        let memory_mib = info.physicalMemory() / (1024 * 1024);
+        // A Mac without a Metal device can't run Portwyn's graphics at all;
+        // two thirds of RAM (Metal's figure on base Macs) only caps a choice.
+        let gpu_working_set_mib =
+            objc2_metal::MTLCreateSystemDefaultDevice().map_or(memory_mib * 2 / 3, |device| {
+                use objc2_metal::MTLDevice;
+                device.recommendedMaxWorkingSetSize() / (1024 * 1024)
+            });
+        let host = Self {
+            cores: info.processorCount(),
+            memory_mib,
+            gpu_working_set_mib,
+            drive_gib: home_drive_gib(),
+            display_pixels: main_display_native_pixels(),
+        };
+        anyhow::ensure!(
+            host.cores > 0 && host.memory_mib > 0,
+            "Portwyn couldn’t read this Mac’s CPU and memory."
+        );
+        Ok(host)
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(test)))]
+    pub fn detect() -> Result<Self> {
+        use anyhow::Context;
+        let memory = std::fs::read_to_string("/proc/meminfo")?;
+        let kib = memory
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("MemTotal:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .context("Could not read host physical memory")?;
+        Ok(Self {
+            cores: std::thread::available_parallelism()?.get(),
+            memory_mib: kib / 1024,
+            gpu_working_set_mib: kib / 1024 * 2 / 3,
+            drive_gib: home_drive_gib(),
+            display_pixels: None,
+        })
+    }
+
+    /// Unit tests see one fixed Mac, not the machine running them, so a small
+    /// CI runner and a large workstation check the same choices.
+    #[cfg(test)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "same signature as the real inventory"
+    )]
+    pub fn detect() -> Result<Self> {
+        Ok(Self {
+            cores: 16,
+            memory_mib: 65_536,
+            gpu_working_set_mib: 49_152,
+            drive_gib: 1024,
+            display_pixels: None,
+        })
+    }
+
+    /// First-launch game resolution. Base chips render 1280×720 at their
+    /// frame rates; Pro and Max chips have the GPU for 1920×1080.
+    pub fn default_resolution(self) -> (u16, u16) {
+        if self.cores <= BASE_CHIP_MAX_CORES {
+            (1280, 720)
+        } else {
+            (1920, 1080)
+        }
+    }
+
+    /// First-launch Linux disk size: 128 GiB, but at most three quarters of
+    /// the Mac's drive, and normally the Mac's free space less 20 GB. The
+    /// virtual capacity can exceed physical free space at the 32 GiB minimum
+    /// (or the drive). The disk is sparse: only what games write takes Mac
+    /// space, and Settings can make it bigger later. An unknown drive keeps
+    /// the minimum; unknown free space keeps the drive-based size.
+    pub fn default_disk_gib(self, free_bytes: Option<u64>) -> u32 {
+        const PREFERRED_GIB: u32 = 128;
+        const FREE_MARGIN_BYTES: u64 = 20_000_000_000;
+        if self.drive_gib == 0 {
+            return portwyn_core::DEFAULT_DISK_GIB;
+        }
+        let fits = free_bytes.map_or(u32::MAX, |free| {
+            u32::try_from(free.saturating_sub(FREE_MARGIN_BYTES) >> 30).unwrap_or(u32::MAX)
+        });
+        PREFERRED_GIB
+            .min(self.drive_gib / 4 * 3)
+            .min(fits)
+            .max(portwyn_core::MIN_DISK_GIB)
+            .min(self.drive_gib)
+    }
+
+    /// Leave two cores to macOS (one guest core on hosts with <=2 cores).
+    /// The preferences/VMM contract currently supports at most 64 vCPUs.
+    pub fn max_cpus(self) -> u32 {
+        u32::try_from(self.cores.saturating_sub(2).clamp(1, 64)).expect("at most 64 cores")
+    }
+
+    /// Leave max(4 GiB, ceil(25% physical RAM)) to macOS. Round down to
+    /// whole MiB; don't raise the limit to make an unchanged default fit.
+    /// `MAX_GUEST_MEMORY_MIB` caps it on Macs with more than 73 GB.
+    pub fn max_memory_mib(self) -> u32 {
+        let reserved = 4096.max(self.memory_mib.div_ceil(4));
+        u32::try_from(self.memory_mib.saturating_sub(reserved))
+            .unwrap_or(u32::MAX)
+            .min(portwyn_core::MAX_GUEST_MEMORY_MIB)
+    }
+
+    /// First-launch vCPUs: the limit above, capped at 8. Apple's core tiers
+    /// differ by generation (M5 Pro/Max have no efficiency tier), so count
+    /// all cores rather than one performance level. Base chips (M1-M5, at
+    /// most 10 cores) have four fast cores, which macOS and the renderer
+    /// need too, so they get 4.
+    pub fn default_cpus(self) -> u8 {
+        let cap = if self.cores <= BASE_CHIP_MAX_CORES {
+            4
+        } else {
+            8
+        };
+        u8::try_from(self.max_cpus().min(cap)).expect("at most 8")
+    }
+
+    /// First-launch memory: half of physical RAM in whole GiB, kept within
+    /// 8-16 GiB and never above the limit above. Linux RAM and graphics
+    /// memory share the Mac's unified memory, so it also leaves the macOS
+    /// reserve and 2 GiB of graphics memory: 3.5 GiB on an 8 GB Mac, where
+    /// 4 GiB of Linux plus a game's 2.7 GiB of graphics memory swapped.
+    pub fn default_memory_mib(self) -> u32 {
+        let half = u32::try_from(self.memory_mib / 2 / 1024 * 1024).unwrap_or(u32::MAX);
+        let shared = self
+            .memory_mib
+            .saturating_sub(self.macos_reserve_mib())
+            .saturating_sub(2048)
+            / 512
+            * 512;
+        half.clamp(8192, 16_384)
+            .min(u32::try_from(shared).unwrap_or(u32::MAX))
+            .min(self.max_memory_mib())
+            .max(1024)
+    }
+
+    /// What automatic sizing leaves to macOS and other apps: max(2.5 GiB,
+    /// 25% of RAM).
+    pub fn macos_reserve_mib(self) -> u64 {
+        2560.max(self.memory_mib.div_ceil(4))
+    }
+
+    /// The least any choice leaves to macOS: max(2 GiB, 12.5% of RAM). The
+    /// VMM's graphics quota uses the same rule (`gpu_budget::Limits`).
+    pub fn minimum_macos_mib(self) -> u64 {
+        2048.max(self.memory_mib.div_ceil(8))
+    }
+
+    /// The largest graphics memory that fits beside `guest_mib` of Linux
+    /// RAM, in 256 MiB steps and within Metal's working set. It can be below
+    /// the smallest choice when Linux RAM is set too high.
+    pub fn graphics_memory_limit_mib(self, guest_mib: u32) -> u32 {
+        let most = if self.memory_mib <= 8192 {
+            SMALL_MAC_GRAPHICS_MIB
+        } else {
+            self.gpu_working_set_mib
+        };
+        let limit = self
+            .memory_mib
+            .saturating_sub(self.minimum_macos_mib())
+            .saturating_sub(u64::from(guest_mib))
+            .min(self.gpu_working_set_mib)
+            .min(most)
+            / 256
+            * 256;
+        u32::try_from(limit)
+            .unwrap_or(u32::MAX)
+            .min(portwyn_core::MAX_GRAPHICS_MEMORY_MIB)
+    }
+
+    /// Automatic graphics memory: what the macOS reserve and Linux RAM leave,
+    /// at least 1 GiB when that fits.
+    pub fn automatic_graphics_memory_mib(self, guest_mib: u32) -> u32 {
+        let left = self
+            .memory_mib
+            .saturating_sub(self.macos_reserve_mib())
+            .saturating_sub(u64::from(guest_mib))
+            / 256
+            * 256;
+        let automatic = u32::try_from(left.max(MIN_AUTOMATIC_GRAPHICS_MIB)).unwrap_or(u32::MAX);
+        automatic.min(self.graphics_memory_limit_mib(guest_mib))
+    }
+
+    /// The graphics memory a boot uses for a saved choice (0 = Automatic).
+    pub fn effective_graphics_memory_mib(self, guest_mib: u32, saved: u32) -> u32 {
+        if saved == portwyn_core::AUTOMATIC_GRAPHICS_MEMORY {
+            self.automatic_graphics_memory_mib(guest_mib)
+        } else {
+            saved
+        }
+    }
+
+    /// Whether Linux RAM and graphics memory together leave macOS its
+    /// minimum.
+    pub fn memory_pair_fits(self, guest_mib: u32, saved_graphics: u32) -> bool {
+        let graphics = self.effective_graphics_memory_mib(guest_mib, saved_graphics);
+        graphics >= portwyn_core::MIN_GRAPHICS_MEMORY_MIB
+            && graphics <= self.graphics_memory_limit_mib(guest_mib)
+    }
+
+    /// Explicit sizes that fit beside `guest_mib`; a saved size is included
+    /// by `choices` even when it no longer fits.
+    pub fn graphics_memory_presets(self, guest_mib: u32) -> Vec<u32> {
+        let limit = self.graphics_memory_limit_mib(guest_mib);
+        GRAPHICS_MEMORY_PRESETS
+            .iter()
+            .copied()
+            .filter(|size| *size <= limit)
+            .collect()
+    }
+}
+
+/// The drive holding the home folder (Portwyn's data lives under it).
+#[cfg(not(test))]
+fn home_drive_gib() -> u32 {
+    let home = std::env::var_os("HOME").map_or_else(|| std::path::PathBuf::from("/"), Into::into);
+    crate::storage_capacity::largest_disk_gib(&home).unwrap_or(0)
+}
+
+/// Free space on the drive holding the home folder; `None` in tests and
+/// when it can't be read.
+pub(crate) fn home_drive_free_bytes() -> Option<u64> {
+    if cfg!(test) {
+        return None;
+    }
+    let home = std::env::var_os("HOME").map_or_else(|| std::path::PathBuf::from("/"), Into::into);
+    crate::storage_capacity::available_bytes(&home).ok()
+}
+
+/// Include any valid saved value exactly, even a nonstandard memory size.
+/// Invalid saved values get their own selected warning row, never a default.
+pub(crate) fn choices(
+    mut values: Vec<u32>,
+    saved: u32,
+    invalid: Option<&str>,
+) -> (Vec<String>, Vec<u32>, usize) {
+    if invalid.is_none() && !values.contains(&saved) {
+        values.push(saved);
+        values.sort_unstable();
+    }
+    let mut labels: Vec<_> = values.iter().map(ToString::to_string).collect();
+    let selected = if let Some(raw) = invalid {
+        labels.push(format!("Saved: {raw} — choose a valid value"));
+        values.len()
+    } else {
+        values
+            .iter()
+            .position(|value| *value == saved)
+            .expect("saved choice included")
+    };
+    (labels, values, selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_reserve_host_headroom_and_respect_schema_limits() {
+        for (cores, memory_mib, max_cpus, max_memory) in [
+            (1, 4096, 1, 0),
+            (2, 8192, 1, 4096),
+            (4, 8192, 2, 4096),
+            (8, 16384, 6, 12288),
+            (16, 65536, 14, 49152),
+            (100, 65537, 64, 49152),
+            (16, 98304, 14, 56320),
+            (16, 131_072, 14, 56320),
+            (24, 196_608, 22, 56320),
+            (32, 524_288, 30, 56320),
+        ] {
+            let host = HostResources {
+                cores,
+                memory_mib,
+                gpu_working_set_mib: memory_mib * 2 / 3,
+                drive_gib: 1024,
+                display_pixels: None,
+            };
+            assert_eq!(host.max_cpus(), max_cpus);
+            assert_eq!(host.max_memory_mib(), max_memory);
+            assert!(u64::from(max_memory) <= memory_mib);
+        }
+    }
+
+    #[test]
+    fn resolution_and_disk_defaults_follow_the_chip_and_drive() {
+        let mac = |cores, drive_gib| HostResources {
+            cores,
+            memory_mib: 16_384,
+            gpu_working_set_mib: 10_922,
+            drive_gib,
+            display_pixels: None,
+        };
+        assert_eq!(mac(8, 256).default_resolution(), (1280, 720));
+        assert_eq!(mac(10, 512).default_resolution(), (1280, 720));
+        assert_eq!(mac(12, 512).default_resolution(), (1920, 1080));
+        assert_eq!(mac(16, 1024).default_resolution(), (1920, 1080));
+        assert_eq!(mac(8, 0).default_disk_gib(None), 32);
+        // A 256 GB Mac reports about 228 GiB.
+        assert_eq!(mac(8, 228).default_disk_gib(None), 128);
+        assert_eq!(mac(8, 460).default_disk_gib(None), 128);
+        assert_eq!(mac(12, 926).default_disk_gib(None), 128);
+        assert_eq!(mac(16, 1862).default_disk_gib(None), 128);
+        assert_eq!(mac(8, 120).default_disk_gib(None), 90);
+        assert_eq!(mac(8, 40).default_disk_gib(None), 32);
+        assert_eq!(mac(8, 20).default_disk_gib(None), 20);
+    }
+
+    #[test]
+    fn disk_default_follows_free_space_less_a_margin() {
+        const GB: u64 = 1_000_000_000;
+        let mac = |drive_gib| HostResources {
+            cores: 8,
+            memory_mib: 8192,
+            gpu_working_set_mib: 5461,
+            drive_gib,
+            display_pixels: None,
+        };
+        // 256 GB Mac with 80 GB free: 60 GB is 55 GiB.
+        assert_eq!(mac(228).default_disk_gib(Some(80 * GB)), 55);
+        // Lots free keeps today's size; little free never goes below 32 GiB.
+        assert_eq!(mac(228).default_disk_gib(Some(200 * GB)), 128);
+        assert_eq!(mac(926).default_disk_gib(Some(900 * GB)), 128);
+        assert_eq!(mac(228).default_disk_gib(Some(30 * GB)), 32);
+        assert_eq!(mac(228).default_disk_gib(Some(0)), 32);
+        assert_eq!(mac(20).default_disk_gib(Some(0)), 20);
+        assert_eq!(mac(0).default_disk_gib(Some(500 * GB)), 32);
+    }
+
+    #[test]
+    fn first_launch_defaults_scale_with_the_mac_within_its_limits() {
+        // 8 GB M1 Air, 16 GB M2, 24 GB M3, 16 GB M4/M5, 36 GB M3 Pro,
+        // 128 GB M5 Max.
+        for (cores, memory_mib, cpus, memory) in [
+            (8, 8192, 4, 3584),
+            (8, 16_384, 4, 8192),
+            (8, 24_576, 4, 12_288),
+            (10, 16_384, 4, 8192),
+            (12, 36_864, 8, 16_384),
+            (18, 131_072, 8, 16_384),
+        ] {
+            let host = HostResources {
+                cores,
+                memory_mib,
+                gpu_working_set_mib: memory_mib * 2 / 3,
+                drive_gib: 1024,
+                display_pixels: None,
+            };
+            assert_eq!(
+                (host.default_cpus(), host.default_memory_mib()),
+                (cpus, memory)
+            );
+            assert!(u32::from(host.default_cpus()) <= host.max_cpus());
+            assert!(host.default_memory_mib() <= host.max_memory_mib());
+        }
+    }
+
+    /// Physical RAM, Metal working set as macOS reports it -> default Linux
+    /// RAM, automatic graphics memory, largest graphics choice.
+    const BUDGETS: [(u64, u64, u32, u32, u32); 7] = [
+        (8192, 5461, 3584, 1024, 1024),
+        (16_384, 10_922, 8192, 4096, 6144),
+        (24_576, 16_384, 12_288, 6144, 9216),
+        (32_768, 21_845, 16_384, 8192, 12_288),
+        (36_864, 24_576, 16_384, 11_264, 15_872),
+        (65_536, 49_152, 16_384, 32_768, 40_960),
+        (131_072, 110_100, 16_384, 81_920, 98_304),
+    ];
+
+    #[test]
+    fn linux_ram_and_graphics_memory_share_one_budget() {
+        for (memory_mib, gpu_working_set_mib, guest, automatic, limit) in BUDGETS {
+            let host = HostResources {
+                cores: 8,
+                memory_mib,
+                gpu_working_set_mib,
+                drive_gib: 1024,
+                display_pixels: None,
+            };
+            assert_eq!(host.default_memory_mib(), guest, "{memory_mib}");
+            let auto = host.automatic_graphics_memory_mib(guest);
+            assert_eq!(auto.min(limit), auto);
+            assert_eq!(
+                (auto, host.graphics_memory_limit_mib(guest)),
+                (
+                    automatic.min(u32::try_from(gpu_working_set_mib / 256 * 256).unwrap()),
+                    limit
+                ),
+                "{memory_mib}"
+            );
+            assert!(host.memory_pair_fits(guest, 0));
+            // Automatic plus Linux RAM never cuts into the macOS reserve.
+            assert!(u64::from(guest) + u64::from(auto) + host.macos_reserve_mib() <= memory_mib);
+            // Every choice offered leaves macOS its minimum.
+            for size in host.graphics_memory_presets(guest) {
+                assert!(host.memory_pair_fits(guest, size));
+                assert!(
+                    u64::from(guest) + u64::from(size) + host.minimum_macos_mib() <= memory_mib
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_largest_linux_ram_still_leaves_graphics_memory_and_too_much_does_not_fit() {
+        for (memory_mib, gpu_working_set_mib, ..) in BUDGETS {
+            let host = HostResources {
+                cores: 8,
+                memory_mib,
+                gpu_working_set_mib,
+                drive_gib: 1024,
+                display_pixels: None,
+            };
+            let largest = host.max_memory_mib();
+            assert!(host.memory_pair_fits(largest, 0), "{memory_mib}");
+            assert!(host.graphics_memory_limit_mib(largest) >= 1024);
+            let too_much = host.graphics_memory_limit_mib(largest) + 256;
+            assert!(!host.memory_pair_fits(largest, too_much));
+        }
+        // An older 4 GiB Linux setting also gets the conservative default.
+        let air = HostResources {
+            cores: 8,
+            memory_mib: 8192,
+            gpu_working_set_mib: 5461,
+            drive_gib: 1024,
+            display_pixels: None,
+        };
+        assert_eq!(air.automatic_graphics_memory_mib(4096), 1024);
+        assert_eq!(air.effective_graphics_memory_mib(4096, 1024), 1024);
+    }
+
+    #[test]
+    fn an_8_gb_mac_offers_no_more_than_the_renderer_can_give() {
+        let mac = |memory_mib| HostResources {
+            cores: 8,
+            memory_mib,
+            gpu_working_set_mib: memory_mib * 2 / 3,
+            drive_gib: 1024,
+            display_pixels: None,
+        };
+        for guest in [2048, 3584, 4096] {
+            assert_eq!(mac(8192).graphics_memory_presets(guest), [512, 1024]);
+            // 2 GB saved by an earlier version starts with 1 GB.
+            assert!(!mac(8192).memory_pair_fits(guest, 2048));
+            assert_eq!(mac(8192).graphics_memory_limit_mib(guest), 1024);
+        }
+        assert!(mac(16_384).memory_pair_fits(8192, 2048));
+    }
+}

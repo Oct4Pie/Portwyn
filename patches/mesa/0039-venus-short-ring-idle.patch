@@ -1,0 +1,48 @@
+Subject: [PATCH] venus: test shorter paired ring idle and notify intervals
+
+Base: Mesa 26.2.4 (7b5c29eef7a7), after Portwyn 0037.
+Local experiment only. A frame-limited game can leave the host polling
+for a millisecond after each burst. Test 100 us with VN_PERF=short_ring_idle.
+Keep the renderer's timeout and the guest's notification suppression
+interval identical. Changing just the renderer can lose a wakeup.
+
+Mesa !15291 discussed this tradeoff. Current Venus uses 1 ms and
+virglrenderer !1610 handles spurious wakes without changing the timeout.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/15291
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1610
+
+Generated-by: LLM
+
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -59,6 +59,7 @@
+    { "no_timeline_sync", VN_PERF_NO_TIMELINE_SYNC },
+    { "no_deferred_descriptors", VN_PERF_NO_DEFERRED_DESCRIPTORS },
+    { "merge_descriptor_copies", VN_PERF_MERGE_DESCRIPTOR_COPIES },
++   { "short_ring_idle", VN_PERF_SHORT_RING_IDLE },
+    { NULL, 0 },
+    /* clang-format on */
+ };
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -149,4 +149,5 @@
+    VN_PERF_NO_TIMELINE_SYNC = 1ull << 15,
+    VN_PERF_NO_DEFERRED_DESCRIPTORS = 1ull << 16,
+    VN_PERF_MERGE_DESCRIPTOR_COPIES = 1ull << 17,
++   VN_PERF_SHORT_RING_IDLE = 1ull << 18,
+ };
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -19,7 +19,8 @@
+ #include "vn_instance.h"
+ #include "vn_renderer.h"
+ 
+-#define VN_RING_IDLE_TIMEOUT_NS (1ull * 1000 * 1000)
++#define VN_RING_IDLE_TIMEOUT_NS \
++   (VN_PERF(SHORT_RING_IDLE) ? 100000ull : 1000000ull)
+ 
+ /* for better recycle of the vn_ring_submit batch */
+ #define VN_MIN_SHMEM_COUNT (2)

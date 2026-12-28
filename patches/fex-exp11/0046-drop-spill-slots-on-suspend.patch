@@ -1,0 +1,41 @@
+Subject: Drop a block's spill slots when leaving it for a suspend or a single step
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0045
+Upstream: no report or fix found
+
+32-bit only. The host stack pointer kept the block's spill slots each time.
+Also keeps the return location across nested system calls.
+
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 4c6f471..5c482e0 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -469,6 +469,7 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
+   // Adjust context to return to the dispatcher, reloading SRA from thread state
+   const auto& Config = SignalDelegator->GetConfig();
+   Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
++  Context->Sp = GetTLS().ThreadState()->CurrentFrame->ReturningStackLocation; // Drop the block's spill slots
+   Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
+   return true;
+ }
+@@ -598,10 +599,12 @@ public:
+     CONTEXT* EntryContext = TLS.EntryContext();
+     // User callbacks leave through a syscall, so their calls never return
+     const auto CallRetSp = Frame->State.callret_sp;
++    const auto ReturningStackLocation = Frame->ReturningStackLocation;
+     // Call the syscall handler with unwind information pointing to Simulate as its caller
+     SEHFrameTrampoline1Args(reinterpret_cast<void*>(Frame), reinterpret_cast<void*>(&HandleSyscallImpl), EntryContext->Sp, EntryContext->Pc);
+     TLS.EntryContext() = EntryContext;
+     Frame->State.callret_sp = CallRetSp;
++    Frame->ReturningStackLocation = ReturningStackLocation;
+   }
+ 
+   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
+@@ -997,6 +1000,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+           // Adjust context to return to the dispatcher, reloading SRA from thread state
+           const auto& Config = SignalDelegator->GetConfig();
+           Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
++          Context->Sp = Thread->CurrentFrame->ReturningStackLocation; // Drop the block's spill slots
+           Context->X1 = 1; // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+         } else {
+           LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);

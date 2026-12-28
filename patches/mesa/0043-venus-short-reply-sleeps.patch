@@ -1,0 +1,63 @@
+Subject: venus: look for replies more often in the first millisecond
+
+After its yields, vn_relax slept 160us at a time plus up to 50us of timer
+slack, so a reply that missed the yields waited much longer. Sleep 10, 20 and
+40us for the first 40 sleeps, with 1us of slack. Longer waits are unchanged.
+
+Base: Mesa 26.2.4 7b5c29eef7a7508d368153b5cc187ac9f73e5f7b after 0042.
+Upstream: Mesa main still uses 160us.
+
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+index d48cb8b5029d..f6196b4d2c2f 100644
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -11,6 +11,7 @@
+ #include "vn_common.h"
+ 
+ #include <stdarg.h>
++#include <sys/prctl.h>
+ 
+ #include "util/log.h"
+ #include "util/os_misc.h"
+@@ -244,6 +245,31 @@ vn_relax_init(struct vn_instance *instance, enum vn_relax_reason reason)
+    };
+ }
+ 
++/* Most replies come within a millisecond. Look often during the first one, and
++ * don't let the timer slack of 50us stretch these sleeps.
++ */
++static bool
++vn_relax_short_sleep(uint32_t count)
++{
++   static const struct {
++      uint32_t count, us;
++   } steps[] = { { 16, 10 }, { 32, 20 }, { 40, 40 } };
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(steps); i++) {
++      if (count < steps[i].count) {
++         const int slack = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
++         const bool set = slack > 1000;
++         if (set)
++            prctl(PR_SET_TIMERSLACK, 1000, 0, 0, 0);
++         os_time_sleep(steps[i].us);
++         if (set)
++            prctl(PR_SET_TIMERSLACK, slack, 0, 0, 0);
++         return true;
++      }
++   }
++   return false;
++}
++
+ void
+ vn_relax(struct vn_relax_state *state)
+ {
+@@ -290,6 +316,9 @@ vn_relax(struct vn_relax_state *state)
+       }
+    }
+ 
++   if (vn_relax_short_sleep(*iter - (1 << busy_wait_order)))
++      return;
++
+    const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
+    os_time_sleep(base_sleep_us << shift);
+ }

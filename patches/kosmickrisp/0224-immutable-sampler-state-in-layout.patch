@@ -1,0 +1,161 @@
+From: Portwyn contributors
+Subject: [PATCH] kk: Copy immutable sampler state into the set layout
+
+Pipeline futures (0149) and MSC variant upgrades compile after
+vkCreate*Pipelines returns. The recipe keeps a reference on each set
+layout, but the layout only points at the application's VkSampler objects,
+and those point at its VkSamplerYcbcrConversion. An application may destroy
+the pipeline, layout and samplers while the compile is still queued; the
+compile then read freed samplers in the MSC admission check and in
+nir_vk_lower_ycbcr_tex (live: d3ddriverquery64.exe during Steam startup,
+SIGSEGV in the render worker).
+
+The layout now keeps a copy of the sampler state shader compilation reads
+(border, filter flags, YCbCr conversion state). The YCbCr lookup and both
+MSC immutable sampler checks use the copy. Descriptor writes still use the
+sampler pointers on the calling thread.
+
+Shader output is unchanged for live samplers.
+Apply after 0223.
+
+Base: Mesa f5cb8ee032ad.
+Upstream: Mesa main cad5ef5553b8 (2026-12-13) still stores only sampler
+pointers in kk_descriptor_set_layout; upstream compiles synchronously, so
+it has no such lifetime gap. No open kk MR. RADV fixed the same spec rule
+for update templates by copying sampler state:
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44559
+---
+
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+index 0d0c4f2..335b160 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+@@ -151,6 +151,8 @@ kk_CreateDescriptorSetLayout(VkDevice device,
+                       num_bindings);
+    VK_MULTIALLOC_DECL(&ma, struct kk_sampler *, samplers,
+                       immutable_sampler_count);
++   VK_MULTIALLOC_DECL(&ma, struct kk_immutable_sampler_info, sampler_infos,
++                      immutable_sampler_count);
+ 
+    if (!vk_descriptor_set_layout_multizalloc(&dev->vk, &ma, pCreateInfo))
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -235,10 +237,19 @@ kk_CreateDescriptorSetLayout(VkDevice device,
+ 
+       if (binding_has_immutable_samplers(binding)) {
+          layout->binding[b].immutable_samplers = samplers;
++         layout->binding[b].immutable_sampler_infos = sampler_infos;
+          samplers += binding->descriptorCount;
++         sampler_infos += binding->descriptorCount;
+          for (uint32_t i = 0; i < binding->descriptorCount; i++) {
+             VK_FROM_HANDLE(kk_sampler, sampler, binding->pImmutableSamplers[i]);
+             layout->binding[b].immutable_samplers[i] = sampler;
++            struct kk_immutable_sampler_info *info =
++               &layout->binding[b].immutable_sampler_infos[i];
++            info->has_border = sampler->has_border;
++            info->filter_flags = sampler->filter_flags;
++            info->has_ycbcr = sampler->vk.ycbcr_conversion != NULL;
++            if (info->has_ycbcr)
++               info->ycbcr = sampler->vk.ycbcr_conversion->state;
+             const uint8_t sampler_plane_count =
+                sampler->vk.ycbcr_conversion
+                   ? vk_format_get_plane_count(
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.h b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.h
+index 9440f83..9d1f898 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.h
+@@ -12,6 +12,7 @@
+ 
+ #include "vk_descriptor_set_layout.h"
+ #include "vk_object.h"
++#include "vk_ycbcr_conversion.h"
+ 
+ #include "util/bitset.h"
+ 
+@@ -20,6 +21,16 @@ struct kk_physical_device;
+ struct kk_sampler;
+ struct vk_pipeline_layout;
+ 
++/* Sampler state that shader compilation reads. Compilation can outlive the
++ * VkSampler and its YCbCr conversion, so it must not read those objects.
++ */
++struct kk_immutable_sampler_info {
++   bool has_border;
++   bool has_ycbcr;
++   uint16_t filter_flags;
++   struct vk_ycbcr_conversion_state ycbcr;
++};
++
+ struct kk_descriptor_set_binding_layout {
+    /* The type of the descriptors in this binding */
+    VkDescriptorType type;
+@@ -43,6 +54,9 @@ struct kk_descriptor_set_binding_layout {
+ 
+    /* Immutable samplers (or NULL if no immutable samplers) */
+    struct kk_sampler **immutable_samplers;
++
++   /* Copies of immutable sampler state, owned by the layout */
++   struct kk_immutable_sampler_info *immutable_sampler_infos;
+ };
+ 
+ struct kk_descriptor_set_layout {
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+index 89c2ee7..39600b2 100644
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -2087,10 +2087,10 @@ msc_sampler_is_native(const struct vk_shader_compile_info *info, const nir_tex_i
+    const struct kk_descriptor_set_layout *set = vk_to_kk_descriptor_set_layout(info->set_layouts[var->data.descriptor_set]);
+    if (var->data.binding >= set->binding_count) return false;
+    const struct kk_descriptor_set_binding_layout *binding = &set->binding[var->data.binding];
+-   if (!binding->immutable_samplers) return false;
++   if (!binding->immutable_sampler_infos) return false;
+    for (uint32_t i = 0; i < binding->array_size; i++) {
+-      const struct kk_sampler *sampler = binding->immutable_samplers[i];
+-      if (!sampler || sampler->has_border || sampler->filter_flags || sampler->vk.ycbcr_conversion) return false;
++      const struct kk_immutable_sampler_info *sampler = &binding->immutable_sampler_infos[i];
++      if (sampler->has_border || sampler->filter_flags || sampler->has_ycbcr) return false;
+    }
+    return true;
+ }
+@@ -2238,11 +2238,12 @@ kk_msc_preflight_resources(struct kk_device *dev, const struct vk_shader_compile
+                         if (var->data.binding < set->binding_count) {
+                            const struct kk_descriptor_set_binding_layout *binding =
+                               &set->binding[var->data.binding];
+-                           if (binding->immutable_samplers) {
++                           if (binding->immutable_sampler_infos) {
+                               for (uint32_t i = 0; i < binding->array_size; i++) {
+-                                 const struct kk_sampler *sampler = binding->immutable_samplers[i];
+-                                 if (!sampler || (sampler->filter_flags && !sampler->has_border) ||
+-                                     sampler->vk.ycbcr_conversion) {
++                                 const struct kk_immutable_sampler_info *sampler =
++                                    &binding->immutable_sampler_infos[i];
++                                 if ((sampler->filter_flags && !sampler->has_border) ||
++                                     sampler->has_ycbcr) {
+                                     *reason = "immutable sampler reduction or YCbCr requires MSL";
+                                     return false;
+                                  }
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 06a7112..0918b40 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -536,17 +536,15 @@ lookup_ycbcr_conversion(const void *_state, uint32_t set, uint32_t binding,
+    const struct kk_descriptor_set_binding_layout *bind_layout =
+       &set_layout->binding[binding];
+ 
+-   if (bind_layout->immutable_samplers == NULL)
++   if (bind_layout->immutable_sampler_infos == NULL)
+       return NULL;
+ 
+    array_index = MIN2(array_index, bind_layout->array_size - 1);
+ 
+-   const struct kk_sampler *sampler =
+-      bind_layout->immutable_samplers[array_index];
++   const struct kk_immutable_sampler_info *sampler =
++      &bind_layout->immutable_sampler_infos[array_index];
+ 
+-   return sampler && sampler->vk.ycbcr_conversion
+-             ? &sampler->vk.ycbcr_conversion->state
+-             : NULL;
++   return sampler->has_ycbcr ? &sampler->ycbcr : NULL;
+ }
+ 
+ static unsigned

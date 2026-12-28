@@ -1,0 +1,120 @@
+Subject: ntdll: Keep x87 state, PF, AF and DF in contexts of 64-bit programs
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0063
+Upstream: the same loss in WineHQ master, no report or fix found
+
+64-bit programs run on ARM64 contexts, which have no place for the x87 control,
+status and tag words, PF, AF and DF. After an exception or a change of a
+thread's context the control word was 0 and the x87 stack empty. FEX 0075 puts
+them into X13 and X14, with a tag, and this takes them from there and back.
+ARM64EC code can't use these registers.
+
+With an older FEX there is no tag and nothing changes, except that x87 state a
+program sets with a context now arrives. FEX 0075 with an older ntdll keeps the
+thread's own x87 state, so only what a handler changed or looks at is wrong.
+
+RtlCaptureContext doesn't know the x87 state. Continuing with its context now
+leaves that of the thread alone. ARM64 and 32-bit x86 threads don't use these
+conversions.
+
+Assisted-by: LLM
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 7fac08c..660810a 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -677,12 +677,19 @@ NTSTATUS SYSCALL_API NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE
+     return status;
+ }
+ 
++/* Native code leaves X14 alone, so that a later exception there would find the old tag. */
++static void remove_context_tag( ARM64_NT_CONTEXT *context )
++{
++    if (RtlIsEcCode( context->Pc )) context->X13 = context->X14 = 0;
++}
++
+ NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
+ {
+     ARM64_NT_CONTEXT arm_ctx;
+     NTSTATUS status;
+ 
+     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
++    remove_context_tag( &arm_ctx );
+     return syscall_NtContinue( &arm_ctx, alertable );
+ }
+ 
+@@ -692,6 +699,7 @@ NTSTATUS SYSCALL_API NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
+     NTSTATUS status;
+ 
+     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
++    remove_context_tag( &arm_ctx );
+     return syscall_NtContinueEx( &arm_ctx, args );
+ }
+ 
+@@ -949,6 +957,7 @@ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
+     NTSTATUS status;
+ 
+     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
++    remove_context_tag( &arm_ctx );
+     return syscall_NtSetContextThread( handle, &arm_ctx );
+ }
+ 
+@@ -1569,6 +1578,8 @@ static void __attribute__((used)) capture_context( CONTEXT *context, UINT cpsr,
+     context->MxCsr = fpcsr_to_mxcsr( fpcr, fpsr );
+     context->FltSave.ControlWord = 0x27f;
+     context->FltSave.StatusWord = 0;
++    context->FltSave.TagWord = 0;
++    context->FltSave.Reserved1 = EC_CONTEXT_NO_X87;
+     context->FltSave.MxCsr = context->MxCsr;
+     unwind_entry_thunk( context );
+ }
+diff --git a/dlls/ntdll/unwind.h b/dlls/ntdll/unwind.h
+index 1341f4b..6f145cf 100644
+--- a/dlls/ntdll/unwind.h
++++ b/dlls/ntdll/unwind.h
+@@ -126,6 +126,13 @@ static inline UINT fpcsr_to_mxcsr( UINT fpcr, UINT fpsr )
+     return ret;
+ }
+ 
++/* An ARM64 context has no place for the x87 control, status and tag words, and PF, AF and DF. With this tag in X14,
++ * X13 and X14 hold them. ARM64EC code can't use these registers. */
++#define EC_CONTEXT_TAG    0x78383766
++#define EC_CONTEXT_EFLAGS 0x414
++/* In AMD64_Reserved1: the x87 state is not that of the thread. */
++#define EC_CONTEXT_NO_X87 0x87
++
+ static inline NTSTATUS context_x64_to_arm( ARM64_NT_CONTEXT *arm_ctx, const ARM64EC_NT_CONTEXT *ec_ctx )
+ {
+     NTSTATUS status = STATUS_SUCCESS;
+@@ -147,8 +154,14 @@ static inline NTSTATUS context_x64_to_arm( ARM64_NT_CONTEXT *arm_ctx, const ARM6
+     arm_ctx->X10  = ec_ctx->X10;
+     arm_ctx->X11  = ec_ctx->X11;
+     arm_ctx->X12  = ec_ctx->X12;
+-    arm_ctx->X13  = 0;
+-    arm_ctx->X14  = 0;
++    if ((ec_ctx->ContextFlags & CONTEXT_AMD64_FLOATING_POINT) == CONTEXT_AMD64_FLOATING_POINT &&
++        ec_ctx->AMD64_ControlWord && ec_ctx->AMD64_Reserved1 != EC_CONTEXT_NO_X87)
++    {
++        arm_ctx->X13 = ec_ctx->AMD64_ControlWord | ((DWORD64)ec_ctx->AMD64_StatusWord << 16) |
++                       ((DWORD64)ec_ctx->AMD64_TagWord << 32);
++        arm_ctx->X14 = ((DWORD64)EC_CONTEXT_TAG << 32) | (ec_ctx->AMD64_EFlags & EC_CONTEXT_EFLAGS);
++    }
++    else arm_ctx->X13 = arm_ctx->X14 = 0;
+     arm_ctx->X15  = ec_ctx->X15;
+     arm_ctx->X16  = ec_ctx->X16_0 | ((DWORD64)ec_ctx->X16_1 << 16) | ((DWORD64)ec_ctx->X16_2 << 32) | ((DWORD64)ec_ctx->X16_3 << 48);
+     arm_ctx->X17  = ec_ctx->X17_0 | ((DWORD64)ec_ctx->X17_1 << 16) | ((DWORD64)ec_ctx->X17_2 << 32) | ((DWORD64)ec_ctx->X17_3 << 48);
+@@ -237,6 +250,14 @@ static inline void context_arm_to_x64( ARM64EC_NT_CONTEXT *ec_ctx, const ARM64_N
+     ec_ctx->X17_2 = arm_ctx->X17 >> 32;
+     ec_ctx->X17_3 = arm_ctx->X17 >> 48;
+ 
++    if (arm_ctx->X14 >> 32 == EC_CONTEXT_TAG)
++    {
++        ec_ctx->AMD64_ControlWord = arm_ctx->X13;
++        ec_ctx->AMD64_StatusWord  = arm_ctx->X13 >> 16;
++        ec_ctx->AMD64_TagWord     = arm_ctx->X13 >> 32;
++        ec_ctx->AMD64_EFlags |= arm_ctx->X14 & EC_CONTEXT_EFLAGS;
++    }
++
+     memcpy( ec_ctx->V, arm_ctx->V, sizeof(ec_ctx->V) );
+ 
+     if ((ec_ctx->ContextFlags & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)

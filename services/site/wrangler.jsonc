@@ -1,0 +1,23 @@
+// The website at portwyn.app: the built documentation site as static assets.
+{
+  "name": "portwyn-site",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "send_metrics": false,
+  "observability": { "enabled": false },
+  "routes": [
+    { "pattern": "portwyn.app", "custom_domain": true },
+    { "pattern": "www.portwyn.app", "custom_domain": true }
+  ],
+  // The built site is passed with --assets at deploy.
+  "assets": {
+    "binding": "ASSETS",
+    // The script sees every request so www and /github/ can redirect.
+    "run_worker_first": true,
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  }
+  // REPOSITORY (the public repository's URL) is passed with --var at deploy.
+}

@@ -1,0 +1,57 @@
+Subject: kk: group MSC draw table writes and skip unused bind snapshots
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0230
+
+In the default path, encode the same five addresses in the same order
+under one autorelease pool. Retain the shadow and verification paths.
+Only save the two 256-byte CPU snapshots when bind reuse can read them.
+Keep the valid flag, shader pair and top address for draw and mesh users.
+
+Local MSC path. Upstream through 223f3e5a1f75 still wraps each setter.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/223f3e5a1f752e3b6428af46317d59b5a11929f8/src/kosmickrisp/bridge/mtl_argument_table.m
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46361
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/15998
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4534,11 +4534,22 @@ kk_msc_bind_draw(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+    addresses[31] = rt.gpu;
+    struct kk_ptr top = msc_draw_upload(cmd, 3, addresses, sizeof(addresses), 8);
+    if (!top.gpu || !push.gpu || !rt.gpu || !draw_info.gpu) return;
+-   kk_cmd_set_address(cmd, dev->msc->heap->gpu, 0);
+-   kk_cmd_set_address(cmd, dev->msc->heap->gpu + MSC_SAMPLER_OFFSET, 1);
+-   kk_cmd_set_address(cmd, top.gpu, 2);
+-   kk_cmd_set_address(cmd, args, 4);
+-   kk_cmd_set_address(cmd, draw_info.gpu, 5);
++   if (kk_arg_shadow_mode()) {
++      kk_cmd_set_address(cmd, heap_gpu, 0);
++      kk_cmd_set_address(cmd, heap_gpu + MSC_SAMPLER_OFFSET, 1);
++      kk_cmd_set_address(cmd, top.gpu, 2);
++      kk_cmd_set_address(cmd, args, 4);
++      kk_cmd_set_address(cmd, draw_info.gpu, 5);
++   } else {
++      @autoreleasepool {
++         id<MTL4ArgumentTable> table = (id<MTL4ArgumentTable>)cmd->argument_table;
++         [table setAddress:heap_gpu atIndex:0];
++         [table setAddress:heap_gpu + MSC_SAMPLER_OFFSET atIndex:1];
++         [table setAddress:top.gpu atIndex:2];
++         [table setAddress:args atIndex:4];
++         [table setAddress:draw_info.gpu atIndex:5];
++      }
++   }
+    if (partial) {
+       static unsigned reported;
+       if ((memcmp(partial_addresses, addresses, sizeof(addresses)) ||
+@@ -4580,6 +4591,8 @@ kk_msc_bind_draw(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+    cmd->msc_bind_last_desc_gen = cmd->msc_desc_gen;
+    cmd->msc_bind_last_vb_gen = cmd->msc_vb_gen;
+    cmd->msc_desc_dirty = 0;
+-   memcpy(cmd->msc_bind_last_runtime, runtime, sizeof(runtime));
+-   memcpy(cmd->msc_bind_last_addresses, addresses, sizeof(addresses));
++   if (skip_mode) {
++      memcpy(cmd->msc_bind_last_runtime, runtime, sizeof(runtime));
++      memcpy(cmd->msc_bind_last_addresses, addresses, sizeof(addresses));
++   }
+ }

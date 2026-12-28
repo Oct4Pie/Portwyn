@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "formulae": [
+    {
+      "name": "llvm",
+      "url": "https://raw.githubusercontent.com/Homebrew/homebrew-core/d0345fafd30a521a74b5a93ccc8d09fee0559d80/Formula/l/llvm.rb",
+      "sha256": "7ed039724643469769b2e24e8c5168f72ab81b28764df7810c89747d1d076799"
+    },
+    {
+      "name": "llvm@15",
+      "url": "https://raw.githubusercontent.com/Homebrew/homebrew-core/7826790ba20a20f3331f48a14ce04fb5f92c146c/Formula/l/llvm@15.rb",
+      "sha256": "5fd05ddcd89ccb9b547b68dcbe0385d4f0dd15a076d5db5271af55458c201a24"
+    }
+  ]
+}

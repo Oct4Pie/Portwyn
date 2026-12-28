@@ -1,0 +1,153 @@
+Subject: kk: stop recording a draw if its geometry heap was refused
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 after Portwyn 0249.
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46368
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/blob/11bcc14cfe63/src/kosmickrisp/vulkan/kk_cmd_draw.c
+
+A refused allocation left kk_init_heap dereferencing a null BO. Check
+the result before recording commands that consume the heap and preserve
+the error for EndCommandBuffer. Initialize on demand with a retry after
+failure and keep the original reset barriers. A zero-index draw needs
+only a small binding from the command pool.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 0cde49d..73b35f0 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1387,14 +1387,13 @@ kk_tess_heap_mb(void)
+    return kk_tess_batch() > 1 ? 512 : 128;
+ }
+ 
+-static void
+-kk_init_heap(const void *data)
++static VkResult
++kk_init_heap(struct kk_device *dev)
+ {
+-   struct kk_cmd_buffer *cmd = (struct kk_cmd_buffer *)data;
+-   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+-
+    size_t size = (size_t)kk_tess_heap_mb() * 1024 * 1024;
+-   kk_alloc_bo(dev, &dev->vk.base, size, 0, &dev->heap);
++   VkResult result = kk_alloc_bo(dev, &dev->vk.base, size, 0, &dev->heap);
++   if (result != VK_SUCCESS)
++      return result;
+ 
+    struct poly_heap *map = (struct poly_heap *)dev->heap->cpu;
+ 
+@@ -1403,6 +1402,26 @@ kk_init_heap(const void *data)
+       .base = dev->heap->gpu + sizeof(struct poly_heap),
+       .size = size - sizeof(struct poly_heap),
+    };
++   p_atomic_set(&dev->heap_ready, true);
++   return VK_SUCCESS;
++}
++
++/* Only publish a fully initialized heap. Another recording can retry
++ * after a transient allocation failure without racing a second large BO. */
++static bool
++kk_prepare_heap(struct kk_cmd_buffer *cmd)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   if (likely(p_atomic_read(&dev->heap_ready)))
++      return true;
++
++   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
++   simple_mtx_lock(&lock);
++   VkResult result = p_atomic_read(&dev->heap_ready) ? VK_SUCCESS : kk_init_heap(dev);
++   simple_mtx_unlock(&lock);
++   if (result != VK_SUCCESS)
++      vk_command_buffer_set_error(&cmd->vk, result);
++   return result == VK_SUCCESS;
+ }
+ 
+ static uint64_t
+@@ -1410,7 +1429,7 @@ kk_heap(struct kk_cmd_buffer *cmd)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+-   util_call_once_data(&dev->heap_init_once, kk_init_heap, cmd);
++   assert(dev->heap);
+ 
+    /* We need to free all allocations after each command buffer execution */
+    if (!cmd->uses_heap) {
+@@ -2448,6 +2467,9 @@ kk_set_unrolled_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+ static bool
+ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
++   if (!kk_prepare_heap(cmd))
++      return false;
++
+    if (unlikely(!kk_convert_to_indirect_draw(cmd, data)))
+       return false;
+ 
+@@ -2490,6 +2512,9 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ static bool
+ kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
++   if (!kk_prepare_heap(cmd))
++      return false;
++
+    if (unlikely(!kk_convert_to_indirect_draw(cmd, data)))
+       return false;
+ 
+@@ -3890,8 +3915,12 @@ kk_unroll_vertex(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+          .prims = prims, .first = data->flatshade_first,
+       };
+    } else {
+-      /* Nothing to draw, but keep a valid index binding. */
+-      data->index_buffer = kk_heap_indices(cmd);
++      /* An empty draw needs a binding, not a geometry heap. */
++      struct kk_ptr empty = kk_pool_alloc(cmd, sizeof(uint32_t), 4u);
++      if (!empty.gpu)
++         return false;
++      data->index_buffer.addr = empty.gpu;
++      data->index_buffer.range = sizeof(uint32_t);
+    }
+ 
+ rewrite:
+@@ -3933,6 +3962,11 @@ kk_draw_msc_tess(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+                  dyn->ts.patch_control_points, vs->msc.tess.input_points);
+       return;
+    }
++   /* The direct mesh path skips poly uploads. Keep that path heap-free. */
++   if (((data->upload_mask & BITFIELD_BIT(MESA_SHADER_TESS_EVAL)) ||
++        (data->indirect && (data->upload_mask & BITFIELD_BIT(MESA_SHADER_GEOMETRY)))) &&
++       !kk_prepare_heap(cmd))
++      return;
+    uint64_t groups = 0;
+    if (cmd->state.gfx.need_to_start_render_pass)
+       kk_flush_gfx_state(cmd);
+@@ -3976,6 +4010,9 @@ kk_draw_msc_tess(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ static void
+ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
++
+    if (vk_device_is_lost_no_report(&kk_cmd_buffer_device(cmd)->vk)) {
+       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_DEVICE_LOST);
+       return;
+@@ -4070,6 +4107,10 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    if (gs_restart && !kk_convert_to_indirect_draw(cmd, data))
+       return;
+ 
++   const bool point = bound_vs && bound_vs->info.vs.polygon_point;
++   if ((tess || (data->indirect && (geom || point))) && !kk_prepare_heap(cmd))
++      return;
++
+    struct kk_shader *batch_vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+    if (tess && !geom && data->upload_mask && kk_tess_batch() > 1 &&
+        !(batch_vs && (batch_vs->info.vs.polygon_point || batch_vs->uses_msc))) {
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 6d4ccb5..0af9a17 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -111,7 +111,7 @@ struct kk_device {
+ 
+    /* Geomtry heap */
+    struct kk_bo *heap;
+-   util_once_flag heap_init_once;
++   bool heap_ready;
+    util_once_flag count_vertex_once;
+    mtl_render_pipeline_state *count_vertex_pipeline;
+    util_once_flag unroll_vertex_once;

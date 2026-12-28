@@ -1,0 +1,24 @@
+#version 450
+/* The bits of every sample. */
+layout(local_size_x = 8, local_size_y = 8) in;
+#ifdef UINT
+layout(binding = 0) uniform usampler2DMSArray image;
+#else
+layout(binding = 0) uniform sampler2DMSArray image;
+#endif
+layout(binding = 1) writeonly buffer Result { uint result[]; };
+layout(push_constant) uniform Push { uint first, bytes; };
+
+void main() {
+    ivec3 size = textureSize(image), at = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(at, size))) return;
+    for (int s = 0; s < textureSamples(image); s++) {
+#ifdef UINT
+        uint v = texelFetch(image, at, s).r;
+#else
+        vec4 t = texelFetch(image, at, s);
+        uint v = bytes != 0 ? packUnorm4x8(t) : floatBitsToUint(t.r);
+#endif
+        result[first + ((at.z * size.y + at.y) * size.x + at.x) * textureSamples(image) + s] = v;
+    }
+}

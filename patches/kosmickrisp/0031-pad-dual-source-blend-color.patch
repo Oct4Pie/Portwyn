@@ -1,0 +1,20 @@
+Subject: nir/lower_blend: pad the dual-source blend color to four components
+
+nir_color_blend() expects a vec4 second source. A missing src1 is already
+a zero vec4; pad a narrower one with nir_pad_vector().
+
+Tracks-upstream: none (Mesa blend, dual-source and nir_lower_blend MRs and main)
+Upstream-head: f5cb8ee032adabef599ae892ec4e42d796b84da9
+
+diff --git a/src/compiler/nir/nir_lower_blend.c b/src/compiler/nir/nir_lower_blend.c
+--- a/src/compiler/nir/nir_lower_blend.c
++++ b/src/compiler/nir/nir_lower_blend.c
+@@ -918,6 +918,8 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
+     */
+    if (!src1)
+       src1 = nir_imm_zero(b, 4, src->bit_size);
++   else
++      src1 = nir_pad_vector(b, src1, 4);
+ 
+    /* Grab the blend constant ahead of time */
+    nir_def *bconst;

@@ -1,0 +1,45 @@
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0026
+Upstream: 0024 has no upstream equivalent, so neither has this
+
+Stop scanning a native function at the marker that Wine patch proton-exp11 0038
+adds, and treat it as unaffected by AH and NEP from there. Don't count moves of
+an immediate to a vector register as vector use: they replace the whole register.
+
+diff --git a/Source/Windows/ARM64EC/NativeLeaf.cpp b/Source/Windows/ARM64EC/NativeLeaf.cpp
+index 8fbdee5a9..c26a6d74e 100644
+--- a/Source/Windows/ARM64EC/NativeLeaf.cpp
++++ b/Source/Windows/ARM64EC/NativeLeaf.cpp
+@@ -74,9 +74,12 @@ bool IsSafeSystem(uint32_t Inst) {
+          Matches(Inst, 0xffffffe0, 0xd50b7420);   // DC ZVA
+ }
+ 
++// MOVZ XZR, #0xfec5. Portwyn's Wine puts this where all that follows works with AH and NEP set.
++constexpr uint32_t KeepsFPCR = 0xd29fd8bf;
++
+ class Scanner {
+ public:
+-  // Follows direct branches and calls from Address. Fails on indirect ones, system calls and floating point.
++  // Follows direct branches and calls from Address. Fails on indirect ones, system calls and floating point, up to KeepsFPCR.
+   bool Scan(uint64_t Address) {
+     Push(Address);
+     while (PendingCount) {
+@@ -113,7 +116,9 @@ private:
+       }
+       Visited[VisitedCount++] = Address;
+ 
+-      if (Matches(Inst, 0x18000000, 0x00000000)) { // Reserved, SME, SVE
++      if (Inst == KeepsFPCR) {
++        return true;
++      } else if (Matches(Inst, 0x18000000, 0x00000000)) { // Reserved, SME, SVE
+         return false;
+       } else if (Matches(Inst, 0xfffffc1f, 0xd65f0000)) { // RET
+         return true;
+@@ -133,6 +138,8 @@ private:
+         // NEP keeps the upper part of a scalar result, which only code that mixes in vectors can notice.
+         if (IsPlainScalar(Inst)) {
+           HasScalar = true;
++        } else if (Matches(Inst, 0x9ff80c00, 0x0f000400) && (!(Inst & 0x1000) || (Inst & 0xc000) == 0xc000)) {
++          // MOVI, MVNI, FMOV immediate. These replace the whole register.
+         } else if (IsIntegerVector(Inst)) {
+           HasVector = true;
+         } else {

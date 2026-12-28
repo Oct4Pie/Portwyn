@@ -1,0 +1,64 @@
+Subject: venus: fill VkBindMemoryStatus results
+
+Base: Mesa 26.2.4 7b5c29eef7a7508d368153b5cc187ac9f73e5f7b after 0041.
+Upstream: Mesa 6242c190 writes VK_SUCCESS here; 0018 waits for the real
+result and dropped the write.
+
+diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
+index 80f4a0b14db9..6b3eb967c3a3 100644
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -465,8 +465,18 @@ vn_BindBufferMemory2(VkDevice device,
+                      const VkBindBufferMemoryInfo *pBindInfos)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-   return vn_call_vkBindBufferMemory2(dev->primary_ring, device, bindInfoCount,
+-                                      pBindInfos);
++   const VkResult result = vn_call_vkBindBufferMemory2(
++      dev->primary_ring, device, bindInfoCount, pBindInfos);
++
++   /* The reply has one result for the whole call. */
++   for (uint32_t i = 0; i < bindInfoCount; i++) {
++      const VkBindMemoryStatus *status =
++         vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
++      if (status)
++         *status->pResult = result;
++   }
++
++   return result;
+ }
+ 
+ /* buffer view commands */
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+index cb8498ee93a4..131be94db9b0 100644
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -732,13 +732,24 @@ vn_BindImageMemory2(VkDevice device,
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+ 
++   bool wsi = false;
++   for (uint32_t i = 0; i < bindInfoCount; i++)
++      wsi |= pBindInfos[i].memory == VK_NULL_HANDLE;
++
++   const VkResult result =
++      wsi ? vn_image_bind_wsi_memory(dev, bindInfoCount, pBindInfos)
++          : vn_call_vkBindImageMemory2(dev->primary_ring, device,
++                                       bindInfoCount, pBindInfos);
++
++   /* The reply has one result for the whole call. */
+    for (uint32_t i = 0; i < bindInfoCount; i++) {
+-      if (pBindInfos[i].memory == VK_NULL_HANDLE)
+-         return vn_image_bind_wsi_memory(dev, bindInfoCount, pBindInfos);
++      const VkBindMemoryStatus *status =
++         vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
++      if (status)
++         *status->pResult = result;
+    }
+ 
+-   return vn_call_vkBindImageMemory2(dev->primary_ring, device, bindInfoCount,
+-                                     pBindInfos);
++   return result;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL

@@ -1,0 +1,54 @@
+Subject: Translate code that threads reach together once (Linux build)
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0080
+Upstream: see 0081
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index fba795c..08ad55d 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -20,6 +20,7 @@
+ #include <FEXCore/fextl/unordered_map.h>
+ #include <FEXCore/fextl/vector.h>
+ 
++#include <array>
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+@@ -392,6 +393,9 @@ public:
+ 
+   FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
+ 
++  // Held while the code at an address is translated. Picked by address, and nested in CodeInvalidationMutex.
++  std::array<FEXCore::Utils::WritePriorityMutex::Mutex, 1024> EntryLocks;
++
+   uint32_t StrictSplitLockMutex {};
+ 
+   FEXCore::HostFeatures HostFeatures;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 3f47d0a..7274496 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -977,6 +977,22 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     return HostCode;
+   }
+ 
++  // Several threads often reach new code together. Let one of them translate it.
++  auto& EntryMutex = EntryLocks[(GuestRIP ^ GuestRIP >> 10 ^ GuestRIP >> 20) % EntryLocks.size()];
++  std::unique_lock EntryLock(EntryMutex, std::try_to_lock);
++  if (!EntryLock) {
++    // Readers wake together, writers one after the other.
++    EntryMutex.lock_shared();
++    EntryMutex.unlock_shared();
++    if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
++      return HostCode;
++    }
++    EntryLock.lock();
++  }
++  if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
++    return HostCode;
++  }
++
+   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+ 
+   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);

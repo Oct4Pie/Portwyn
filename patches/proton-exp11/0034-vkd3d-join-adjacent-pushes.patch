@@ -1,0 +1,171 @@
+Subject: [PATCH] vkd3d: join adjacent root and table pushes on request
+
+Base: 30b0eb9bc12dc9f40e1a33a2be8c87cf0846447b
+Isolated candidate only. A separate Venus command for the table pays
+all of the recording and decode cost again. Join adjacent dirty ranges
+with one layout and stage mask. Preserve all invalidation, descriptor
+heap and uniform block behavior. PORTWYN_VKD3D_JOIN_PUSHES=1 enables the
+experiment. The value trace adds per-list counts.
+
+Upstream:
+https://github.com/HansKristian-Work/vkd3d-proton/pull/546
+https://github.com/HansKristian-Work/vkd3d-proton/pull/1665
+https://github.com/HansKristian-Work/vkd3d-proton/pull/3017
+https://github.com/HansKristian-Work/vkd3d-proton/blob/f5210c14b390d2d8000f5d234a3e4d97b3e6d415/libs/vkd3d/command.c
+
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 2fa163c..831bc24 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -6852,6 +6852,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(d3d12_command_list_ifa
+     d3d12_command_list_flush_dgc_batch(list);
+     d3d12_command_list_update_conditional_rendering_state(list, true);
+ 
++    if (list->device->portwyn_trace_pushes && list->portwyn_join_count)
++        INFO("PORTWYN_JOIN_COUNT %u\n", list->portwyn_join_count);
++
+ #ifdef VKD3D_ENABLE_PROFILING
+     vkd3d_timestamp_profiler_end_command_buffer(list->device->timestamp_profiler, list);
+ #endif
+@@ -7236,6 +7239,7 @@ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *l
+ static void d3d12_command_list_reset_state(struct d3d12_command_list *list,
+         ID3D12PipelineState *initial_pipeline_state)
+ {
++    list->portwyn_join_count = 0;
+     d3d12_command_list_reset_api_state(list, initial_pipeline_state);
+     d3d12_command_list_reset_internal_state(list);
+ }
+@@ -7735,12 +7739,15 @@ static void d3d12_command_list_update_inline_redzone(struct d3d12_command_list *
+ }
+ 
+ static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_command_list *list,
+-        struct vkd3d_pipeline_bindings *bindings, VkPipelineLayout layout, VkShaderStageFlags push_stages)
++        struct vkd3d_pipeline_bindings *bindings, VkPipelineLayout layout, VkShaderStageFlags push_stages,
++        const struct vkd3d_shader_root_constant *prefix)
+ {
+     const struct d3d12_root_signature *root_signature = bindings->root_signature;
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     const struct vkd3d_shader_descriptor_table *table;
+-    uint32_t table_offsets[D3D12_MAX_ROOT_COST];
++    uint32_t payload[D3D12_MAX_ROOT_COST];
++    unsigned int words = prefix ? prefix->constant_count : 0;
++    uint32_t *table_offsets = payload + words;
+     unsigned int root_parameter_index;
+     uint64_t descriptor_table_mask;
+ 
+@@ -7796,11 +7803,18 @@ static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_comm
+     }
+     else if (push_stages)
+     {
++        if (prefix)
++        {
++            memcpy(payload, &bindings->root_constants[prefix->constant_index], words * sizeof(uint32_t));
++            bindings->root_constant_dirty_mask = 0;
++            if (list->device->portwyn_trace_pushes)
++                list->portwyn_join_count++;
++        }
+         VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer,
+                 layout, push_stages,
+-                root_signature->descriptor_table_offset,
+-                root_signature->descriptor_table_count * sizeof(uint32_t),
+-                table_offsets));
++                root_signature->descriptor_table_offset - words * sizeof(uint32_t),
++                (root_signature->descriptor_table_count + words) * sizeof(uint32_t),
++                payload));
+     }
+ 
+     bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
+@@ -8274,6 +8288,27 @@ static void d3d12_command_list_update_hoisted_descriptors(struct d3d12_command_l
+     bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS;
+ }
+ 
++/* The last root constant and the table offsets share a push range.
++ * Join only if both would be emitted now, without crossing any clean words. */
++static const struct vkd3d_shader_root_constant *portwyn_push_prefix(struct d3d12_command_list *list,
++        const struct vkd3d_pipeline_bindings *bindings, VkShaderStageFlags push_stages)
++{
++    const struct d3d12_root_signature *rs = bindings->root_signature;
++    const struct vkd3d_shader_root_constant *c;
++    uint64_t mask = bindings->root_constant_dirty_mask;
++
++    if (!list->device->portwyn_join_pushes || !push_stages || !mask || (mask & (mask - 1))
++            || d3d12_device_use_descriptor_heap(list->device))
++        return NULL;
++
++    c = root_signature_get_32bit_constants(rs, vkd3d_bitmask_iter64(&mask));
++    if (!c->constant_count || c->constant_count + rs->descriptor_table_count > D3D12_MAX_ROOT_COST
++            || (c->constant_index + c->constant_count) * sizeof(uint32_t) != rs->descriptor_table_offset)
++        return NULL;
++
++    return c;
++}
++
+ static void d3d12_command_list_update_descriptors(struct d3d12_command_list *list)
+ {
+     struct vkd3d_pipeline_bindings *bindings = d3d12_command_list_get_bindings(list, list->active_pipeline_type);
+@@ -8319,11 +8354,16 @@ static void d3d12_command_list_update_descriptors(struct d3d12_command_list *lis
+                     bind_point_layout->flags);
+         }
+ 
+-        if (bindings->root_constant_dirty_mask)
+-            d3d12_command_list_update_root_constants(list, bindings, layout, push_stages);
+-
+         if (bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS)
+-            d3d12_command_list_update_descriptor_table_offsets(list, bindings, layout, push_stages);
++        {
++            const struct vkd3d_shader_root_constant *prefix = portwyn_push_prefix(list, bindings, push_stages);
++
++            if (!prefix && bindings->root_constant_dirty_mask)
++                d3d12_command_list_update_root_constants(list, bindings, layout, push_stages);
++            d3d12_command_list_update_descriptor_table_offsets(list, bindings, layout, push_stages, prefix);
++        }
++        else if (bindings->root_constant_dirty_mask)
++            d3d12_command_list_update_root_constants(list, bindings, layout, push_stages);
+ 
+         if (bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_INLINE_REDZONE)
+             d3d12_command_list_update_inline_redzone(list, bindings);
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 60b12c4..80dd096 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -10582,9 +10582,19 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+         struct vkd3d_instance *instance, const struct vkd3d_device_create_info *create_info)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs;
++    char join[16];
+     HRESULT hr;
+     int rc;
+ 
++    device->portwyn_join_pushes = device->portwyn_trace_pushes = false;
++    if (vkd3d_get_env_var("PORTWYN_VKD3D_JOIN_PUSHES", join, sizeof(join)))
++    {
++        device->portwyn_trace_pushes = !strcmp(join, "trace");
++        device->portwyn_join_pushes = device->portwyn_trace_pushes || !strcmp(join, "1");
++    }
++    INFO("PORTWYN_JOIN_PUSHES enabled=%u trace=%u.\n",
++            device->portwyn_join_pushes, device->portwyn_trace_pushes);
++
+ #ifdef VKD3D_ENABLE_PROFILING
+     if (vkd3d_uses_profiling())
+         device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_profiled;
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 38d2a13..5ef3dfd 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -3447,6 +3447,7 @@ struct d3d12_command_list
+     d3d12_command_list_iface ID3D12GraphicsCommandList_iface;
+     d3d12_command_list_vkd3d_ext_iface ID3D12GraphicsCommandListExt_iface;
+     LONG refcount;
++    unsigned int portwyn_join_count;
+ 
+     D3D12_COMMAND_LIST_TYPE type;
+     VkQueueFlags vk_queue_flags;
+@@ -5883,6 +5884,8 @@ struct d3d12_device
+     IAmdExtAntiLagApi IAmdExtAntiLagApi_iface;
+     ID3D12DeviceConfiguration1 ID3D12DeviceConfiguration1_iface;
+     LONG refcount;
++    bool portwyn_join_pushes;
++    bool portwyn_trace_pushes;
+ 
+     VkDevice vk_device;
+     uint32_t api_version;

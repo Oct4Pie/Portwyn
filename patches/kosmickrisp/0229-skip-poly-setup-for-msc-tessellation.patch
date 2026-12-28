@@ -1,0 +1,44 @@
+Subject: kk: omit poly setup for MSC tessellation-only draws
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn MSC through 0228
+
+MSC uses a mesh pipeline and replaces the poly record with its own draw
+table. Keep the regular path for geometry and preserve every other
+stage's per-draw uploads. Include MSC draws in the stage counters. Set
+PORTWYN_KK_MSC_MESH_DIRECT=0 to restore the original setup.
+
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/issues/16317
+          https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47023
+          https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46247
+The converter path is local to Portwyn.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -31,6 +31,7 @@
+ #include "util/u_debug.h"
+ 
+ DEBUG_GET_ONCE_BOOL_OPTION(kk_tile_discard, "PORTWYN_KK_TILE_DISCARD", true)
++DEBUG_GET_ONCE_BOOL_OPTION(kk_msc_mesh_direct, "PORTWYN_KK_MSC_MESH_DIRECT", true)
+ 
+ static void
+ kk_cmd_buffer_dirty_render_pass(struct kk_cmd_buffer *cmd)
+@@ -4001,6 +4002,17 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+     * Leave the generic root dirty until an encoder that uses it needs it. */
+    struct kk_shader *bound_vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+    if (bound_vs && bound_vs->uses_msc && bound_vs->msc.tess.enabled) {
++      if (bound_vs->msc.tess.tessellated)
++         kk_es_add(KK_ES_DRAW_TESS);
++      if (bound_vs->msc.tess.geometry)
++         kk_es_add(KK_ES_DRAW_GS);
++
++      /* A converted tessellation pipeline reads MSC's draw arguments and
++       * tables. The poly setup would reset the heap and break the encoder
++       * just to bind an unused record at slot 2, which MSC owns. */
++      if (bound_vs->msc.tess.tessellated && !bound_vs->msc.tess.geometry &&
++          debug_get_option_kk_msc_mesh_direct())
++         data->upload_mask &= ~BITFIELD_BIT(MESA_SHADER_TESS_EVAL);
+       kk_draw_msc_tess(cmd, data);
+       return;
+    }

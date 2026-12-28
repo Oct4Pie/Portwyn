@@ -1,0 +1,70 @@
+Subject: kk: run the launch replay on fast cores
+
+The replay before launch has a player waiting, but ran as background work.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0278.
+
+diff --git a/src/kosmickrisp/vulkan/kk_compile_qos.h b/src/kosmickrisp/vulkan/kk_compile_qos.h
+--- a/src/kosmickrisp/vulkan/kk_compile_qos.h
++++ b/src/kosmickrisp/vulkan/kk_compile_qos.h
+@@ -76,7 +76,7 @@ msc_request_qos_begin(uint64_t sequence, bool urgent)
+    pthread_mutex_lock(&msc_request_qos.mutex);
+    msc_request_qos.current = sequence;
+    urgent |= msc_request_qos.notified == sequence;
+-   unsigned requested = urgent ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_BACKGROUND;
++   unsigned requested = urgent ? QOS_CLASS_USER_INTERACTIVE : kk_compile_idle_qos();
+    int error = pthread_set_qos_class_self_np(requested, 0);
+    if (error) fprintf(stderr, "PORTWYN_COMPILE_QOS:phase=converter-set-failed error=%d\n", error);
+    msc_request_qos_log("converter-begin", sequence, requested);
+@@ -94,6 +94,6 @@ msc_request_qos_end(void)
+       msc_request_qos.override = NULL;
+    }
+    msc_request_qos.current = 0;
+-   pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
++   pthread_set_qos_class_self_np(kk_compile_idle_qos(), 0);
+    pthread_mutex_unlock(&msc_request_qos.mutex);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_pipeline_future.h b/src/kosmickrisp/vulkan/kk_pipeline_future.h
+--- a/src/kosmickrisp/vulkan/kk_pipeline_future.h
++++ b/src/kosmickrisp/vulkan/kk_pipeline_future.h
+@@ -79,7 +79,21 @@ kk_compile_qos_enabled(void)
+    return kk_compile_qos;
+ }
+ 
++/* No game is drawing in the process that prepares shaders before a launch. */
++static bool
++kk_compile_replay(void)
++{
++   const char *value = getenv("PORTWYN_KK_PREWARM_REPLAY");
++   return value && !strcmp(value, "1");
++}
++
+ #ifdef __APPLE__
++static qos_class_t
++kk_compile_idle_qos(void)
++{
++   return kk_compile_replay() ? QOS_CLASS_USER_INITIATED : QOS_CLASS_BACKGROUND;
++}
++
+ static _Thread_local struct kk_future *kk_future_current;
+ 
+ /* The converter has its own pool lock. Never wait for it under the compile
+@@ -147,7 +161,7 @@ kk_future_refresh_qos(void)
+    if (kk_future_current && kk_compile_qos_enabled()) {
+       unsigned urgent = __atomic_load_n(&kk_future_current->urgent, __ATOMIC_ACQUIRE);
+       int result = pthread_set_qos_class_self_np(urgent ? QOS_CLASS_USER_INTERACTIVE :
+-                                                QOS_CLASS_BACKGROUND, 0);
++                                                kk_compile_idle_qos(), 0);
+       if (result) fprintf(stderr, "PORTWYN_COMPILE_QOS:phase=set-failed error=%d\n", result);
+    }
+ }
+@@ -344,7 +358,8 @@ kk_future_pool_init(struct kk_future_pool *pool, unsigned count)
+ #ifdef __APPLE__
+       /* Background variant rebuilds must not occupy every executor when a
+        * draw needs a newly urgent job. A one-worker diagnostic stays serial. */
+-      arg->urgent_only = count > 1 && pool->worker_count == count - 1 && kk_compile_qos_enabled();
++      arg->urgent_only = count > 1 && pool->worker_count == count - 1 &&
++                         kk_compile_qos_enabled() && !kk_compile_replay();
+ #endif
+       if (pthread_create(&pool->workers[pool->worker_count], NULL,
+                          kk_future_worker, arg)) {

@@ -1,0 +1,88 @@
+Subject: Report copy-on-write protection of trapped pages
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0038
+Upstream: https://github.com/FEX-Emu/FEX/issues/6023 (open, no fix)
+
+A trapped image page showed 20 where the program had 80. 64-bit only: the
+32-bit module has no query hook.
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index c080899..697e3da 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -435,6 +435,7 @@ void InvalidationTracker::DisableSMCDetection() {
+ 
+   std::scoped_lock TLock(TrappedLock);
+   TrappedIntervals.Clear();
++  TrappedCopyIntervals.Clear();
+ }
+ 
+ ULONG InvalidationTracker::GetTrapProt(uint64_t Address) const {
+@@ -509,7 +510,7 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+           ULONG TmpProt = 0;
+           const ULONG TrapProt = GetTrapProt(Page);
+           if (!NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, TrapProt, &TmpProt) && ProtIsWritable(TmpProt)) {
+-            RecordTrapped(Page, FEXCore::Utils::FEX_PAGE_SIZE);
++            RecordTrapped(Page, FEXCore::Utils::FEX_PAGE_SIZE, (TmpProt & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0);
+           }
+         }
+       }
+@@ -524,14 +525,18 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+   return HitRWXInterval;
+ }
+ 
+-void InvalidationTracker::RecordTrapped(uint64_t Address, uint64_t Size) {
++void InvalidationTracker::RecordTrapped(uint64_t Address, uint64_t Size, bool Copy) {
+   std::scoped_lock TLock(TrappedLock);
+   TrappedIntervals.Insert({Address, Address + Size});
++  if (Copy) {
++    TrappedCopyIntervals.Insert({Address, Address + Size});
++  }
+ }
+ 
+ void InvalidationTracker::ForgetTrapped(uint64_t Address, uint64_t Size) {
+   std::scoped_lock TLock(TrappedLock);
+   TrappedIntervals.Remove({Address, Address + Size});
++  TrappedCopyIntervals.Remove({Address, Address + Size});
+ }
+ 
+ bool InvalidationTracker::IsTrapped(uint64_t Address) {
+@@ -540,15 +545,20 @@ bool InvalidationTracker::IsTrapped(uint64_t Address) {
+ }
+ 
+ ULONG InvalidationTracker::GuestVisibleProtection(uint64_t Address, ULONG Prot) {
+-  if (!IsTrapped(Address)) {
+-    return Prot;
++  bool Copy;
++  {
++    std::unique_lock TLock(TrappedLock, std::try_to_lock);
++    if (!TLock.owns_lock() || !TrappedIntervals.Query(Address).Enclosed) {
++      return Prot;
++    }
++    Copy = TrappedCopyIntervals.Query(Address).Enclosed;
+   }
+ 
+   std::shared_lock Lock(IntervalsLock, std::try_to_lock);
+   if (!Lock.owns_lock() || (Prot & 0xff) != GetTrapProt(Address)) {
+     return Prot;
+   }
+-  return (Prot & ~0xffUL) | GetUntrapProt(Address);
++  return (Prot & ~0xffUL) | (Copy ? PAGE_EXECUTE_WRITECOPY : GetUntrapProt(Address));
+ }
+ 
+ } // namespace FEX::Windows
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index ade2459..5f6f227 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -84,8 +84,9 @@ private:
+   // Pages whose write permission FEX itself removed (and has not restored), recorded only when the page really was
+   // writable before the trap. Any guest protection change, untrap or free removes the record.
+   FEXCore::IntervalList<uint64_t> TrappedIntervals; // Protected by TrappedLock
++  FEXCore::IntervalList<uint64_t> TrappedCopyIntervals; // The part that was copy-on-write. Protected by TrappedLock
+   std::mutex TrappedLock;
+-  void RecordTrapped(uint64_t Address, uint64_t Size);
++  void RecordTrapped(uint64_t Address, uint64_t Size, bool Copy);
+   void ForgetTrapped(uint64_t Address, uint64_t Size);
+ 
+   // Volatile code region detection (FEX_EXP_VOLATILE). NOTE: called with CodeInvalidationMutex held.

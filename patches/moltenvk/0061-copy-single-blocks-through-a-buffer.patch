@@ -1,0 +1,41 @@
+Copy single compressed blocks through the buffer.
+
+If a mipmapped texture has a level of one block, Metal ignores the offset in
+the other texture when it copies that block (plain Metal does the
+same).
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0060.
+Upstream: no report or fix found.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm b/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
+index f41adc7..05ca3fc 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
+@@ -132,6 +132,14 @@ inline VkResult MVKCmdCopyImage<N>::validate(MVKCommandBuffer* cmdBuff, const Vk
+ }
+ 
+ 
++// Metal ignores the offset in one texture when it copies a compressed block from or to
++// a level of the other that is one block in size, if that other texture has mipmaps.
++static bool isMisplacedBlockCopy(MVKImage* image, uint32_t mipLevel, const VkOffset3D& otherOffset, VkExtent2D blockExtent) {
++    if (image->getMipLevelCount() < 2 || !(otherOffset.x || otherOffset.y)) { return false; }
++    VkExtent3D extent = image->getExtent3D(0, mipLevel);
++    return extent.width <= blockExtent.width && extent.height <= blockExtent.height;
++}
++
+ template <size_t N>
+ void MVKCmdCopyImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse commandUse) {
+     MVKPixelFormats* pixFmts = cmdEncoder->getPixelFormats();
+@@ -176,6 +184,12 @@ void MVKCmdCopyImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+         useTempBuffer |= (pixFmts->isDepthFormat(srcMTLPixFmt) && pixFmts->isStencilFormat(srcMTLPixFmt) &&
+                           !mvkAreAllFlagsEnabled(vkIC.srcSubresource.aspectMask, depthStencil));
+ 
++        if (isSrcCompressed && isDstCompressed && !useTempBuffer) {
++            VkExtent2D blockExtent = pixFmts->getBlockTexelSize(srcMTLPixFmt);
++            useTempBuffer = (isMisplacedBlockCopy(_srcImage, vkIC.srcSubresource.mipLevel, vkIC.dstOffset, blockExtent) ||
++                             isMisplacedBlockCopy(_dstImage, vkIC.dstSubresource.mipLevel, vkIC.srcOffset, blockExtent));
++        }
++
+         if (useTempBuffer) {
+             // Add copy from source image to temp buffer.
+             auto& srcCpy = vkSrcCopies[tmpCopyCnt];

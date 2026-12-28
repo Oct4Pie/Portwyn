@@ -1,0 +1,171 @@
+D3D9 fixes, a D3D11 fix and a frame limit that respects DXVK's game list.
+Base: ValveSoftware/dxvk 9e57fa0b2c5b495ba1c890017d659935e5f1df65 after 0006.
+The self-copy check is part of upstream c5a1e635; the
+rest of that commit changes other copy rules and waits for the next pin.
+https://github.com/doitsujin/dxvk/issues/6087
+https://github.com/doitsujin/dxvk/commit/c5a1e635
+
+StretchRect: reject a copy from a surface to itself at equal sizes too.
+Dark Souls does two full-screen ones a frame.
+util_unmap: 0 is a valid allocation index. Upstream still has this bug.
+D3D11 ClearState: unbind every UAV, not only the first. Upstream master has
+this bug too.
+Instance: with PORTWYN_FRAME_RATE_AUTO=1 the configured limit is only the
+display's refresh rate, so a lower limit from DXVK's game list wins.
+Swap chains: a set limit is 0.05% lower, so frames don't queue up. A game that
+asks for one frame every 2 to 4 refreshes gets that rate if it is below the
+limit. D3D9's INTERVAL_THREE and INTERVAL_FOUR are 4 and 8, not 3 and 4.
+Upstream master has both faults too (104cf5c7).
+
+diff --color -ruN -x *.orig b/src/d3d9/d3d9_device.cpp c/src/d3d9/d3d9_device.cpp
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -1335,6 +1335,9 @@
+       || dstCopyExtent.width == 0 || dstCopyExtent.height == 0))
+       return D3D_OK;
+ 
++    if (unlikely(pSourceSurface == pDestSurface))
++      return D3DERR_INVALIDCALL;
++
+     bool stretch = srcCopyExtent != dstCopyExtent;
+ 
+     bool srcIsSurface = srcTextureInfo->GetType() == D3DRTYPE_SURFACE;
+@@ -1366,9 +1369,6 @@
+     }
+ 
+     if (stretch) {
+-      if (unlikely(pSourceSurface == pDestSurface))
+-        return D3DERR_INVALIDCALL;
+-
+       // The docs say that stretching is only allowed if the destination is either a render target surface or a render target texture.
+       // However in practice, using an offscreen plain surface in D3DPOOL_DEFAULT as the destination works fine.
+       // Using a texture without USAGE_RENDERTARGET as destination however does not.
+diff --color -ruN -x *.orig b/src/dxvk/dxvk_instance.cpp c/src/dxvk/dxvk_instance.cpp
+--- a/src/dxvk/dxvk_instance.cpp
++++ b/src/dxvk/dxvk_instance.cpp
+@@ -11,6 +11,7 @@
+ #include "../vulkan/vulkan_util.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <set>
+ #include <sstream>
+ 
+@@ -30,7 +31,23 @@
+     wsi::init();
+ 
+     m_config = Config::getUserConfig();
+-    m_config.merge(Config::getAppConfig(env::getExePath()));
++
++    Config appConfig = Config::getAppConfig(env::getExePath());
++
++    // The launcher's limit is only the display's refresh rate here. Keep a
++    // lower one that DXVK knows the game needs; negative values are limits
++    // too, except -1 for none.
++    if (env::getEnvVar("PORTWYN_FRAME_RATE_AUTO") == "1") {
++      for (const char* option : { "dxgi.maxFrameRate", "d3d9.maxFrameRate" }) {
++        int32_t display = m_config.getOption<int32_t>(option, 0);
++        int32_t game = appConfig.getOption<int32_t>(option, 0);
++
++        if (display > 0 && std::abs(game) > 1 && std::abs(game) < display)
++          m_config.setOption(option, std::to_string(game));
++      }
++    }
++
++    m_config.merge(appConfig);
+     m_config.logOptions();
+ 
+     m_options = DxvkOptions(m_config);
+diff --color -ruN -x *.orig b/src/util/util_unmap.h c/src/util/util_unmap.h
+--- a/src/util/util_unmap.h
++++ b/src/util/util_unmap.h
+@@ -272,7 +272,7 @@
+      * \returns \c true if allocation is valid
+      */
+     explicit operator bool () const {
+-      return m_allocation > 0;;
++      return m_allocation >= 0;
+     }
+ 
+   private:
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -134,6 +134,10 @@
+ 
+     if (presentInterval == D3DPRESENT_INTERVAL_IMMEDIATE || (dwFlags & D3DPRESENT_FORCEIMMEDIATE))
+       presentInterval = 0;
++    else if (presentInterval == D3DPRESENT_INTERVAL_THREE)
++      presentInterval = 3;
++    else if (presentInterval == D3DPRESENT_INTERVAL_FOUR)
++      presentInterval = 4;
+ 
+     auto options = m_parent->GetOptions();
+ 
+@@ -1099,13 +1103,21 @@
+   void D3D9SwapChainEx::UpdateTargetFrameRate(uint32_t SyncInterval) {
+     double frameRate = double(m_parent->GetOptions()->maxFrameRate);
+ 
++    // At exactly the display's rate the swapchain fills up and each frame waits
++    // behind the others.
++    if (frameRate > 0.0)
++      frameRate *= 0.9995;
++
+     if (frameRate != -1.0) {
+-      if (frameRate == 0.0 && SyncInterval) {
+-        bool engageLimiter = SyncInterval > 1u || m_monitor;
++      // FIFO shows a frame every refresh, so a longer interval needs the limiter
++      // too. The slower of it and the configured limit applies.
++      double vsyncRate = SyncInterval ? m_displayRefreshRate / double(SyncInterval) : 0.0;
++      bool engageLimiter = frameRate == 0.0
++        ? SyncInterval > 1u || m_monitor
++        : SyncInterval > 1u && vsyncRate > 0.0 && vsyncRate < std::abs(frameRate);
+ 
+-        if (engageLimiter)
+-          frameRate = -m_displayRefreshRate / double(SyncInterval);
+-      }
++      if (engageLimiter)
++        frameRate = -vsyncRate;
+ 
+       // Head 0 paces presentation for the whole adapter group.
+       if (IsGroupSubordinate())
+diff --git a/src/dxgi/dxgi_swapchain.cpp b/src/dxgi/dxgi_swapchain.cpp
+--- a/src/dxgi/dxgi_swapchain.cpp
++++ b/src/dxgi/dxgi_swapchain.cpp
+@@ -1100,11 +1100,20 @@
+     // Use a negative number to indicate that the limiter should only
+     // be engaged if the target frame rate is actually exceeded
+     double frameRate = m_frameRateOption;
++
++    // At exactly the display's rate the swapchain fills up and each frame waits
++    // behind the others.
++    if (frameRate > 0.0)
++      frameRate *= 0.9995;
+ 
+     if (frameRate != -1.0) {
+-      if (SyncInterval && frameRate == 0.0)
+-        frameRate = -m_frameRateRefresh / double(SyncInterval);
++      // FIFO shows a frame every refresh, so a longer interval needs the limiter
++      // too. The slower of it and the configured limit applies.
++      double vsyncRate = SyncInterval ? m_frameRateRefresh / double(SyncInterval) : 0.0;
+ 
++      if (frameRate == 0.0 || (SyncInterval > 1u && vsyncRate > 0.0 && vsyncRate < std::abs(frameRate)))
++        frameRate = -vsyncRate;
++
+       if (m_frameRateLimit != frameRate) {
+         m_frameRateLimit = frameRate;
+         m_presenter2->SetTargetFrameRate(frameRate);
+diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -4948,8 +4948,8 @@
+           auto ctrSlotId = D3D11ShaderResourceMapping::computeUavCounterBinding(programType, 0);
+ 
+           for (uint32_t j = 0; j < cUsedBindings.stages[i].uavCount; j++) {
+-            ctx->bindResourceImageView(stages, uavSlotId, nullptr);
+-            ctx->bindResourceBufferView(stages, ctrSlotId, nullptr);
++            ctx->bindResourceImageView(stages, uavSlotId + j, nullptr);
++            ctx->bindResourceBufferView(stages, ctrSlotId + j, nullptr);
+           }
+         }
+       }

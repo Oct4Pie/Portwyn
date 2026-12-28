@@ -1,0 +1,24 @@
+Subject: [LOCAL] virtio-gpu: expose read-only upstream vblank timer identity
+
+Applies after upstream a036f5fceedb. This is a getter-only status marker,
+with no timer implementation or command-line toggle. The guest agent also
+checks that the source-release event override is disabled.
+
+--- a/drivers/gpu/drm/virtio/virtgpu_display.c
++++ b/drivers/gpu/drm/virtio/virtgpu_display.c
+@@ -35,6 +35,15 @@
+ #include <drm/drm_simple_kms_helper.h>
+ #include <drm/drm_vblank.h>
+ #include <drm/drm_vblank_helper.h>
++#include <linux/moduleparam.h>
++
++/* Getter only: a boot argument cannot disable the upstream timer. */
++static bool portwyn_refresh = true;
++static const struct kernel_param_ops portwyn_refresh_status_ops = {
++	.get = param_get_bool,
++};
++module_param_cb(portwyn_refresh, &portwyn_refresh_status_ops, &portwyn_refresh, 0400);
++MODULE_PARM_DESC(portwyn_refresh, "Read-only upstream a036f5fceedb vblank timer marker");
+ 
+ #include "virtgpu_drv.h"
+ 

@@ -1,0 +1,46 @@
+#!/usr/bin/python3 -I
+"""Steam's side of game identity: the launch's app ID and its installed build."""
+from pathlib import Path
+import re
+
+STORES = ('steam',)
+MANIFEST_LIMIT = 1024 * 1024
+
+
+def launch_title(env):
+    # Steam sets both; 0 means "not a Steam game" (Heroic sets 0).
+    value = env.get('STEAM_COMPAT_APP_ID') or env.get('SteamAppId') or ''
+    return ('steam', value) if re.fullmatch(r'[1-9][0-9]{0,9}', value) else None
+
+
+def libraries(home):
+    roots = [home / '.local/share/Steam', home / '.steam/steam']
+    seen = []
+    for root in roots:
+        apps = root / 'steamapps'
+        folders = apps / 'libraryfolders.vdf'
+        candidates = [apps]
+        try:
+            text = folders.read_text(errors='replace')[:MANIFEST_LIMIT]
+            candidates += [Path(path) / 'steamapps' for path in re.findall(r'"path"\s+"([^"\n]+)"', text)]
+        except OSError:
+            pass
+        for candidate in candidates:
+            if candidate not in seen:
+                seen.append(candidate)
+    return seen
+
+
+def installed_build(store, app, home):
+    for apps in libraries(Path(home)):
+        manifest = apps / ('appmanifest_%s.acf' % app)
+        try:
+            if manifest.is_symlink() or manifest.stat().st_size > MANIFEST_LIMIT:
+                continue
+            text = manifest.read_text(errors='replace')
+        except OSError:
+            continue
+        found = re.search(r'"buildid"\s+"([0-9]{1,24})"', text, re.I)
+        if found:
+            return found[1]
+    return None

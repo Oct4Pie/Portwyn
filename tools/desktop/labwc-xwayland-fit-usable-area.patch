@@ -1,0 +1,22 @@
+From: Portwyn contributors
+Subject: xwayland: fit positioned windows to the usable area
+Upstream: https://github.com/labwc/labwc/pull/3439
+
+Take the size constraint from labwc PR #3439 (0.20.0) for 0.9.8. A window
+that asks for a position (Steam restores its own) opened larger than the
+space between the top bar and the dock.
+
+--- a/src/xwayland.c
++++ b/src/xwayland.c
+@@ -786,9 +786,9 @@
+ 			XCB_ICCCM_SIZE_HINT_US_POSITION |
+ 			XCB_ICCCM_SIZE_HINT_P_POSITION));
+ 
+-	if (!has_position) {
+-		view_constrain_size_to_that_of_usable_area(view);
++	view_constrain_size_to_that_of_usable_area(view);
+ 
++	if (!has_position) {
+ 		if (view_is_floating(view)) {
+ 			view_place_by_policy(view,
+ 				/* allow_cursor */ true, rc.placement_policy);

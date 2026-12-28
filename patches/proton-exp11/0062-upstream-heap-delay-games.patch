@@ -1,0 +1,33 @@
+Subject: proton: Enable heapdelayfree for six more games
+
+Base: ValveSoftware/Proton 7d2df865ff88, after proton/0001
+Upstream: ValveSoftware/Proton, by Anna Lasky
+https://github.com/ValveSoftware/Proton/commit/d549a2efb27f09ccc4fadcd23be9e5c90e80c69b
+https://github.com/ValveSoftware/Proton/commit/48e4c26b102d007d520a95c6c341403c59cb4006
+https://github.com/ValveSoftware/Proton/commit/f7e96f2b2aa38246617369c62d084656c93092fd
+https://github.com/ValveSoftware/Proton/commit/6e9917cea5dfcaf456f6b6ae91a8483a931d6622
+https://github.com/ValveSoftware/Proton/commit/2e67211d2cd0e92679e54711c4d9cbef24e07828
+
+These games read memory after freeing it.
+
+diff --git a/proton b/proton
+index 4fa930a..c27ec0f 100644
+--- a/proton
++++ b/proton
+@@ -1373,10 +1373,16 @@ def default_compat_config():
+                 "212910", #Call of Duty: Black Ops II - Zombies
+                 "499100", #Dark Parables: The Exiled Prince Collector's Edition (499100)
+                 "1404090", #Trivia Tricks
++                "2230660", #Trivia Tricks Friend Pass
+                 "2052410", #WITCH ON THE HOLY NIGHT
+                 "789910", #Planet of the Apes: Last Frontier
+                 "1183470", #Imperiums: Greek Wars
+                 "876340", #VR Slots 3D
++                "373420", #Divinity: Original Sin - Enhanced Edition
++                "435150", #Divinity: Original Sin 2 - Definitive Edition
++                "470220", #UNO
++                "1157390", #King Arthur: Knight's Tale
++                "1281630", #Anno 1404 - History Edition
+                 ]:
+             ret.add("heapdelayfree")
+ 

@@ -1,0 +1,24 @@
+Subject: winex11.drv: Take the window class from PORTWYN_GAME_WINDOW_CLASS
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0040
+Upstream: local; the class name is a Valve addition
+
+Programs from other stores can then run without SteamAppId.
+
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 2babb64..fa49786 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1241,9 +1241,11 @@ static void set_initial_wm_hints( Display *display, Window window )
+     if ((class_hints = XAllocClassHint()))
+     {
+         static char steam_proton[] = "steam_proton";
+-        const char *app_id = getenv("SteamAppId");
++        const char *app_id = getenv("PORTWYN_GAME_WINDOW_CLASS");
+         char proton_app_class[128];
+ 
++        if (app_id && !strncmp(app_id, "steam_app_", 10)) app_id += 10;
++        else app_id = getenv("SteamAppId");
+         if(app_id && *app_id){
+             snprintf(proton_app_class, sizeof(proton_app_class), "steam_app_%s", app_id);
+             class_hints->res_name = proton_app_class;

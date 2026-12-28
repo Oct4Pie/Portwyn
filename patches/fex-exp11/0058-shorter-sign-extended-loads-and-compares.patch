@@ -1,0 +1,337 @@
+Subject: Emit shorter sign-extending loads and small compares
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0057
+Upstream: no report or fix found
+
+MOVSX from memory takes one instruction. With ordering on, only byte loads do.
+Byte and word compares with a constant don't shift when only equality or
+unsigned order is used. INC and DEC no longer save a carry that nothing
+changes.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index d7b716c..7a55f34 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -738,6 +738,31 @@ DEF_OP(LoadMem) {
+   }
+ }
+ 
++DEF_OP(LoadMemSext) {
++  const auto Op = IROp->C<IR::IROp_LoadMemSext>();
++  const auto Dst = GetReg(Node);
++  const auto MemReg = GetReg(Op->Addr);
++  const bool Is64Bit = IROp->Size == IR::OpSize::i64Bit;
++
++  if (Op->TSO) {
++    uint64_t Offset = 0;
++    if (!Op->Offset.IsInvalid()) {
++      bool IsInline = IsInlineConstant(Op->Offset, &Offset);
++      LOGMAN_THROW_A_FMT(IsInline, "expected immediate");
++    }
++    Is64Bit ? ldapursb(Dst.X(), MemReg, Offset) : ldapursb(Dst.W(), MemReg, Offset);
++    return;
++  }
++
++  const auto MemSrc = GenerateMemOperand(Op->AccessSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
++  switch (Op->AccessSize) {
++  case IR::OpSize::i8Bit: Is64Bit ? ldrsb(Dst.X(), MemSrc) : ldrsb(Dst.W(), MemSrc); break;
++  case IR::OpSize::i16Bit: Is64Bit ? ldrsh(Dst.X(), MemSrc) : ldrsh(Dst.W(), MemSrc); break;
++  case IR::OpSize::i32Bit: ldrsw(Dst.X(), MemSrc); break;
++  default: LOGMAN_MSG_A_FMT("Unhandled LoadMemSext size: {}", Op->AccessSize); break;
++  }
++}
++
+ DEF_OP(LoadMemPair) {
+   const auto Op = IROp->C<IR::IROp_LoadMemPair>();
+   const auto Addr = GetReg(Op->Addr);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index d7ca3ee..8049121 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1051,6 +1051,22 @@ void OpDispatchBuilder::ARPLOp(OpcodeArgs) {
+   StoreResultGPR_WithOpSize(Op, Op->Dest, FinalDest, Size);
+ }
+ 
++Ref OpDispatchBuilder::SignExtendLoad(IR::OpSize DstSize, IR::OpSize SrcSize, Ref Src) {
++  auto Header = GetOpHeader(WrapNode(Src));
++  // The handler for unaligned accesses only knows zero extending loads, but bytes never get there.
++  const bool TSO = Header->Op == OP_LOADMEMTSO && SrcSize == OpSize::i8Bit && CTX->HostFeatures.SupportsTSOImm9;
++  if ((Header->Op != OP_LOADMEM && !TSO) || Header->Size != SrcSize || Src->GetUses() != 0) {
++    return _Sbfe(DstSize, IR::OpSizeAsBits(SrcSize), 0, Src);
++  }
++
++  static_assert(offsetof(IR::IROp_LoadMem, OffsetScale) == offsetof(IR::IROp_LoadMemTSO, OffsetScale));
++  const auto Load = *Header->C<IR::IROp_LoadMem>();
++  Ref Result = _LoadMemSext(DstSize, SrcSize, UnwrapNode(Load.Addr), Load.Offset.IsInvalid() ? Invalid() : UnwrapNode(Load.Offset), Load.Align,
++                            Load.OffsetType, Load.OffsetScale, TSO);
++  Remove(Src);
++  return Result;
++}
++
+ void OpDispatchBuilder::MOVSXDOp(OpcodeArgs) {
+   // This instruction is a bit special
+   // if SrcSize == 2
+@@ -1070,7 +1086,7 @@ void OpDispatchBuilder::MOVSXDOp(OpcodeArgs) {
+     StoreResultGPR_WithOpSize(Op, Op->Dest, Src, Size);
+   } else if (Sext) {
+     // With REX.W then Sext
+-    Src = _Sbfe(OpSize::i64Bit, IR::OpSizeAsBits(Size), 0, Src);
++    Src = SignExtendLoad(OpSize::i64Bit, Size, Src);
+     StoreResultGPR(Op, Src);
+   } else {
+     // Without REX.W then Zext (store result implicitly zero extends)
+@@ -1086,7 +1102,7 @@ void OpDispatchBuilder::MOVSXOp(OpcodeArgs) {
+   // Sign-extend to DstSize and zero-extend to the register size, using a fast
+   // path for 32-bit dests where the native 32-bit Sbfe zero extends the top.
+   const auto DstSize = OpSizeFromDst(Op);
+-  Src = _Sbfe(DstSize == OpSize::i64Bit ? OpSize::i64Bit : OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Src);
++  Src = SignExtendLoad(DstSize == OpSize::i64Bit ? OpSize::i64Bit : OpSize::i32Bit, Size, Src);
+   StoreResultGPR(Op, Op->Dest, Src);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index fd4f34c..1d11683 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -405,6 +405,7 @@ public:
+   void RETFARIndirectOp(OpcodeArgs);
+   void TESTOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX);
+   void ARPLOp(OpcodeArgs);
++  Ref SignExtendLoad(IR::OpSize DstSize, IR::OpSize SrcSize, Ref Src);
+   void MOVSXDOp(OpcodeArgs);
+   void MOVSXOp(OpcodeArgs);
+   void MOVZXOp(OpcodeArgs);
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index a2dce88..34574d2 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -534,6 +534,17 @@
+         "DestSize": "Size"
+       },
+ 
++      "GPR = LoadMemSext OpSize:#DstSize, OpSize:$AccessSize, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale, i1:$TSO": {
++        "Desc": ["Loads a value from memory and sign extends it to DstSize.",
++                 "With TSO only for 8-bit values, which are never unaligned."],
++        "HasSideEffects": true,
++        "DestSize": "DstSize",
++        "EmitValidation": [
++          "DstSize == FEXCore::IR::OpSize::i32Bit || DstSize == FEXCore::IR::OpSize::i64Bit",
++          "!TSO || AccessSize == FEXCore::IR::OpSize::i8Bit"
++        ]
++      },
++
+       "SSA:$Value1, SSA:$Value2 = LoadMemPair RegisterClass:$Class, OpSize:#Size, GPR:$Addr, u32:$Offset": {
+         "Desc": ["Load a pair of values from memory."],
+         "DestSize": "Size",
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index dc44f16..7a55f22 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -10,6 +10,7 @@ $end_info$
+ #include "Interface/IR/Passes.h"
+ #include "Interface/IR/PassManager.h"
+ 
++#include <CodeEmitter/Emitter.h>
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/IR/IR.h>
+ #include <FEXCore/Utils/CompilerDefs.h>
+@@ -160,6 +161,8 @@ private:
+   CondClass X86ToArmFloatCond(CondClass X86);
+   bool ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG);
+   void OptimizeParity(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
++  void WidenCompare(IREmitter* IREmit, IRListView& CurrentIR, IROp_Header* IROp, Ref CodeNode);
++  void RemoveCarryRestores(IREmitter* IREmit, IRListView& CurrentIR, Ref Block);
+ };
+ 
+ unsigned DeadFlagCalculationEliminination::FlagsForCondClassType(CondClass Cond) {
+@@ -518,6 +521,64 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+   IREmit->Remove(CurrentIR.GetNode(PrevWrap));
+ }
+ 
++// Without N and V, comparing with a small constant needs no shift to the top of the register, and the constant fits the compare.
++void DeadFlagCalculationEliminination::WidenCompare(IREmitter* IREmit, IRListView& CurrentIR, IROp_Header* IROp, Ref CodeNode) {
++  auto Src2 = CurrentIR.GetOp<IR::IROp_Header>(IROp->Args[1]);
++  if (Src2->Op != OP_CONSTANT || CurrentIR.GetOp<IR::IROp_Header>(IROp->Args[0])->Op == OP_INLINECONSTANT) {
++    return;
++  }
++
++  const auto Bits = IR::OpSizeAsBits(IROp->Size);
++  const uint64_t Constant = Src2->C<IR::IROp_Constant>()->Constant & ((1ULL << Bits) - 1);
++  if (!ARMEmitter::IsImmAddSub(Constant)) {
++    return;
++  }
++
++  IREmit->SetWriteCursorBefore(CodeNode);
++  Ref Src1 = CurrentIR.GetNode(IROp->Args[0]);
++  auto Load = CurrentIR.GetOp<IR::IROp_Header>(IROp->Args[0]);
++  if ((Load->Op != OP_LOADMEM && Load->Op != OP_LOADMEMTSO) || Load->Size != IROp->Size) {
++    Src1 = IREmit->_Bfe(OpSize::i32Bit, Bits, 0, Src1);
++  }
++  IREmit->ReplaceNodeArgument(CodeNode, 0, Src1);
++  IREmit->ReplaceNodeArgument(CodeNode, 1, IREmit->_InlineConstant(Constant));
++  IROp->Size = OpSize::i32Bit;
++}
++
++// INC and DEC save CF and put it back. Once their flag write is gone, that does nothing.
++void DeadFlagCalculationEliminination::RemoveCarryRestores(IREmitter* IREmit, IRListView& CurrentIR, Ref Block) {
++  const auto IsInline = [&](OrderedNodeWrapper Node, uint64_t Value) {
++    auto Op = CurrentIR.GetOp<IR::IROp_Header>(Node);
++    return Op->Op == OP_INLINECONSTANT && Op->C<IR::IROp_InlineConstant>()->Constant == Value;
++  };
++
++  // The last copy of C, while C still has that value.
++  Ref Saved {};
++  for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
++    if (IROp->Op == OP_NZCVSELECT) {
++      auto Op = IROp->C<IR::IROp_NZCVSelect>();
++      if (Op->Cond == CondClass::UGE && IsInline(Op->TrueVal, 1) && IsInline(Op->FalseVal, 0)) {
++        Saved = CodeNode;
++      }
++    } else if (IROp->Op == OP_RMIFNZCV && Saved) {
++      auto Op = IROp->C<IR::IROp_RmifNZCV>();
++      if (Op->Mask == FLAG_C && Op->Rotate == 63 && CurrentIR.GetNode(Op->Src) == Saved) {
++        IREmit->Remove(CodeNode);
++        if (Saved->GetUses() == 0) {
++          IREmit->Remove(Saved);
++          Saved = nullptr;
++        }
++        continue;
++      }
++      if (Op->Mask & FLAG_C) {
++        Saved = nullptr;
++      }
++    } else if ((Classify(IROp).Write() & FLAG_C) || IR::ImplicitFlagClobber(IROp->Op)) {
++      Saved = nullptr;
++    }
++  }
++}
++
+ /**
+  * @brief This pass removes dead code locally.
+  */
+@@ -589,6 +650,10 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+           IROp->Op = OP_TESTZ;
+         }
+ 
++        if (!Eliminated && IROp->Op == OP_SUBNZCV && IROp->Size < OpSize::i32Bit && !(FlagsRead & (FLAG_N | FLAG_V))) {
++          WidenCompare(IREmit, CurrentIR, IROp, CodeNode);
++        }
++
+         FlagsRead &= ~Info.Write();
+ 
+         // If we eliminated the instruction, we eliminate its read too. This
+@@ -723,6 +788,10 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+     }
+   }
+ 
++  for (auto [Block, _] : CurrentIR.GetBlocks()) {
++    RemoveCarryRestores(IREmit, CurrentIR, Block);
++  }
++
+   // Fold compares into branches now that we're otherwise optimized. This needs
+   // to run after eliminating carries etc and it needs the global flag metadata.
+   // But it only needs to run once, we don't do it in the loop.
+diff --git a/unittests/ASM/FEX_bugs/SignedLoadsAndSmallCompares.asm b/unittests/ASM/FEX_bugs/SignedLoadsAndSmallCompares.asm
+new file mode 100644
+index 0000000..5ac0c01
+--- /dev/null
++++ b/unittests/ASM/FEX_bugs/SignedLoadsAndSmallCompares.asm
+@@ -0,0 +1,98 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0xffffffffffffff80",
++    "RBX": "0x00000000ffffff80",
++    "RCX": "0x112233445566ff80",
++    "RDX": "0xffffffffffff8001",
++    "RSI": "0x00000000ffff8001",
++    "RDI": "0xffffffff80000002",
++    "R8": "0x7f",
++    "R9": "0x3ff",
++    "R10": "0x7",
++    "R11": "0x5"
++  },
++  "MemoryRegions": {
++    "0x100000000": "4096"
++  }
++}
++%endif
++
++mov r15, 0x100000000
++mov dword [r15], 0x00000080
++mov dword [r15 + 4], 0x00008001
++mov dword [r15 + 8], 0x80000002
++mov byte [r15 + 16], 0x7f
++mov r14, 4
++
++; Sign-extending loads, with and without an offset or index
++movsx rax, byte [r15]
++movsx ebx, byte [r15]
++mov rcx, 0x1122334455667788
++movsx cx, byte [r15]
++movsx rdx, word [r15 + 4]
++movsx esi, word [r15 + r14]
++movsxd rdi, dword [r15 + r14 * 2]
++movsx r8, byte [r15 + 16]
++
++; Byte and word compares with constants. Upper bits must not count.
++xor r9d, r9d
++%macro check 3 ; bit, condition, label
++j%2 %3
++jmp %3_end
++%3: or r9d, 1 << %1
++%3_end:
++%endmacro
++mov r12d, 0x12345609
++cmp r12b, 9
++check 0, e, a0
++cmp r12b, 10
++check 1, b, a1
++cmp r12b, 8
++check 2, a, a2
++mov r12d, 0xff
++cmp r12b, -1
++check 3, e, a3
++cmp r12b, 0x80
++check 4, ae, a4
++mov r12d, 0xabcd0fff
++cmp r12w, 0xfff
++check 5, e, a5
++cmp r12w, 0x1000
++check 6, b, a6
++; Signed conditions need N and V
++mov r12d, 0x80
++cmp r12b, 1
++check 7, l, a7
++cmp r12b, 0
++check 8, ne, a8
++cmp byte [r15], 0x80
++check 9, e, a9
++cmp byte [r15], 0x81
++check 10, ae, a10
++
++; INC and DEC keep CF, whether or not the other flags are read
++xor r10d, r10d
++stc
++inc r10d
++dec r10d
++inc r10d
++adc r10d, 0 ; 2
++clc
++inc r10d
++adc r10d, 0 ; 3
++stc
++inc r10d
++mov r13d, 2
++l: dec r13d
++jnz l
++adc r10d, 2 ; 7
++mov r11d, 1
++stc
++dec r11d
++setz r11b
++setc r13b
++movzx r13d, r13b
++movzx r11d, r11b
++lea r11d, [r11 + r13 * 4]
++hlt

@@ -1,0 +1,39 @@
+Adjust positions after the geometry shader.
+
+The depth range and the Y flip were applied to the vertex shader's position.
+The geometry shader has to read that unchanged, and its own output was not
+adjusted.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0073.
+Upstream: no report or fix found.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index f77922e..8306505 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -7235,10 +7235,13 @@ void CompilerMSL::emit_custom_templates()
+ 
+ 			statement("void EmitVertex()");
+ 			begin_scope();
+-			if (options.vertex.flip_vert_y)
++			if (options.vertex.flip_vert_y || options.vertex.fixup_clipspace)
+ 			{
+ 				statement("V v = vertexData;");
+-				statement("v.gl_Position.y = -v.gl_Position.y; // Invert Y-axis for Metal");
++				if (options.vertex.fixup_clipspace)
++					statement("v.gl_Position.z = (v.gl_Position.z + v.gl_Position.w) * 0.5; // Adjust clip-space for Metal");
++				if (options.vertex.flip_vert_y)
++					statement("v.gl_Position.y = -v.gl_Position.y; // Invert Y-axis for Metal");
+ 				statement("meshOut.set_vertex(currentVertex++, v);");
+ 			}
+ 			else
+@@ -15505,7 +15508,8 @@ void CompilerMSL::emit_fixup()
+ 		if (needs_point_size_output && !writes_to_point_size)
+ 			statement(builtin_to_glsl(BuiltInPointSize, StorageClassOutput), " = ", format_float(msl_options.default_point_size), ";");
+ 
+-		if (is_vertex_like_shader() && !qual_pos_var_name.empty())
++		// A geometry shader reads the vertex shader's position unchanged. spvMeshStream adjusts what it emits.
++		if (is_vertex_like_shader() && !msl_options.for_mesh_pipeline && !qual_pos_var_name.empty())
+ 		{
+ 			if (options.vertex.fixup_clipspace)
+ 				statement(qual_pos_var_name, ".z = (", qual_pos_var_name, ".z + ", qual_pos_var_name,

@@ -1,0 +1,82 @@
+Subject: kk: size host image copies for both images
+
+vkCopyImageToImage took the size of its buffer from the source image alone. An
+invalid region from the guest could write past it. Slices of 4 GiB and more
+overflowed 32 bits there and in copies between buffers and images.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0337.
+Upstream: same code in Mesa main. No request found.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/kosmickrisp/vulkan/kk_image.c
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_copy.c b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_copy.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+@@ -66,7 +66,7 @@ vk_buffer_image_copy_to_mtl_buffer_image_copy(
+ 
+    const uint32_t buffer_stride_B =
+       util_format_get_stride(p_format, buffer_width);
+-   const uint32_t buffer_size_2d_B =
++   const uint64_t buffer_size_2d_B =
+       util_format_get_2d_size(p_format, buffer_stride_B, buffer_height);
+ 
+    /* Metal requires this value to be 0 for 2D images, otherwise the number of
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -1133,7 +1133,7 @@ vk_image_to_memory_copy_to_mtl_texture_memory_copy(
+ 
+    const uint32_t buffer_stride_B =
+       util_format_get_stride(p_format, buffer_width);
+-   const uint32_t buffer_size_2d_B =
++   const uint64_t buffer_size_2d_B =
+       util_format_get_2d_size(p_format, buffer_stride_B, buffer_height);
+ 
+    /* Metal requires this value to be 0 for 2D images, otherwise the number of
+@@ -1222,22 +1222,41 @@ kk_CopyMemoryToImage(UNUSED VkDevice device,
+    return VK_SUCCESS;
+ }
+ 
++/* Bytes of a tightly packed host copy */
++static uint64_t
++kk_host_copy_size_B(const struct kk_image *image,
++                    const VkImageSubresourceLayers *subresource,
++                    const VkExtent3D *extent)
++{
++   const VkImageToMemoryCopy region = {
++      .imageSubresource = *subresource,
++      .imageExtent = *extent,
++   };
++   const uint8_t plane =
++      kk_image_memory_aspects_to_plane(image, subresource->aspectMask);
++   return vk_image_to_memory_copy_to_mtl_texture_memory_copy(
++             &region, &image->planes[plane]).buffer_slice_size_B *
++          vk_image_subresource_layer_count(&image->vk, subresource);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ kk_CopyImageToImage(VkDevice device,
+                     const VkCopyImageToImageInfo *pCopyImageToImageInfo)
+ {
+    VK_FROM_HANDLE(kk_image, src, pCopyImageToImageInfo->srcImage);
++   VK_FROM_HANDLE(kk_image, dst, pCopyImageToImageInfo->dstImage);
+ 
+    /* Determine the buffer size required to satisfy all copies */
+    uint64_t buffer_size = 0;
+    for (uint32_t i = 0u; i < pCopyImageToImageInfo->regionCount; i++) {
+       const VkImageCopy2 *region = &pCopyImageToImageInfo->pRegions[i];
+ 
+-      uint8_t src_index =
+-         kk_image_aspects_to_plane(src, region->srcSubresource.aspectMask);
+-      struct kk_image_plane *src_plane = &src->planes[src_index];
+-
+-      buffer_size = MAX2(buffer_size, src_plane->layout.size_B);
++      /* The guest may pass images that differ. */
++      buffer_size = MAX3(buffer_size,
++                         kk_host_copy_size_B(src, &region->srcSubresource,
++                                             &region->extent),
++                         kk_host_copy_size_B(dst, &region->dstSubresource,
++                                             &region->extent));
+    }
+ 
+    /* Metal does not provide a direct image-to-image host copy, so we implement

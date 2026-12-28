@@ -1,0 +1,174 @@
+From: Portwyn contributors
+Subject: [LOCAL] scene: avoid damaging the desktop behind Pop Out
+
+Base: wlroots 0.20.3 with Portwyn patches 0001-0009.
+Upstream checked at f72f25fc3662. The desktop copy has to
+remain enabled for input, but only the capture scene should present
+the window or pace its frame callbacks. Treat the desktop buffer as
+occluded, including when its client replaces the buffer or sets alpha.
+Pace that scene on demand at the desktop refresh rate. Otherwise the
+consumer can drive the client at over 110 commits/s on a 60 Hz desktop.
+https://gitlab.freedesktop.org/wlroots/wlroots/-/merge_requests/5240
+https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/4083
+https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/4133
+https://github.com/labwc/labwc/issues/2968
+
+diff --git a/include/wlr/types/wlr_ext_image_capture_source_v1.h b/include/wlr/types/wlr_ext_image_capture_source_v1.h
+index 6cbbacf..a73180a 100644
+--- a/include/wlr/types/wlr_ext_image_capture_source_v1.h
++++ b/include/wlr/types/wlr_ext_image_capture_source_v1.h
+@@ -31,6 +31,7 @@ struct wlr_ext_image_capture_source_v1 {
+ 	struct wl_list resources; // wl_resource_get_link()
+ 
+ 	uint32_t width, height;
++	uint32_t portwyn_refresh_mhz;
+ 
+ 	uint32_t *shm_formats;
+ 	size_t shm_formats_len;
+diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
+index 6c627b1..7ced9b7 100644
+--- a/include/wlr/types/wlr_scene.h
++++ b/include/wlr/types/wlr_scene.h
+@@ -188,6 +188,7 @@ struct wlr_scene_buffer {
+ 	struct wlr_scene_output *primary_output;
+ 
+ 	float opacity;
++	bool portwyn_concealed;
+ 	enum wlr_scale_filter_mode filter_mode;
+ 	struct wlr_fbox src_box;
+ 	int dst_width, dst_height;
+@@ -554,6 +555,9 @@ void wlr_scene_buffer_set_transform(struct wlr_scene_buffer *scene_buffer,
+ void wlr_scene_buffer_set_opacity(struct wlr_scene_buffer *scene_buffer,
+ 	float opacity);
+ 
++void portwyn_scene_buffer_conceal(struct wlr_scene_buffer *scene_buffer,
++	bool concealed);
++
+ /**
+ * Sets the filter mode to use when scaling the buffer
+ */
+diff --git a/types/ext_image_capture_source_v1/scene.c b/types/ext_image_capture_source_v1/scene.c
+index 8eb86f4..106ddad 100644
+--- a/types/ext_image_capture_source_v1/scene.c
++++ b/types/ext_image_capture_source_v1/scene.c
+@@ -21,6 +21,9 @@ struct scene_node_source {
+ 	struct wlr_scene_output *scene_output;
+ 
+ 	size_t num_started;
++	struct wl_event_source *portwyn_timer;
++	int64_t portwyn_next_ns;
++	bool portwyn_waiting;
+ 
+ 	struct wl_listener node_destroy;
+ 	struct wl_listener scene_output_destroy;
+@@ -143,6 +146,13 @@ static void source_stop(struct wlr_ext_image_capture_source_v1 *base) {
+ 		return;
+ 	}
+ 
++	if (source->portwyn_timer) {
++		wl_event_source_remove(source->portwyn_timer);
++		source->portwyn_timer = NULL;
++	}
++	source->portwyn_waiting = false;
++	source->portwyn_next_ns = 0;
++
+ 	struct wlr_output_state state;
+ 	wlr_output_state_init(&state);
+ 	wlr_output_state_set_enabled(&state, false);
+@@ -274,6 +284,9 @@ static const struct wlr_output_impl output_impl = {
+ };
+ 
+ static void source_destroy(struct scene_node_source *source) {
++	if (source->portwyn_timer) {
++		wl_event_source_remove(source->portwyn_timer);
++	}
+ 	wl_list_remove(&source->node_destroy.link);
+ 	wl_list_remove(&source->scene_output_destroy.link);
+ 	wl_list_remove(&source->output_frame.link);
+@@ -296,13 +309,53 @@ static void source_handle_scene_output_destroy(struct wl_listener *listener, voi
+ 	wl_list_init(&source->scene_output_destroy.link);
+ }
+ 
++static void source_handle_output_frame(struct wl_listener *listener, void *data);
++
++static int portwyn_frame_ready(void *data) {
++	struct scene_node_source *source = data;
++	source->portwyn_waiting = false;
++	source_handle_output_frame(&source->output_frame, NULL);
++	return 0;
++}
++
++// The virtual output completes as soon as the consumer asks for another image.
++// Coalesce early requests until the next refresh, with no timer when idle.
++static bool portwyn_defer_capture(struct scene_node_source *source) {
++	if (source->portwyn_waiting) {
++		return true;
++	}
++	if (!source->base.portwyn_refresh_mhz) {
++		source->portwyn_next_ns = 0;
++		return false;
++	}
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	int64_t ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
++	int64_t period = 1000000000000LL / source->base.portwyn_refresh_mhz;
++	int64_t left = source->portwyn_next_ns - ns;
++	if (left > 0) {
++		if (!source->portwyn_timer) {
++			source->portwyn_timer = wl_event_loop_add_timer(source->output.event_loop,
++				portwyn_frame_ready, source);
++		}
++		if (source->portwyn_timer && wl_event_source_timer_update(source->portwyn_timer,
++				(int)((left + 999999) / 1000000)) == 0) {
++			source->portwyn_waiting = true;
++			return true;
++		}
++	}
++	source->portwyn_next_ns = (left <= -period || left > 0 ? ns : source->portwyn_next_ns) + period;
++	return false;
++}
++
+ static void source_handle_output_frame(struct wl_listener *listener, void *data) {
+ 	struct scene_node_source *source = wl_container_of(listener, source, output_frame);
+ 	if (source->scene_output == NULL) {
+ 		return;
+ 	}
+ 
+-	if (!wlr_scene_output_needs_frame(source->scene_output)) {
++	if (!wlr_scene_output_needs_frame(source->scene_output) ||
++			portwyn_defer_capture(source)) {
+ 		return;
+ 	}
+ 
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+index 1242c77..5598371 100644
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -591,7 +591,10 @@ static bool scene_node_update_iterator(struct wlr_scene_node *node,
+ 	pixman_region32_intersect_rect(&node->visible, &node->visible,
+ 		lx, ly, box.width, box.height);
+ 
+-	if (data->calculate_visibility) {
++	if (node->type == WLR_SCENE_NODE_BUFFER &&
++			wlr_scene_buffer_from_node(node)->portwyn_concealed) {
++		pixman_region32_clear(&node->visible);
++	} else if (data->calculate_visibility) {
+ 		pixman_region32_t opaque;
+ 		pixman_region32_init(&opaque);
+ 		scene_node_opaque_region(node, lx, ly, &opaque);
+@@ -1135,6 +1138,15 @@ void wlr_scene_buffer_set_opacity(struct wlr_scene_buffer *scene_buffer,
+ 	scene_node_update(&scene_buffer->node, NULL);
+ }
+ 
++void portwyn_scene_buffer_conceal(struct wlr_scene_buffer *scene_buffer,
++		bool concealed) {
++	if (scene_buffer->portwyn_concealed == concealed) {
++		return;
++	}
++	scene_buffer->portwyn_concealed = concealed;
++	scene_node_update(&scene_buffer->node, NULL);
++}
++
+ void wlr_scene_buffer_set_filter_mode(struct wlr_scene_buffer *scene_buffer,
+ 		enum wlr_scale_filter_mode filter_mode) {
+ 	if (scene_buffer->filter_mode == filter_mode) {

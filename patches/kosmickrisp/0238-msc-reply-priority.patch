@@ -1,0 +1,36 @@
+Subject: [PATCH] kk: keep converter priority until the reply is sent
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn MSC through 0237
+
+A blocked draw needs the reply bytes. Keep its request eligible for
+promotion through encoding and sending, including a rejected compile.
+Sample the send time before clearing priority so the profiler still
+excludes teardown. Leave the next request and idle worker at background
+priority. The response protocol and shader output are unchanged.
+
+Portwyn MSC only. Upstream checked
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/41842
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/16881
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -840,6 +840,5 @@ kk_msc_worker_run(int input, int output)
+          }
+          int64_t compiled_at = profile ? msc_worker_now() : 0;
+-         msc_request_qos_end();
+          msc_worker_result = NULL;
+          if (ok && (compiled.out_of_memory || !compiled.size)) {
+             reason = "MSC worker AIR serialization failed";
+@@ -864,8 +863,10 @@ kk_msc_worker_run(int input, int output)
+          if (bad_rejection) blob_write_uint32(&response, UINT32_MAX);
+          int64_t encoded_at = profile ? msc_worker_now() : 0;
+          bool sent = !response.out_of_memory && msc_worker_send(output, response.data, response.size, 0);
++         int64_t sent_at = profile ? msc_worker_now() : 0;
++         /* A waiting draw still needs the response, even on rejection. */
++         msc_request_qos_end();
+          if (profile) {
+-            int64_t sent_at = msc_worker_now();
+             fprintf(stderr, "PORTWYN_KK_MSC_WORKER_PROFILE phase=child pid=%d sequence=%llu "
+                     "start_ns=%lld prepare_ns=%lld compile_ns=%lld encode_ns=%lld "
+                     "send_ns=%lld service_ns=%lld request_bytes=%u response_bytes=%zu "

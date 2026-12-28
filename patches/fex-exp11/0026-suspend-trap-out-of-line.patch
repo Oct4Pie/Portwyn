@@ -1,0 +1,91 @@
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0025
+Upstream: https://github.com/FEX-Emu/FEX/commit/bc097d2272 touches this code
+
+Every block took a branch over its suspend trap. Move the trap to the end and
+pass the distance back in TMP1, which is X10 on ARM64EC and X0 on WOW64. Both
+Windows modules must be built with this.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -795,13 +795,10 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+   }
+ 
+ #ifdef _WIN32
+-  static constexpr uint16_t SuspendMagic {0xCAFE};
+-
++  // The trap is out of line, so that the check isn't a taken branch.
++  auto& Stub = SuspendStubs.emplace_back(SuspendStub {.Check = GetCursorAddress<uint64_t>()});
+   ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
+-  ARMEmitter::ForwardLabel l_NoSuspend;
+-  (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
+-  brk(SuspendMagic);
+-  (void)Bind(&l_NoSuspend);
++  cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, &Stub.Label);
+ #endif
+ }
+ 
+@@ -1095,6 +1092,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   JumpTargets.clear();
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
++  SuspendStubs.clear();
+   AFPStubs.clear();
+   FindAFPReadyBlocks();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+@@ -1263,6 +1261,17 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     b_OrRestart(&Stub.Return);
+   }
+ 
++#ifdef _WIN32
++  for (auto& Stub : SuspendStubs) {
++    BindOrRestart(&Stub.Label);
++    // The handler moves the PC back by TMP1, as RIP is reconstructed from the place of the check.
++    const auto Trap = GetCursorAddress<uint64_t>() + 8;
++    movz(ARMEmitter::Size::i32Bit, TMP1, (Trap - Stub.Check) & 0xffff);
++    movk(ARMEmitter::Size::i32Bit, TMP1, (Trap - Stub.Check) >> 16, 16);
++    brk(0xCAFE);
++  }
++#endif
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -103,6 +103,12 @@ private:
+ 
+   fextl::map<IR::NodeID, ARMEmitter::BiDirectionalLabel> CallReturnTargets;
+ 
++  struct SuspendStub {
++    ARMEmitter::ForwardLabel Label;
++    uint64_t Check;
++  };
++  fextl::vector<SuspendStub> SuspendStubs;
++
+   struct AFPStub {
+     ARMEmitter::ForwardLabel Label;
+     ARMEmitter::BackwardLabel Return;
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1333,6 +1333,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+   // The JIT (in CompileBlock) emits code to check the suspend doorbell at the start of every block, and run the following instruction if it is set:
+   static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
+   if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && *reinterpret_cast<uint32_t*>(NativeContext->Pc) == SuspendTrapMagic) {
++    NativeContext->Pc -= NativeContext->X10; // Back to the check, see EmitJITCode
+     Exception::ReconstructThreadState(Thread, *NativeContext);
+     *NativeContext = Exception::StoreStateToPackedECContext(Thread, NativeContext->Fpcr, NativeContext->Fpsr);
+     LogMan::Msg::DFmt("Suspending: RIP: {:X} SP: {:X}", NativeContext->Pc, NativeContext->Sp);
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -456,6 +456,7 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
+     return false;
+   }
+ 
++  Context->Pc -= Context->X0; // Back to the check, see EmitJITCode
+   // Since interrupts only happen at the start of blocks, the reconstructed state should be entirely accurate
+   ReconstructThreadState(Context);
+   FlushThreadStateContext();

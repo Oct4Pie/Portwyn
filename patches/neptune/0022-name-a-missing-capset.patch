@@ -1,0 +1,90 @@
+Subject: neptune: say why DXMT can't start, and don't fall back to vtest
+
+Base: osy/virtio-win-mesa 9af316b3d8690c6f8a3026e4e88bd8035362d0b1 after 0021.
+Upstream: osy/virtio-win-mesa main still falls back to vtest.
+
+Without the Neptune capset the last lines of the log were about
+/tmp/.virgl_test, a test server that no game has. Try it only with
+NPT_DEBUG=force_vtest. Log a missing capset once, as an error with the errno.
+
+diff --git a/src/virtio/neptune/npt_device.c b/src/virtio/neptune/npt_device.c
+index 9e799d0..a9d0f15 100644
+--- a/src/virtio/neptune/npt_device.c
++++ b/src/virtio/neptune/npt_device.c
+@@ -284,14 +284,12 @@ npt_device_create(void)
+    if (!dev)
+       return NULL;
+ 
+-   /* virtgpu inside a VM, vtest otherwise.  NPT_DEBUG=force_vtest skips
+-    * the virtgpu probe so the guest can be tested over a local
+-    * virgl_test_server (Neptune capset) Unix socket even when a
+-    * /dev/dri/renderDxxx is present. */
+-   if (!NPT_DEBUG(FORCE_VTEST))
+-      dev->renderer = npt_renderer_create_virtgpu();
+-   if (!dev->renderer)
++   /* NPT_DEBUG=force_vtest tests the guest against a local virgl_test_server
++    * (Neptune capset).  It is no fallback: a game's guest has no such server. */
++   if (NPT_DEBUG(FORCE_VTEST))
+       dev->renderer = npt_renderer_create_vtest();
++   else
++      dev->renderer = npt_renderer_create_virtgpu();
+    if (!dev->renderer) {
+       npt_log("failed to create renderer");
+       free(dev);
+diff --git a/src/virtio/neptune/npt_renderer_virtgpu_wine.c b/src/virtio/neptune/npt_renderer_virtgpu_wine.c
+index 795dbf6..a1ba742 100644
+--- a/src/virtio/neptune/npt_renderer_virtgpu_wine.c
++++ b/src/virtio/neptune/npt_renderer_virtgpu_wine.c
+@@ -338,9 +338,15 @@ npt_renderer_create_virtgpu(void)
+ 
+    struct npt_capset capset;
+    memset(&capset, 0, sizeof(capset));
+-   if (unixlib_virtgpu_get_caps(drm_fd, NPT_CAPSET_ID, 0,
+-                                &capset, sizeof(capset))) {
+-      npt_debug("virtgpu: failed to get Neptune capset");
++   int rc = unixlib_virtgpu_get_caps(drm_fd, NPT_CAPSET_ID, 0,
++                                     &capset, sizeof(capset));
++   if (rc) {
++      /* A game may ask for a device many times. */
++      static LONG told;
++      if (!InterlockedExchange(&told, 1))
++         npt_log("error: the virtual GPU has no Neptune (capset %u: %d), so "
++                 "DXMT can't start. Portwyn adds it at startup when a saved "
++                 "graphics setting needs it.", (unsigned)NPT_CAPSET_ID, rc);
+       npt_wine_unixlib_close(drm_fd);
+       return NULL;
+    }
+@@ -352,8 +358,9 @@ npt_renderer_create_virtgpu(void)
+       return NULL;
+    }
+ 
+-   if (unixlib_virtgpu_context_init(drm_fd, NPT_CAPSET_ID)) {
+-      npt_debug("virtgpu: context init failed");
++   rc = unixlib_virtgpu_context_init(drm_fd, NPT_CAPSET_ID);
++   if (rc) {
++      npt_debug("virtgpu: context init failed: %d", rc);
+       npt_wine_unixlib_close(drm_fd);
+       return NULL;
+    }
+diff --git a/src/virtio/neptune/nptunix/npt_unix_virtgpu.c b/src/virtio/neptune/nptunix/npt_unix_virtgpu.c
+index 3a7f0d4..7893e0a 100644
+--- a/src/virtio/neptune/nptunix/npt_unix_virtgpu.c
++++ b/src/virtio/neptune/nptunix/npt_unix_virtgpu.c
+@@ -67,7 +67,7 @@ NTSTATUS npt_do_virtgpu_get_caps(void *args)
+       .addr = (uintptr_t)p->capset,
+       .size = p->size,
+    };
+-   p->result = drmIoctl(p->fd, DRM_IOCTL_VIRTGPU_GET_CAPS, &gc);
++   p->result = drmIoctl(p->fd, DRM_IOCTL_VIRTGPU_GET_CAPS, &gc) ? -errno : 0;
+    return STATUS_SUCCESS;
+ }
+ 
+@@ -83,7 +83,7 @@ NTSTATUS npt_do_virtgpu_context_init(void *args)
+       .num_params = 3,
+       .ctx_set_params = (uintptr_t)params,
+    };
+-   p->result = drmIoctl(p->fd, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &ci);
++   p->result = drmIoctl(p->fd, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &ci) ? -errno : 0;
+    return STATUS_SUCCESS;
+ }
+ 

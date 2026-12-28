@@ -1,0 +1,173 @@
+Subject: kk: build shaders the converter gets wrong as Metal text
+
+- Image writes in tessellation and geometry stages. 0145 did this for vertex
+  shaders: a later image reader can stall until the GPU times out. Image
+  atomics count too.
+- Loads and stores through a selected buffer or a cast shared pointer.
+- Struct variables between the two tessellation stages.
+- More than 30 descriptor sets, which ended the compile worker.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0268.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -2305,19 +2305,25 @@ kk_msc_preflight_resources(struct kk_device *dev, const struct vk_shader_compile
+    nir_foreach_function_impl(impl, info->nir) {
+       nir_foreach_block(block, impl) {
+          nir_foreach_instr(instr, block) {
+-            if (info->stage == MESA_SHADER_VERTEX &&
++            if (info->stage != MESA_SHADER_FRAGMENT && info->stage != MESA_SHADER_COMPUTE &&
+                 instr->type == nir_instr_type_intrinsic) {
+-               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+-               if (op == nir_intrinsic_image_store ||
+-                   op == nir_intrinsic_image_deref_store ||
+-                   op == nir_intrinsic_bindless_image_store) {
+-                  /* Vertex image stores can stall later image consumers on the
+-                   * MSC path. Reject before cache lookup or conversion so the
+-                   * caller can select the complete MSL pipeline. Compute and
+-                   * fragment image stores, and vertex SSBO writes, stay on MSC.
+-                   */
++               switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++               case nir_intrinsic_image_store:
++               case nir_intrinsic_image_deref_store:
++               case nir_intrinsic_bindless_image_store:
++               case nir_intrinsic_image_atomic:
++               case nir_intrinsic_image_atomic_swap:
++               case nir_intrinsic_image_deref_atomic:
++               case nir_intrinsic_image_deref_atomic_swap:
++               case nir_intrinsic_bindless_image_atomic:
++               case nir_intrinsic_bindless_image_atomic_swap:
++                  /* Image writes before the fragment stage can stall later
++                   * image consumers on the MSC path. Refuse before the cache
++                   * lookup so the caller builds the whole pipeline as MSL. */
+                   *reason = "vertex image stores require MSL";
+                   return false;
++               default:
++                  break;
+                }
+             }
+             nir_def *sparse = msc_sparse_result(instr);
+@@ -2795,6 +2801,62 @@ msc_preflight_loop_policy(struct vk_shader_compile_info *info,
+    return ok;
+ }
+ 
++static bool
++msc_scalar_selects_handle(nir_scalar s, unsigned depth)
++{
++   s = nir_scalar_chase_movs(s);
++   nir_instr *instr = nir_def_instr(s.def);
++   if (instr->type == nir_instr_type_intrinsic)
++      return depth && nir_instr_as_intrinsic(instr)->intrinsic ==
++                         nir_intrinsic_load_vulkan_descriptor;
++   if (depth == 4) return true;
++   if (instr->type == nir_instr_type_phi) {
++      nir_foreach_phi_src(src, nir_instr_as_phi(instr))
++         if (msc_scalar_selects_handle(nir_get_scalar(src->src.ssa, s.comp), depth + 1))
++            return true;
++      return false;
++   }
++   return nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel &&
++          (msc_scalar_selects_handle(nir_scalar_chase_alu_src(s, 1), depth + 1) ||
++           msc_scalar_selects_handle(nir_scalar_chase_alu_src(s, 2), depth + 1));
++}
++
++/* DXIL can't select between resource handles or groupshared pointers. */
++static bool
++msc_selects_pointer(nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_deref) {
++               nir_deref_instr *deref = nir_instr_as_deref(instr);
++               if (deref->deref_type == nir_deref_type_cast &&
++                   nir_deref_mode_is(deref, nir_var_mem_shared) &&
++                   !nir_deref_instr_parent(deref))
++                  return true;
++               continue;
++            }
++            if (instr->type != nir_instr_type_intrinsic) continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            unsigned src;
++            switch (intr->intrinsic) {
++            case nir_intrinsic_load_ssbo:
++            case nir_intrinsic_ssbo_atomic:
++            case nir_intrinsic_ssbo_atomic_swap:
++            case nir_intrinsic_get_ssbo_size:
++            case nir_intrinsic_load_ubo:
++            case nir_intrinsic_load_ubo_vec4: src = 0; break;
++            case nir_intrinsic_store_ssbo: src = 1; break;
++            default: continue;
++            }
++            if (msc_scalar_selects_handle(nir_get_scalar(intr->src[src].ssa, 0), 0))
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
+ static bool
+ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info *info,
+                 const struct vk_graphics_pipeline_state *state,
+@@ -2981,6 +3043,10 @@ passes_done:
+    };
+    dxil_spirv_nir_lower_bindless(nir, &bindless);
+    nir_shader_intrinsics_pass(nir, msc_lower_ssbo_select_bounds, nir_metadata_none, NULL);
++   if (msc_selects_pointer(nir)) {
++      *reason = "MSC selected buffer pointer unsupported";
++      goto done;
++   }
+    const uint32_t emulation = msc_effective_emulation(dev);
+    msc_audit_lowering(nir, "before-texture-emulation");
+    if (dev->vk.enabled_features.samplerFilterMinmax &&
+@@ -3921,6 +3987,7 @@ msc_tess_negative_load(struct kk_device *dev, const uint8_t key[32])
+ {
+    static const char *const reasons[] = {
+       "Metal mesh PSO creation failed",
++      "MSC tessellation struct interface unsupported",
+       "MSC compiler worker exceeded its memory limit",
+    };
+    struct kk_msc_cache_record record;
+@@ -3940,6 +4007,7 @@ static void
+ msc_tess_negative_store(struct kk_device *dev, const uint8_t key[32], const char *reason)
+ {
+    if (strcmp(reason, "Metal mesh PSO creation failed") &&
++       strcmp(reason, "MSC tessellation struct interface unsupported") &&
+        strcmp(reason, "MSC compiler worker exceeded its memory limit"))
+       return;
+    char payload[160];
+@@ -4091,6 +4159,17 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+    }
+    for (unsigned i = 0; !cached && ok && i < count; i++)
+       nir_shader_gather_info(post[i], nir_shader_get_entrypoint(post[i]));
++   for (unsigned i = 0; !cached && ok && i < count; i++) {
++      const nir_variable_mode mode = (int)i == tcs ? nir_var_shader_out :
++                                     (int)i == tes_index ? nir_var_shader_in : 0;
++      if (!mode) continue;
++      nir_foreach_variable_with_modes(var, post[i], mode) {
++         if (!glsl_type_is_struct_or_ifc(glsl_without_array(var->type))) continue;
++         /* The DXIL signature has one element per variable. */
++         *reason = "MSC tessellation struct interface unsupported";
++         ok = false;
++      }
++   }
+    if (!cached && ok && getenv("PORTWYN_KK_MSC_TESS_DEBUG"))
+       for (unsigned i = 1; i < count; i++) {
+          fprintf(stderr, "PORTWYN_KK_MSC_TESS_DEBUG prelink stage=%u patch_out=%x patch_in=%x\n", linked[i].stage,
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -438,6 +438,11 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+                        uint32_t emulation)
+ {
+    *rejection = 0;
++   /* The worker exits on a request with more sets. */
++   if (info->set_layout_count > 30) {
++      *reason = "MSC descriptor set count unsupported";
++      return false;
++   }
+    int64_t deadline = msc_worker_deadline();
+    bool profile = msc_worker_profile_enabled();
+    int64_t started = profile ? msc_worker_now() : 0;

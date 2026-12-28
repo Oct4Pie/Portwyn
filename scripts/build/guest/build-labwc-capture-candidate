@@ -1,0 +1,27 @@
+#!/bin/sh
+# Build the desktop compositor alone and export its prefix. The runtime
+# builder installs the same image; this is for checks and disposable seeds.
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+output="$project_dir/build/runtime/labwc-capture-unqualified"
+docker build --platform linux/arm64 --target labwc-build \
+    -t portwyn-labwc-build-base:0.9.8 -f "$project_dir/tools/containers/runtime-arm64.Dockerfile" "$project_dir/tools"
+docker build --platform linux/arm64 -t portwyn-labwc-capture:unqualified \
+    --build-arg PORTWYN_LABWC_BUILD_BASE=portwyn-labwc-build-base:0.9.8 \
+    --build-context "wlroots-patches=$project_dir/patches/wlroots" \
+    -f "$project_dir/tools/desktop/labwc-capture-candidate.Dockerfile" "$project_dir/tools/desktop"
+container=$(docker create --platform linux/arm64 portwyn-labwc-capture:unqualified)
+trap 'docker rm "$container" >/dev/null 2>&1 || true' EXIT
+trap 'exit 1' HUP INT TERM
+rm -rf "$output/root"
+mkdir -p "$output/root/opt/portwyn"
+docker cp "$container:/out/opt/portwyn/labwc-capture-unqualified" "$output/root/opt/portwyn/"
+{
+    cat "$output/root/opt/portwyn/labwc-capture-unqualified/share/doc/portwyn-build/build.lock"
+    printf 'cursor_disable_fix=not-applied\n'
+    docker inspect --format 'builder_image={{.Id}}' portwyn-labwc-capture:unqualified
+    shasum -a 256 "$project_dir/tools/containers/runtime-arm64.Dockerfile" "$project_dir/tools/desktop/labwc-capture-candidate.Dockerfile"
+    cat "$output/root/opt/portwyn/labwc-capture-unqualified/share/doc/portwyn-build/source.sha256"
+} > "$output/build.lock"
+(cd "$output/root" && find opt -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256) > "$output/artifacts.sha256"
+printf '%s\n' "$output"

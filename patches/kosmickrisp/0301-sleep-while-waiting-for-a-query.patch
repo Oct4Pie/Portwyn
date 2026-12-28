@@ -1,0 +1,91 @@
+Subject: kk: sleep while waiting for a query
+
+Waiting for a query polled for two seconds and then reported a lost device, also
+when the GPU was only busy. The wait now sleeps until a commit finishes. The
+two seconds count only while nothing is running, which is a query that nothing
+submitted will write.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0300.
+
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -19,6 +19,7 @@
+ #include "kk_physical_device.h"
+ #include "kk_msc.h"
+ #include "kk_query_table.h"
++#include "kk_retire.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+@@ -769,18 +770,28 @@ static VkResult
+ kk_query_wait_for_available(struct kk_device *dev, struct kk_query_pool *pool,
+                             uint32_t query)
+ {
+-   uint64_t abs_timeout_ns = os_time_get_absolute_timeout(KK_QUERY_TIMEOUT);
+-
+-   while (os_time_get_nano() < abs_timeout_ns) {
+-      if (kk_query_is_available(dev, pool, query))
+-         return VK_SUCCESS;
++   /* Metal reports a hung GPU as a commit error, so work that is still running
++    * is only slow. The timeout is for queries nothing submitted will write. */
++   uint64_t idle_since = os_time_get_nano();
++   uint64_t sleep_ns = 20000;
+ 
++   while (!kk_query_is_available(dev, pool, query)) {
+       VkResult status = vk_device_check_status(&dev->vk);
+       if (status != VK_SUCCESS)
+          return status;
++
++      const bool busy = kk_retire_wait_commit(dev, sleep_ns);
++      sleep_ns = MIN2(sleep_ns * 2, 1000000);
++
++      const uint64_t now = os_time_get_nano();
++      if (busy)
++         idle_since = now;
++      else if (now - idle_since > KK_QUERY_TIMEOUT &&
++               !kk_query_is_available(dev, pool, query))
++         return vk_device_set_lost(&dev->vk, "query timeout");
+    }
+ 
+-   return vk_device_set_lost(&dev->vk, "query timeout");
++   return VK_SUCCESS;
+ }
+ 
+ static void
+diff --git a/src/kosmickrisp/vulkan/kk_retire.c b/src/kosmickrisp/vulkan/kk_retire.c
+--- a/src/kosmickrisp/vulkan/kk_retire.c
++++ b/src/kosmickrisp/vulkan/kk_retire.c
+@@ -188,6 +188,18 @@ kk_retire_object(struct kk_device *dev, mtl_allocation *resident, void *object)
+    kk_release_now(dev, resident, object);
+ }
+ 
++bool
++kk_retire_wait_commit(struct kk_device *dev, uint64_t timeout_ns)
++{
++   struct kk_retire *retire = dev->retire;
++
++   mtx_lock(&retire->mutex);
++   const bool busy = retire->untracked || !list_is_empty(&retire->commits);
++   kk_retire_wait_locked(retire, os_time_get_nano() + timeout_ns);
++   mtx_unlock(&retire->mutex);
++   return busy;
++}
++
+ void
+ kk_retire_reclaim(struct kk_device *dev)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_retire.h b/src/kosmickrisp/vulkan/kk_retire.h
+--- a/src/kosmickrisp/vulkan/kk_retire.h
++++ b/src/kosmickrisp/vulkan/kk_retire.h
+@@ -31,6 +31,10 @@ void kk_retire_object(struct kk_device *dev, mtl_allocation *resident,
+ /* Waits, for at most a second, for what has been released so far. */
+ void kk_retire_reclaim(struct kk_device *dev);
+ 
++/* Sleeps until a commit finishes, for at most timeout_ns. Returns whether any
++ * was unfinished. */
++bool kk_retire_wait_commit(struct kk_device *dev, uint64_t timeout_ns);
++
+ /* A submit the submit thread has yet to commit counts as unfinished. NULL if
+  * out of memory: objects are then kept until the device is destroyed. */
+ struct kk_commit *kk_retire_push(struct kk_device *dev);

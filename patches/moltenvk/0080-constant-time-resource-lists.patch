@@ -1,0 +1,313 @@
+Remove buffers and images from their lists without a search.
+
+Destroying a buffer searched the device's list of all resources, the list of
+buffers with an address and the list of buffers in the same memory. OpenGL
+games that replace buffers while drawing spent most of their driver time there.
+Objects now keep their position in each list. The order, the locks and what
+happens to an object that isn't in a list stay the same.
+
+A barrier for host reads also visited every resource, although none needs a
+sync with unified memory. It now stops there.
+
+The images bound to one memory are still searched: they are few.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0079.
+Upstream: no report or fix found; main 5189f8de still searches.
+Open https://github.com/KhronosGroup/MoltenVK/pull/2902 and
+https://github.com/KhronosGroup/MoltenVK/pull/2937 change how the list of
+buffers with an address is used, not how it is searched.
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.h b/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.h
+index 2a4bbe0..291fee1 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.h
+@@ -85,6 +85,7 @@ public:
+ 	void destroy() override;
+ 
+ protected:
++	friend class MVKDevice;
+ 	friend class MVKDeviceMemory;
+ 
+ 	void propagateDebugName() override;
+@@ -95,6 +96,8 @@ protected:
+ 
+ 	VkBufferUsageFlags2 _usage;
+ 	id<MTLBuffer> _mtlBuffer = nil;
++	uint32_t _addressableListPosition = 0;
++	uint32_t _memoryListPosition = 0;
+     std::mutex _lock;
+ };
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+index 9899c35..6ebeaae 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+@@ -24,6 +24,7 @@
+ #include "MVKLayers.h"
+ #include "MVKObjectPool.h"
+ #include "MVKSmallVector.h"
++#include "MVKResourceList.h"
+ #include "MVKPixelFormats.h"
+ #include "MVKOSExtensions.h"
+ #include "mvk_datatypes.hpp"
+@@ -1083,8 +1084,8 @@ protected:
+ 	MVKPerformanceStatistics _performanceStats;
+     MVKCommandResourceFactory* _commandResourceFactory = nullptr;
+ 	MVKSmallVector<MVKSmallVector<MVKQueue*, kMVKQueueCountPerQueueFamily>, kMVKQueueFamilyCount> _queuesByQueueFamilyIndex;
+-	MVKSmallVector<MVKResource*> _resources;
+-	MVKSmallVector<MVKBuffer*> _gpuAddressableBuffers;
++	MVKResourceList<MVKResource> _resources;
++	MVKResourceList<MVKBuffer> _gpuAddressableBuffers;
+ 	MVKSmallVector<MVKPrivateDataSlot*> _privateDataSlots;
+ 	MVKSmallVector<bool> _privateDataSlotsAvailability;
+ 	MVKSmallVector<MVKSemaphoreImpl*> _awaitingSemaphores;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index d934a5d..0bf6790 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -4687,9 +4687,9 @@ MVKBuffer* MVKDevice::addBuffer(MVKBuffer* mvkBuff) {
+ 	if ( !mvkBuff ) { return mvkBuff; }
+ 
+ 	lock_guard<mutex> lock(_rezLock);
+-	_resources.push_back(mvkBuff);
++	_resources.add(mvkBuff, mvkBuff->_deviceListPosition);
+ 	if (mvkIsAnyFlagEnabled(mvkBuff->getUsage(), VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)) {
+-		_gpuAddressableBuffers.push_back(mvkBuff);
++		_gpuAddressableBuffers.add(mvkBuff, mvkBuff->_addressableListPosition);
+ 	}
+ 	return mvkBuff;
+ }
+@@ -4698,16 +4698,16 @@ MVKBuffer* MVKDevice::removeBuffer(MVKBuffer* mvkBuff) {
+ 	if ( !mvkBuff ) { return mvkBuff; }
+ 
+ 	lock_guard<mutex> lock(_rezLock);
+-	mvkRemoveFirstOccurance(_resources, mvkBuff);
++	_resources.remove(mvkBuff, mvkBuff->_deviceListPosition);
+ 	if (mvkIsAnyFlagEnabled(mvkBuff->getUsage(), VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)) {
+-		mvkRemoveFirstOccurance(_gpuAddressableBuffers, mvkBuff);
++		_gpuAddressableBuffers.remove(mvkBuff, mvkBuff->_addressableListPosition);
+ 	}
+ 	return mvkBuff;
+ }
+ 
+ void MVKDevice::encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVKResourceUsageStages stage) {
+ 	lock_guard<mutex> lock(_rezLock);
+-	for (auto& buff : _gpuAddressableBuffers) {
++	for (auto* buff : _gpuAddressableBuffers) {
+ 		resources.add(buff->getMTLBuffer(), stage, true);
+ 	}
+ }
+@@ -4717,7 +4717,7 @@ MVKImage* MVKDevice::addImage(MVKImage* mvkImg) {
+ 
+ 	lock_guard<mutex> lock(_rezLock);
+ 	for (auto& mb : mvkImg->_memoryBindings) {
+-		_resources.push_back(mb);
++		_resources.add(mb, mb->_deviceListPosition);
+ 	}
+ 	return mvkImg;
+ }
+@@ -4727,7 +4727,7 @@ MVKImage* MVKDevice::removeImage(MVKImage* mvkImg) {
+ 
+ 	lock_guard<mutex> lock(_rezLock);
+ 	for (auto& mb : mvkImg->_memoryBindings) {
+-		mvkRemoveFirstOccurance(_resources, mb);
++		_resources.remove(mb, mb->_deviceListPosition);
+ 	}
+ 	return mvkImg;
+ }
+@@ -4757,8 +4757,10 @@ void MVKDevice::applyMemoryBarrier(MVKPipelineBarrier& barrier,
+ 								   MVKCommandUse cmdUse) {
+ 	if (!mvkIsAnyFlagEnabled(barrier.dstStageMask, VK_PIPELINE_STAGE_HOST_BIT) ||
+ 		!mvkIsAnyFlagEnabled(barrier.dstAccessMask, VK_ACCESS_HOST_READ_BIT) ) { return; }
++	// No resource needs a host sync with unified memory.
++	if (_physicalDevice->_hasUnifiedMemory) { return; }
+ 	lock_guard<mutex> lock(_rezLock);
+-	for (auto& rez : _resources) {
++	for (auto* rez : _resources) {
+ 		rez->applyMemoryBarrier(barrier, cmdEncoder, cmdUse);
+ 	}
+ }
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDeviceMemory.h b/MoltenVK/MoltenVK/GPUObjects/MVKDeviceMemory.h
+index 7451cc6..ab2daff 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDeviceMemory.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDeviceMemory.h
+@@ -20,6 +20,7 @@
+ 
+ #include "MVKDevice.h"
+ #include "MVKSmallVector.h"
++#include "MVKResourceList.h"
+ #include <mutex>
+ 
+ #import <Metal/Metal.h>
+@@ -162,7 +163,7 @@ protected:
+ 	MVKResource* getDedicatedResource();
+ 	void initExternalMemory(MVKImage* dedicatedImage, bool wantsHeap);
+ 
+-	MVKSmallVector<MVKBuffer*, 4> _buffers;
++	MVKResourceList<MVKBuffer> _buffers;
+ 	MVKSmallVector<MVKImageMemoryBinding*, 4> _imageMemoryBindings;
+ 	std::mutex _rezLock;
+     VkDeviceSize _allocationSize = 0;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDeviceMemory.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDeviceMemory.mm
+index b14a5a2..a2ab6bc 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDeviceMemory.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDeviceMemory.mm
+@@ -133,7 +133,7 @@ VkResult MVKDeviceMemory::addBuffer(MVKBuffer* mvkBuff) {
+ 
+ 	// If a dedicated alloc, ensure this buffer is the one and only buffer
+ 	// I am dedicated to.
+-	if (_isDedicated && (_buffers.empty() || _buffers[0] != mvkBuff) ) {
++	if (_isDedicated && (_buffers.empty() || _buffers.front() != mvkBuff) ) {
+ 		return reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not bind VkBuffer %p to a VkDeviceMemory dedicated to resource %p. A dedicated allocation may only be used with the resource it was dedicated to.", mvkBuff, getDedicatedResource() );
+ 	}
+ 
+@@ -142,7 +142,7 @@ VkResult MVKDeviceMemory::addBuffer(MVKBuffer* mvkBuff) {
+ 	}
+ 
+ 	// In the dedicated case, we already saved the buffer we're going to use.
+-	if (!_isDedicated) { _buffers.push_back(mvkBuff); }
++	if (!_isDedicated) { _buffers.add(mvkBuff, mvkBuff->_memoryListPosition); }
+ 
+ 	return VK_SUCCESS;
+ }
+@@ -157,7 +157,7 @@ void MVKDeviceMemory::removeBuffer(MVKDeviceMemory** pMem, MVKBuffer* mvkBuff) {
+ 	if (MVKDeviceMemory* mem = *pMem) {
+ 		*pMem = nullptr;
+ 		std::lock_guard<std::mutex> lock(mem->_rezLock);
+-		mvkRemoveAllOccurances(mem->_buffers, mvkBuff);
++		mem->_buffers.remove(mvkBuff, mvkBuff->_memoryListPosition);
+ 	}
+ 	os_unfair_lock_unlock(&s_device_memory_destruction_lock);
+ }
+@@ -299,7 +299,7 @@ void MVKDeviceMemory::freeHostMemory() {
+ 
+ MVKResource* MVKDeviceMemory::getDedicatedResource() {
+ 	MVKAssert(_isDedicated, "This method should only be called on dedicated allocations!");
+-	return _buffers.empty() ? (MVKResource*)_imageMemoryBindings[0] : (MVKResource*)_buffers[0];
++	return _buffers.empty() ? (MVKResource*)_imageMemoryBindings[0] : (MVKResource*)_buffers.front();
+ }
+ 
+ MVKDeviceMemory::MVKDeviceMemory(MVKDevice* device,
+@@ -434,7 +434,8 @@ MVKDeviceMemory::MVKDeviceMemory(MVKDevice* device,
+ 	}
+ 
+ 	if (dedicatedBuffer) {
+-		_buffers.push_back((MVKBuffer*)dedicatedBuffer);
++		auto* mvkBuff = (MVKBuffer*)dedicatedBuffer;
++		_buffers.add(mvkBuff, mvkBuff->_memoryListPosition);
+ 	}
+ 
+ 	// If we can, create a MTLHeap. This should happen before creating the buffer, allowing us to map its contents.
+@@ -509,7 +510,7 @@ MVKDeviceMemory::~MVKDeviceMemory() {
+ 	// Manually null the binding parameter to prevent them from trying to remove themselves from the array.
+ 	// This will leave texture buffer pointers dangling, but according to Vulkan, those are not supposed to be used again anyways.
+ 	os_unfair_lock_lock(&s_device_memory_destruction_lock);
+-	for (auto& buf : _buffers)             { buf->_deviceMemory = nullptr; }
++	for (auto* buf : _buffers)             { buf->_deviceMemory = nullptr; }
+ 	for (auto& img : _imageMemoryBindings) { img->_deviceMemory = nullptr; }
+ 	os_unfair_lock_unlock(&s_device_memory_destruction_lock);
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKResource.h b/MoltenVK/MoltenVK/GPUObjects/MVKResource.h
+index 15e54fc..1751125 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKResource.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKResource.h
+@@ -71,10 +71,13 @@ public:
+     MVKResource(MVKDevice* device) : MVKVulkanAPIDeviceObject(device) {}
+ 
+ protected:
++	friend class MVKDevice;
++
+ 	MVKDeviceMemory* _deviceMemory = nullptr;
+ 	VkDeviceSize _deviceMemoryOffset = 0;
+     VkDeviceSize _byteCount = 0;
+     VkDeviceSize _byteAlignment = 0;
+ 	VkExternalMemoryHandleTypeFlags _externalMemoryHandleTypes = 0;
+ 	bool _requiresDedicatedMemoryAllocation = false;
++	uint32_t _deviceListPosition = 0;
+ };
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKResourceList.h b/MoltenVK/MoltenVK/GPUObjects/MVKResourceList.h
+new file mode 100644
+index 0000000..c0d585d
+--- /dev/null
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKResourceList.h
+@@ -0,0 +1,80 @@
++/*
++ * MVKResourceList.h
++ *
++ * A list of live objects in the order they were added.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++/**
++ * Each object keeps its position in the list, so removing it needs no search.
++ * Removal leaves a gap, and gaps are closed when they outnumber the objects.
++ * The position is only a hint: an object that isn't at it is searched for.
++ */
++template<class T>
++class MVKResourceList {
++	struct Entry {
++		T* object;
++		uint32_t* position;
++	};
++
++public:
++	class iterator {
++	public:
++		iterator(const Entry* entry, const Entry* end) : _entry(entry), _end(end) { skipGaps(); }
++		T* operator*() const { return _entry->object; }
++		iterator& operator++() { ++_entry; skipGaps(); return *this; }
++		bool operator!=(const iterator& other) const { return _entry != other._entry; }
++	private:
++		void skipGaps() { while (_entry != _end && !_entry->object) { ++_entry; } }
++		const Entry* _entry;
++		const Entry* _end;
++	};
++
++	iterator begin() const { return { _entries.data(), _entries.data() + _entries.size() }; }
++	iterator end() const { return { _entries.data() + _entries.size(), _entries.data() + _entries.size() }; }
++	bool empty() const { return !_count; }
++	size_t size() const { return _count; }
++
++	/** Returns the first object. The list must not be empty. */
++	T* front() const { return *begin(); }
++
++	/** Adds the object at the end. The position belongs to the object and must live as long as it. */
++	void add(T* object, uint32_t& position) {
++		position = (uint32_t)_entries.size();
++		_entries.push_back({ object, &position });
++		++_count;
++	}
++
++	/** Removes the object if it is in the list. */
++	void remove(T* object, uint32_t position) {
++		if (position >= _entries.size() || _entries[position].object != object) {
++			for (position = 0; position < _entries.size() && _entries[position].object != object; ++position) {}
++			if (position == _entries.size()) { return; }
++		}
++		_entries[position] = {};
++		--_count;
++		while ( !_entries.empty() && !_entries.back().object ) { _entries.pop_back(); }
++		if (_entries.size() > kMinSizeToClose && _entries.size() > 2 * _count) { closeGaps(); }
++	}
++
++private:
++	static constexpr size_t kMinSizeToClose = 64;
++
++	void closeGaps() {
++		uint32_t next = 0;
++		for (const Entry& entry : _entries) {
++			if ( !entry.object ) { continue; }
++			*entry.position = next;
++			_entries[next++] = entry;
++		}
++		_entries.resize(next);
++	}
++
++	std::vector<Entry> _entries;
++	size_t _count = 0;
++};

@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/../.." && pwd)
+export VIRGL_VULKAN_LIBRARY="$project_dir/build/runtime/moltenvk/libMoltenVK.dylib"
+boot_dir="$project_dir/build/boot/alpine-3.24.2"
+kernel_dir="$project_dir/build/boot/linux-6.18.70-16k"
+guest_dir="$project_dir/build/guest"
+build_dir="$project_dir/build/upstream/virglrenderer/build-portwyn"
+lib_dir="$build_dir/src"
+server="$build_dir/server/virgl_render_server"
+binary="$project_dir/target/debug/portwyn-vmm"
+entitlements="$project_dir/config/portwyn-vmm.entitlements"
+command_line='console=ttyAMA0 earlycon=pl011,mmio32,0x0b000000 root=/dev/vda rootfstype=ext4 rw init=/usr/local/sbin/portwyn-direct-root-init portwyn.venus_scanout_smoke=1'
+
+cd "$project_dir"
+scripts/build/guest/build-linux-16k
+PORTWYN_GUEST_VENUS=1 scripts/build/guest/build-bootstrap-guest
+scripts/build/host/build-venus-host
+PORTWYN_VIRGL_LIB_DIR="$lib_dir" \
+    cargo build -p portwyn-vmm -p portwyn-cli --features portwyn-vmm/venus
+codesign --force --sign - --entitlements "$entitlements" "$binary"
+target/debug/portwyn host audit \
+    "$binary" "$lib_dir/libvirglrenderer.1.dylib" "$server" \
+    "$project_dir/build/runtime/moltenvk/libMoltenVK.dylib" \
+    "$project_dir/build/runtime/epoxy/lib/libepoxy.0.dylib"
+RENDER_SERVER_EXEC_PATH="$server" \
+DYLD_LIBRARY_PATH="$project_dir/build/runtime/moltenvk:$project_dir/build/runtime/epoxy/lib:$lib_dir:/opt/homebrew/opt/libslirp/lib:/opt/homebrew/opt/glib/lib:/opt/homebrew/opt/gettext/lib:/opt/homebrew/opt/pcre2/lib" \
+    "$binary" hvf-boot \
+        --kernel "$kernel_dir/Image" \
+        --initrd "$boot_dir/initramfs-portwyn" \
+        --disk "$guest_dir/bootstrap-root.ext4" \
+        --gpu --venus --display --memory-mib 512 \
+        --command-line "$command_line" \
+        --success-marker PORTWYN_VENUS_SCANOUT_OK

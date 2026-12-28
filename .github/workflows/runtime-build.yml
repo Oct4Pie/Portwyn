@@ -1,0 +1,168 @@
+name: Linux runtime
+on:
+  workflow_call:
+    secrets:
+      PORTWYN_RUNTIME_MANIFEST_SIGNING_KEY:
+        required: true
+    inputs:
+      input-hash:
+        required: true
+        type: string
+      source-sha256:
+        required: true
+        type: string
+      release-tag:
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  EXPECTED_RUNTIME_INPUT_HASH: ${{ inputs.input-hash }}
+  CARGO_TARGET_DIR: ${{ github.workspace }}/build/cargo-target
+  PORTWYN_RUNTIME_MANIFEST_PUBLIC_KEY: ${{ vars.PORTWYN_RUNTIME_MANIFEST_PUBLIC_KEY }}
+  PORTWYN_RUNTIME_MANIFEST_KEY_ID: ${{ vars.PORTWYN_RUNTIME_MANIFEST_KEY_ID }}
+  PORTWYN_RELEASE_INPUTS_URL: ${{ vars.PORTWYN_RELEASE_INPUTS_URL }}
+  PORTWYN_RELEASE_INPUTS_SHA256: ${{ inputs.source-sha256 }}
+jobs:
+  build:
+    environment: release
+    # The release Mac builds the Linux components in Docker's ARM64 Linux VM.
+    runs-on: [self-hosted, macOS, ARM64, portwyn-release]
+    timeout-minutes: 900
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      RELEASE_TAG: ${{ inputs.release-tag }}
+      PORTWYN_RELEASE_BUILD: '1'
+      PORTWYN_RUNTIME_OUTPUT_ROOT: ${{ github.workspace }}/build/github/assembled
+      PORTWYN_RUNTIME_DEV_IMAGE: '1'
+      PORTWYN_RUNTIME_GUEST_VARIANT: mesa-26.2-stable
+      PORTWYN_RUNTIME_PROTON_PROFILE: exp11-candidate
+      PORTWYN_RUNTIME_DESKTOP_ZINK: '1'
+      PORTWYN_RUNTIME_LABWC_CURSOR_DISABLE_FIX: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check the release Mac and pinned inputs
+        run: |
+          test "$RUNNER_ENVIRONMENT" = self-hosted
+          test "$(uname -sm)" = 'Darwin arm64'
+          docker info --format '{{.OSType}}/{{.Architecture}}'
+          python3 tools/release/github_build.py space --minimum-gib 250
+          python3 tools/release/github_build.py check-inputs
+          # Proton checks for GNU make; its DLL audits use llvm@15's llvm-readobj.
+          brew install make
+          python3 tools/release/github_macos.py toolchains
+      - name: Prepare release inputs and public trust
+        run: |
+          python3 tools/release/github_release.py prepare-inputs
+          printf '%s\n' "$PORTWYN_RUNTIME_MANIFEST_PUBLIC_KEY" > "$RUNNER_TEMP/runtime-public-key"
+          echo "PORTWYN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH=$RUNNER_TEMP/runtime-public-key" >> "$GITHUB_ENV"
+          echo "PORTWYN_E2FSPROGS_PREFIX=$(brew --prefix e2fsprogs)" >> "$GITHUB_ENV"
+      - name: Build Linux components
+        env:
+          # Every CPU of Docker's VM; the DXVK compatibility build fails above 6.
+          PORTWYN_BUILD_JOBS: '14'
+          PORTWYN_DXVK_COMPAT_JOBS: '6'
+          PORTWYN_RUNTIME_COMPONENT_LANES: '1'
+        run: |
+          python3 tools/release/release_runner_cache.py restore
+          scripts/build/guest/build-linux-4k
+          scripts/build/guest/build-prewarm-guest
+          # Finished components are verified and skipped, so a second try is
+          # short when a download failed. Keep them even if it fails again.
+          components() { PORTWYN_RUNTIME_COMPONENTS_ONLY=1 scripts/build-runtime-guest; }
+          components || components || {
+            python3 tools/release/release_runner_cache.py save
+            exit 1
+          }
+          python3 tools/release/release_runner_cache.py save
+          python3 tools/release/github_build.py space --minimum-gib 100
+      - name: Assemble the native ARM64 guest
+        env:
+          PORTWYN_BUILD_JOBS: '14'
+        run: |
+          export PORTWYN_RUNTIME_PREWARM_ROOT="$GITHUB_WORKSPACE/build/runtime/prewarm"
+          # The notice collector reads Cargo metadata offline.
+          cargo fetch --locked
+          # The reviewed zstd 1.5.7 keg the app bundles; Homebrew's may be newer.
+          export PORTWYN_ZSTD_HOST_BINARY="$PORTWYN_HOST_TOOLS_DIR/zstd-1.5.7_1/bin/zstd"
+          export PATH="$PORTWYN_HOST_TOOLS_DIR/zstd-1.5.7_1/bin:$PATH"
+          zstd --version | grep -F v1.5.7,
+          echo "PORTWYN_ZSTD_HOST_BINARY=$PORTWYN_ZSTD_HOST_BINARY" >> "$GITHUB_ENV"
+          dirname "$PORTWYN_ZSTD_HOST_BINARY" >> "$GITHUB_PATH"
+          PORTWYN_RUNTIME_DEFER_SIGNATURE=1 scripts/build-runtime-guest
+          "$PORTWYN_E2FSPROGS_PREFIX/sbin/debugfs" -R \
+            "dump /usr/local/share/portwyn/runtime-manifest.toml $RUNNER_TEMP/runtime-manifest.toml" \
+            "$PORTWYN_RUNTIME_OUTPUT_ROOT/guest/runtime-root.unsigned.ext4"
+          test -s "$RUNNER_TEMP/runtime-manifest.toml"
+          cargo build --locked -p portwyn-core --bin portwyn-manifest-tool
+          "$CARGO_TARGET_DIR/debug/portwyn-manifest-tool" validate --manifest "$RUNNER_TEMP/runtime-manifest.toml"
+      - name: Sign the staged runtime manifest
+        env:
+          PORTWYN_RUNTIME_MANIFEST_SIGNING_KEY: ${{ secrets.PORTWYN_RUNTIME_MANIFEST_SIGNING_KEY }}
+        run: |
+          tool="$CARGO_TARGET_DIR/debug/portwyn-manifest-tool"
+          public_key=$("$tool" public-key)
+          test "$public_key" = "$(tr -d '[:space:]' < "$PORTWYN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH")"
+          "$tool" sign --key-id "$PORTWYN_RUNTIME_MANIFEST_KEY_ID" \
+            --manifest "$RUNNER_TEMP/runtime-manifest.toml" \
+            --signature "$RUNNER_TEMP/runtime-manifest.toml.sig"
+      - name: Verify and package the signed guest
+        run: |
+          export PORTWYN_DEBUGFS="$PORTWYN_E2FSPROGS_PREFIX/sbin/debugfs"
+          for name in runtime-root runtime-dev; do
+            image="$PORTWYN_RUNTIME_OUTPUT_ROOT/guest/$name.unsigned.ext4"
+            "$PORTWYN_DEBUGFS" -w -R \
+              "write $RUNNER_TEMP/runtime-manifest.toml.sig /usr/local/share/portwyn/runtime-manifest.toml.sig" "$image"
+            "$PORTWYN_E2FSPROGS_PREFIX/sbin/e2fsck" -fn "$image"
+            scripts/build/app/verify-runtime-manifest-image "$image"
+            mv "$image" "$PORTWYN_RUNTIME_OUTPUT_ROOT/guest/$name.ext4"
+          done
+          export PORTWYN_GUEST_SEED="$PORTWYN_RUNTIME_OUTPUT_ROOT/guest/runtime-root.ext4"
+          export PORTWYN_INITRD_NOTICES="$GITHUB_WORKSPACE/build/github/release-inputs/initrd-notices"
+          scripts/build/app/build-runtime-package "$GITHUB_WORKSPACE/build/github/runtime.tar.zst"
+          python3 tools/release/stage_github_runtime.py --package build/github/runtime.tar.zst \
+            --output build/github/runtime --repository "$GITHUB_REPOSITORY" \
+            --tag "$RELEASE_TAG" --version "$(cat config/runtime-version)"
+          cp "$PORTWYN_RUNTIME_OUTPUT_ROOT/runtime/PortwynRuntime-symbols.tar.zst" \
+            "build/github/runtime/PortwynRuntime-$(cat config/runtime-version)-symbols.tar.zst"
+          mkdir build/github/guest-notices
+          "$PORTWYN_E2FSPROGS_PREFIX/sbin/debugfs" -R \
+            "rdump /usr/local/share/portwyn/third-party $GITHUB_WORKSPACE/build/github/guest-notices" "$PORTWYN_GUEST_SEED"
+          "$PORTWYN_E2FSPROGS_PREFIX/sbin/debugfs" -R \
+            "dump /usr/local/share/portwyn/third-party/inventory.json $GITHUB_WORKSPACE/build/github/runtime/guest-notices.json" "$PORTWYN_GUEST_SEED"
+          tar -C build/github/guest-notices -czf build/github/runtime/guest-notices.tar.gz .
+          mv build/github/runtime.tar.zst build/github/runtime/runtime.tar.zst
+          python3 tools/release/github_build.py space --minimum-gib 50
+      - name: Sign the runtime receipt
+        env:
+          PORTWYN_RUNTIME_MANIFEST_SIGNING_KEY: ${{ secrets.PORTWYN_RUNTIME_MANIFEST_SIGNING_KEY }}
+        run: |
+          export PORTWYN_MANIFEST_TOOL="$CARGO_TARGET_DIR/debug/portwyn-manifest-tool"
+          python3 tools/release/github_release.py runtime-receipt build/github/runtime
+      - name: Keep the media gate's evidence of a failed build
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: media-gate-evidence
+          path: |
+            build/github/assembled/runtime/media-regression.log
+            build/github/assembled/runtime/media-regression.*/**/*.json
+            build/github/assembled/runtime/media-regression.*/**/*.txt
+            build/github/assembled/runtime/media-regression.*/**/*.log
+          retention-days: 7
+          if-no-files-found: ignore
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: build/github/runtime/runtime.tar.zst
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: runtime
+          path: build/github/runtime/
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error

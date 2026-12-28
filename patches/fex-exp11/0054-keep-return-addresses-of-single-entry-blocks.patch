@@ -1,0 +1,293 @@
+Subject: Keep the call-return stack when erased code has no return targets
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0053
+Upstream: no report or fix found
+
+Follows 0034. A block with one entry point can't be the target of a return, so
+erasing it doesn't clear the stacks of all threads. Clear them by writing
+zeros.
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index c25f3729a..39d5baec2 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -159,6 +159,12 @@ public:
+   std::optional<uintptr_t> CompileVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+   bool IsSharedVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t BlockRIP) const;
+   bool ShouldTrackVolatilePage(uint64_t Page);
++  struct ReuseBlock {
++    uint64_t Entry;
++    uint64_t Size;
++  };
++  void StoreReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, fextl::vector<ReuseBlock> Blocks, uint64_t Hash,
++                       uintptr_t Host, bool HasReturnTargets);
+   uintptr_t TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
+   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
+@@ -237,7 +243,7 @@ public:
+ 
+   void OnCodeBufferAllocated(const std::shared_ptr<CPU::CodeBuffer>&) override;
+   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
+-  // Returns true if any block was erased. Pass that on to InvalidateThreadCachedCodeRange for every thread.
++  // Returns true if return addresses can point into an erased block. Pass that on to InvalidateThreadCachedCodeRange for every thread.
+   bool InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
+   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeErased) override;
+   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
+@@ -562,16 +568,13 @@ private:
+   std::mutex VolatilePagesMutex;
+   fextl::vector<VolatileCacheEntry> VolatileCache;
+   std::mutex VolatileCacheMutex;
+-  struct ReuseBlock {
+-    uint64_t Entry;
+-    uint64_t Size;
+-  };
+   struct ReuseEntry {
+     uint64_t Hash;
+     uintptr_t Host;
+     const void* Buffer;
+     uint64_t Generation;
+     fextl::vector<ReuseBlock> Blocks;
++    bool HasReturnTargets;
+   };
+   fextl::unordered_map<uint64_t, ReuseEntry> ReuseCache;
+   std::mutex ReuseCacheMutex;
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index 87a110c84..11598b126 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -808,7 +808,7 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
+       LOGMAN_THROW_A_FMT(Block.HostCode < Code.CodeBuffer.size_bytes(), "Host offset {:#x} out of range ({:#x})", Block.HostCode,
+                          Code.CodeBuffer.size_bytes());
+       auto HostCode = &Code.CodeBuffer[Block.HostCode];
+-      LookupCache.AddBlockMapping(Guest + BinarySection.FileStartVA, std::move(Block.CodePages), HostCode, WriteLock);
++      LookupCache.AddBlockMapping(Guest + BinarySection.FileStartVA, std::move(Block.CodePages), HostCode, true, WriteLock);
+     }
+ 
+     // Guest code pages
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 609f4c4b0..510148406 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -585,7 +585,7 @@ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, boo
+     auto lk = Thread->LookupCache->AcquireWriteLock();
+     Thread->LookupCache->ClearCache(lk);
+   }
+-  Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++  Allocator::VirtualZero(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+ }
+ 
+ static void IRDumper(FEXCore::Core::InternalThreadState* Thread, IR::IREmitter* IREmitter, uint64_t GuestRIP) {
+@@ -1166,6 +1166,28 @@ std::optional<uintptr_t> ContextImpl::CompileVolatileBlock(FEXCore::Core::Intern
+   return reinterpret_cast<uintptr_t>(CodePtr);
+ }
+ 
++// Remembers a translation for TryReuseBlock.
++void ContextImpl::StoreReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, fextl::vector<ReuseBlock> Blocks, uint64_t Hash,
++                                  uintptr_t Host, bool HasReturnTargets) {
++  // With Mono, writable code is translated differently, so only keep that.
++  if (!CodeReuseEnabled() || Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] ||
++      (AreMonoHacksActive() && !SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP).Writable)) {
++    return;
++  }
++  std::scoped_lock lk(ReuseCacheMutex);
++  if (ReuseCache.size() >= 262144) {
++    ReuseCache.clear();
++    __atomic_fetch_add(&CodeReuseStats.Clears, 1, __ATOMIC_RELAXED);
++  }
++  ReuseCache[GuestRIP] = {Hash,
++                          Host,
++                          Thread->CPUBackend->GetCurrentCodeBufferPtr(),
++                          Thread->CPUBackend->GetCurrentCodeBufferGeneration(),
++                          std::move(Blocks),
++                          HasReturnTargets};
++  __atomic_fetch_add(&CodeReuseStats.Stored, 1, __ATOMIC_RELAXED);
++}
++
+ // Puts back the translation of GuestRIP from the current code buffer when it is still executable and holds the guest bytes
+ // it was compiled from. Returns 0 otherwise.
+ uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
+@@ -1206,7 +1228,7 @@ uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread,
+       SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+     }
+   }
+-  Thread->LookupCache->AddBlockMapping(Thread, GuestRIP, CodePages, reinterpret_cast<void*>(Entry.Host));
++  Thread->LookupCache->AddBlockMapping(Thread, GuestRIP, CodePages, reinterpret_cast<void*>(Entry.Host), Entry.HasReturnTargets);
+   __atomic_fetch_add(&CodeReuseStats.Hits, 1, __ATOMIC_RELAXED);
+   return Entry.Host;
+ }
+@@ -1272,7 +1294,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+         uintptr_t CachedHostCode = 0;
+         for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
+           void* HostAddr = LoadedCode.BlockBegin + Hit->EntryPointHostOffsets[i];
+-          Thread->LookupCache->AddBlockMapping(Thread, Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr);
++          Thread->LookupCache->AddBlockMapping(Thread, Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr, Hit->EntryPointRIPs.size() > 1);
+           if (Hit->EntryPointRIPs[i] == GuestRIP) {
+             CachedHostCode = reinterpret_cast<uintptr_t>(HostAddr);
+           }
+@@ -1384,28 +1406,20 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+ 
+   // Insert to lookup cache
+   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+-    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
++    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr, CompiledCode.EntryPoints.size() > 1);
+   }
+ 
+-  // Remember translations for TryReuseBlock: any page can be written after a protection change.
+-  // With Mono, writable code is translated differently, so only keep that.
+-  const auto* ReuseBlocks = &Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks;
+-  if (CodeReuseEnabled() && NeedsAddGuestCodeRanges && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] &&
+-      std::ranges::all_of(*ReuseBlocks, [](const auto& Block) { return Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::SUCCESS; }) &&
+-      (!AreMonoHacksActive() || SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP).Writable)) {
+-    fextl::vector<ReuseBlock> Blocks;
+-    Blocks.reserve(ReuseBlocks->size());
+-    for (const auto& Block : *ReuseBlocks) {
+-      Blocks.push_back({Block.Entry, Block.Size});
+-    }
+-    std::scoped_lock lk(ReuseCacheMutex);
+-    if (ReuseCache.size() >= 262144) {
+-      ReuseCache.clear();
+-      __atomic_fetch_add(&CodeReuseStats.Clears, 1, __ATOMIC_RELAXED);
++  if (NeedsAddGuestCodeRanges) {
++    const auto& Decoded = Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks;
++    if (std::ranges::all_of(Decoded, [](const auto& Block) { return Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::SUCCESS; })) {
++      fextl::vector<ReuseBlock> Blocks;
++      Blocks.reserve(Decoded.size());
++      for (const auto& Block : Decoded) {
++        Blocks.push_back({Block.Entry, Block.Size});
++      }
++      StoreReuseBlock(Thread, GuestRIP, std::move(Blocks), Thread->ReuseDecodeHash, reinterpret_cast<uintptr_t>(CodePtr),
++                      CompiledCode.EntryPoints.size() > 1);
+     }
+-    ReuseCache[GuestRIP] = {Thread->ReuseDecodeHash, reinterpret_cast<uintptr_t>(CodePtr), Thread->CPUBackend->GetCurrentCodeBufferPtr(),
+-                            Thread->CPUBackend->GetCurrentCodeBufferGeneration(), std::move(Blocks)};
+-    __atomic_fetch_add(&CodeReuseStats.Stored, 1, __ATOMIC_RELAXED);
+   }
+ 
+   // Clear any relocations that might have been generated
+@@ -1466,12 +1480,12 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
+   // Accessing FrontendDecoder is safe as the thread's code invalidation mutex must be locked here.
+   Thread->FrontendDecoder->ResetExecutableRangeCache();
+ 
++  Thread->LookupCache->InvalidateCacheRange(Start, Length);
+   // A thread that only reached the code through linked branches has no cache entry for it, but can still hold its return address.
+-  if (Thread->LookupCache->InvalidateCacheRange(Start, Length) || CodeErased) {
++  if (CodeErased) {
+     FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
+ 
+-    // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
+-    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    Allocator::VirtualZero(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+   }
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 71be0989b..97b2d1c3e 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1190,7 +1190,7 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+                                                                                                "doesn't match up!\n");
+   // Bring CodeBuffer up to date
+   if (auto Prev = CheckCodeBufferUpdate()) {
+-    Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    Allocator::VirtualZero(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+     auto lk = ThreadState->LookupCache->AcquireWriteLock();
+     ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+   }
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 53c8cd781..2a17591c3 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -85,6 +85,7 @@ struct GuestToHostMap {
+   struct BlockEntry {
+     uint64_t HostCode;
+     fextl::vector<uint64_t> CodePages;
++    bool HasReturnTargets; ///< Return addresses on a thread's call-ret stack can point into this block
+   };
+ 
+   fextl::robin_map<uint64_t, BlockEntry> BlockList;
+@@ -94,14 +95,15 @@ struct GuestToHostMap {
+   GuestToHostMap();
+ 
+   // Adds to Guest -> Host code mapping
+-  const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken&) {
++  const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, bool HasReturnTargets,
++                                    const LookupCacheWriteLockToken&) {
+     // This may replace an existing mapping
+     // NOTE: Generally no previous entry should exist, however there is one exception:
+     //       If the backend updates the active thread's CodeBuffer, the new associated LookupCache
+     //       may already contain the block address. Since is comparatively rare, we'll just leak
+     //       one of the two blocks in this case.
+     return BlockList
+-      .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end())})
++      .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end()), HasReturnTargets})
+       .first->second;
+   }
+ 
+@@ -113,6 +115,7 @@ struct GuestToHostMap {
+     return &HostCode->second;
+   }
+ 
++  // Returns true if return addresses can point into the erased block.
+   bool Erase(uint64_t Address, const LookupCacheWriteLockToken&) {
+     // Sever any links to this block
+     auto lower = BlockLinks->lower_bound({Address, nullptr});
+@@ -122,7 +125,13 @@ struct GuestToHostMap {
+     }
+ 
+     // Remove from BlockList
+-    return BlockList.erase(Address) != 0;
++    auto Block = BlockList.find(Address);
++    if (Block == BlockList.end()) {
++      return false;
++    }
++    const bool HasReturnTargets = Block->second.HasReturnTargets;
++    BlockList.erase(Block);
++    return HasReturnTargets;
+   }
+ 
+   bool InvalidateRange(uint64_t Start, uint64_t Length) {
+@@ -318,13 +327,14 @@ public:
+   }
+ 
+   // Adds to Guest -> Host code mapping
+-  void AddBlockMapping(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode) {
++  void AddBlockMapping(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode,
++                       bool HasReturnTargets) {
+     std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
+       Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheWriteLockTime : nullptr);
+     auto lk = Shared->AcquireWriteLock();
+     LockTime.reset();
+ 
+-    const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, lk);
++    const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, HasReturnTargets, lk);
+ 
+     // There is no need to update L1 or L2, they will get updated on first lookup
+     // However, adding to L1 here increases performance
+diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+index c4cadf40a..431e98655 100644
+--- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -70,6 +70,12 @@ inline void VirtualFree(void* Ptr, size_t Size) {
+   ::VirtualFree(Ptr, 0, MEM_RELEASE);
+ }
+ 
++// Zeroes committed pages that another thread may be using.
++inline void VirtualZero(void* Ptr, size_t Size) {
++  // Wine drops the pages at once. Windows may keep the old contents.
++  ::VirtualAlloc(Ptr, Size, MEM_RESET, PAGE_READWRITE);
++}
++
+ inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
+   // Zero the page-aligned region, preserving permissions.
+   MEMORY_BASIC_INFORMATION Info;
+@@ -124,6 +130,10 @@ inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Co
+ inline void VirtualFree(void* Ptr, size_t Size) {
+   FEXCore::Allocator::munmap(Ptr, Size);
+ }
++inline void VirtualZero(void* Ptr, size_t Size) {
++  ::madvise(Ptr, Size, MADV_DONTNEED);
++}
++
+ inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
+   ::madvise(reinterpret_cast<void*>(Ptr), Size, MADV_DONTNEED);
+ }

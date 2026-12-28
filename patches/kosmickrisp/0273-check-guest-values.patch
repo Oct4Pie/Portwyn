@@ -1,0 +1,833 @@
+Subject: kk: check values that come from the guest
+
+Query, binding, viewport, push constant, descriptor and sparse bind ranges
+were used unchecked, so a bad value could write outside the driver's memory.
+Refuse or ignore them. A full Mac no longer crashes query pool creation.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0272.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -971,7 +971,10 @@ kk_bind_descriptor_sets(struct kk_descriptor_state *desc,
+     * it changes set_dynamic_buffer_start[s], this binding is implicitly
+     * invalidated.
+     */
+-   uint8_t dyn_buffer_start =
++   if (info->firstSet >= pipeline_layout->set_count ||
++       info->descriptorSetCount > pipeline_layout->set_count - info->firstSet)
++      return;
++   uint32_t dyn_buffer_start =
+       pipeline_layout->dynamic_descriptor_offset[info->firstSet];
+ 
+    uint32_t next_dyn_offset = 0;
+@@ -1002,8 +1005,12 @@ kk_bind_descriptor_sets(struct kk_descriptor_state *desc,
+             vk_to_kk_descriptor_set_layout(pipeline_layout->set_layouts[s]);
+ 
+          if (set != NULL && set_layout->vk.dynamic_descriptor_count > 0) {
+-            for (uint32_t j = 0; j < set_layout->vk.dynamic_descriptor_count;
+-                 j++) {
++            const uint32_t count = MIN2(set_layout->vk.dynamic_descriptor_count,
++                                        set->layout->vk.dynamic_descriptor_count);
++            for (uint32_t j = 0; j < count; j++) {
++               if (next_dyn_offset + j >= info->dynamicOffsetCount ||
++                   dyn_buffer_start + j >= KK_MAX_DYNAMIC_BUFFERS)
++                  break;
+                struct kk_buffer_address addr = set->dynamic_buffers[j];
+                addr.base_addr += info->pDynamicOffsets[next_dyn_offset + j];
+                desc->msc_dynamic_dirty |=
+@@ -1053,7 +1060,6 @@ kk_cmd_push_descriptors(struct kk_cmd_buffer *cmd,
+                         uint32_t set)
+ {
+    kk_msc_bind_invalidate(cmd);
+-   assert(set < KK_MAX_SETS);
+    if (unlikely(desc->push[set] == NULL)) {
+       size_t size = sizeof(*desc->push[set]);
+       desc->push[set] = vk_zalloc(&cmd->vk.pool->alloc, size, 8,
+@@ -1083,6 +1089,9 @@ kk_push_descriptor_set(struct kk_cmd_buffer *cmd,
+                        const VkPushDescriptorSetInfoKHR *info)
+ {
+    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, info->layout);
++   if (info->set >= pipeline_layout->set_count ||
++       !pipeline_layout->set_layouts[info->set])
++      return;
+ 
+    struct kk_descriptor_set_layout *set_layout =
+       vk_to_kk_descriptor_set_layout(pipeline_layout->set_layouts[info->set]);
+@@ -1119,6 +1128,9 @@ kk_push_constants(UNUSED struct kk_cmd_buffer *cmd,
+                   struct kk_descriptor_state *desc,
+                   const VkPushConstantsInfoKHR *info)
+ {
++   if (info->offset > KK_MAX_PUSH_SIZE ||
++       info->size > KK_MAX_PUSH_SIZE - info->offset)
++      return;
+    memcpy(desc->root.push + info->offset, info->pValues, info->size);
+    desc->root_dirty = true;
+ }
+@@ -1340,6 +1352,9 @@ kk_CmdPushDescriptorSetWithTemplate2KHR(
+                   pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate);
+    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout,
+                   pPushDescriptorSetWithTemplateInfo->layout);
++   const uint32_t set = pPushDescriptorSetWithTemplateInfo->set;
++   if (set >= pipeline_layout->set_count || !pipeline_layout->set_layouts[set])
++      return;
+ 
+    struct kk_descriptor_state *desc =
+       kk_get_descriptors_state(cmd, template->bind_point);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -789,6 +789,10 @@ kk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+ 
++   if (firstBinding >= KK_MAX_VBUFS)
++      return;
++   bindingCount = MIN2(bindingCount, KK_MAX_VBUFS - firstBinding);
++
+    vk_cmd_set_vertex_binding_strides2(&cmd->vk, firstBinding, bindingCount,
+                                       pBindingInfos);
+ 
+@@ -814,6 +818,10 @@ kk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+ 
++   if (firstBinding >= POLY_MAX_SO_BUFFERS)
++      return;
++   bindingCount = MIN2(bindingCount, POLY_MAX_SO_BUFFERS - firstBinding);
++
+    for (uint32_t i = 0; i < bindingCount; ++i) {
+       VK_FROM_HANDLE(kk_buffer, buffer, pBuffers[i]);
+       uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
+@@ -879,6 +887,11 @@ kk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+    if (!kk_xfb_ensure_storage(cmd))
+       return;
++   if (firstCounterBuffer >= POLY_MAX_SO_BUFFERS)
++      counterBufferCount = 0;
++   else
++      counterBufferCount = MIN2(counterBufferCount,
++                                POLY_MAX_SO_BUFFERS - firstCounterBuffer);
+ 
+    if (begin) {
+       for (uint32_t i = 0; i < POLY_MAX_SO_BUFFERS; ++i)
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -29,6 +29,29 @@ align_u32(uint32_t v, uint32_t a)
+    return (v + a - 1) & ~(a - 1);
+ }
+ 
++/* The guest supplies bindings and elements unchecked. Elements may run on into
++ * the next bindings, so only the end of the set is a limit. */
++static bool
++desc_valid(const struct kk_descriptor_set *set, uint32_t binding, uint32_t elem,
++           size_t size)
++{
++   if (binding >= set->layout->binding_count)
++      return false;
++   const struct kk_descriptor_set_binding_layout *layout =
++      &set->layout->binding[binding];
++   return layout->offset + (uint64_t)elem * layout->stride + size <= set->size;
++}
++
++static bool
++dynamic_desc_valid(const struct kk_descriptor_set *set, uint32_t binding,
++                   uint32_t elem, uint32_t count)
++{
++   const struct kk_descriptor_set_layout *layout = set->layout;
++   return !set->msc_shadow && binding < layout->binding_count &&
++          (uint64_t)layout->binding[binding].dynamic_buffer_index + elem + count <=
++             layout->vk.dynamic_descriptor_count;
++}
++
+ static inline void *
+ desc_ubo_data(struct kk_descriptor_set *set, uint32_t binding, uint32_t elem,
+               uint32_t *size_out)
+@@ -49,9 +72,9 @@ static void
+ write_desc(struct kk_descriptor_set *set, uint32_t binding, uint32_t elem,
+            const void *desc_data, size_t desc_size)
+ {
+-   ASSERTED uint32_t dst_size;
+-   void *dst = desc_ubo_data(set, binding, elem, &dst_size);
+-   assert(desc_size <= dst_size);
++   if (!desc_valid(set, binding, elem, desc_size))
++      return;
++   void *dst = desc_ubo_data(set, binding, elem, NULL);
+    memcpy(dst, desc_data, desc_size);
+    kk_msc_write(set, binding, elem, set->layout->binding[binding].type);
+ }
+@@ -146,8 +169,7 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
+       }
+    }
+ 
+-   assert(sizeof(desc[0]) * plane_count <= dst_size);
+-   memcpy(dst, desc, sizeof(desc[0]) * plane_count);
++   memcpy(dst, desc, MIN2(sizeof(desc[0]) * plane_count, dst_size));
+ }
+ 
+ static void
+@@ -172,6 +194,8 @@ write_sampled_image_view_desc(struct kk_descriptor_set *set,
+                               VkDescriptorType descriptor_type)
+ {
+    VkDescriptorImageInfo info = *_info;
++   if (!desc_valid(set, binding, elem, sizeof(struct kk_sampled_image_descriptor)))
++      return;
+    if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER)
+       note_dynamic_image(set, _info);
+ 
+@@ -179,7 +203,8 @@ write_sampled_image_view_desc(struct kk_descriptor_set *set,
+       &set->layout->binding[binding];
+    if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+        descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+-      if (binding_layout->immutable_samplers != NULL) {
++      if (binding_layout->immutable_samplers != NULL &&
++          elem < binding_layout->array_size) {
+          info.sampler =
+             kk_sampler_to_handle(binding_layout->immutable_samplers[elem]);
+       }
+@@ -226,6 +251,8 @@ write_storage_image_view_desc(struct kk_descriptor_set *set,
+                               const VkDescriptorImageInfo *const info,
+                               uint32_t binding, uint32_t elem)
+ {
++   if (!desc_valid(set, binding, elem, sizeof(struct kk_storage_image_descriptor)))
++      return;
+    uint32_t dst_size;
+    void *dst = desc_ubo_data(set, binding, elem, &dst_size);
+    struct kk_descriptor_set_binding_layout *binding_layout =
+@@ -259,6 +286,8 @@ write_dynamic_buffer_desc(struct kk_descriptor_set *set,
+                           const VkDescriptorBufferInfo *const info,
+                           uint32_t binding, uint32_t elem)
+ {
++   if (!dynamic_desc_valid(set, binding, elem, 1))
++      return;
+    VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
+    const struct kk_descriptor_set_binding_layout *binding_layout =
+       &set->layout->binding[binding];
+@@ -380,6 +409,9 @@ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
+       const VkCopyDescriptorSet *copy = &pDescriptorCopies[i];
+       VK_FROM_HANDLE(kk_descriptor_set, src, copy->srcSet);
+       VK_FROM_HANDLE(kk_descriptor_set, dst, copy->dstSet);
++      if (copy->srcBinding >= src->layout->binding_count ||
++          copy->dstBinding >= dst->layout->binding_count)
++         continue;
+       dst->dynamic_image |= src->dynamic_image;
+ 
+       const struct kk_descriptor_set_binding_layout *src_binding_layout =
+@@ -389,16 +421,20 @@ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
+ 
+       if (dst_binding_layout->stride > 0 && src_binding_layout->stride > 0) {
+          for (uint32_t j = 0; j < copy->descriptorCount; j++) {
+-            ASSERTED uint32_t dst_max_size, src_max_size;
+-            void *dst_map = desc_ubo_data(
+-               dst, copy->dstBinding, copy->dstArrayElement + j, &dst_max_size);
+-            const void *src_map = desc_ubo_data(
+-               src, copy->srcBinding, copy->srcArrayElement + j, &src_max_size);
+             const uint32_t copy_size =
+                MIN2(dst_binding_layout->stride, src_binding_layout->stride);
+-            assert(copy_size <= dst_max_size && copy_size <= src_max_size);
++            if (!desc_valid(dst, copy->dstBinding, copy->dstArrayElement + j,
++                            copy_size) ||
++                !desc_valid(src, copy->srcBinding, copy->srcArrayElement + j,
++                            copy_size))
++               break;
++            void *dst_map = desc_ubo_data(
++               dst, copy->dstBinding, copy->dstArrayElement + j, NULL);
++            const void *src_map = desc_ubo_data(
++               src, copy->srcBinding, copy->srcArrayElement + j, NULL);
+             if (dst_binding_layout->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+-                dst_binding_layout->immutable_samplers) {
++                dst_binding_layout->immutable_samplers &&
++                copy->dstArrayElement + j < dst_binding_layout->array_size) {
+                struct kk_sampled_image_descriptor *d = dst_map;
+                const struct kk_sampled_image_descriptor *s = src_map;
+                assert(copy_size % sizeof(*d) == 0);
+@@ -424,6 +460,11 @@ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
+       switch (src_binding_layout->type) {
+       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
++         if (!dynamic_desc_valid(dst, copy->dstBinding, copy->dstArrayElement,
++                                 copy->descriptorCount) ||
++             !dynamic_desc_valid(src, copy->srcBinding, copy->srcArrayElement,
++                                 copy->descriptorCount))
++            break;
+          const uint32_t dst_dyn_start =
+             dst_binding_layout->dynamic_buffer_index + copy->dstArrayElement;
+          const uint32_t src_dyn_start =
+@@ -469,7 +510,7 @@ kk_push_descriptor_set_init_msc(struct kk_device *dev,
+    const struct kk_descriptor_set_layout *layout = push_set->layout;
+    for (unsigned b = 0; b < layout->binding_count; b++)
+       push_set->msc_count += layout->binding[b].array_size;
+-   assert(push_set->msc_count <= KK_MAX_PUSH_DESCRIPTORS);
++   push_set->msc_count = MIN2(push_set->msc_count, KK_MAX_PUSH_DESCRIPTORS);
+    struct kk_descriptor_set shadow = kk_push_msc_shadow(push_set);
+    for (unsigned b = 0; b < layout->binding_count; b++) {
+       const struct kk_descriptor_set_binding_layout *binding = &layout->binding[b];
+@@ -621,7 +662,7 @@ kk_CreateDescriptorPool(VkDevice _device,
+       kk_descriptor_stride_align_for_type(pCreateInfo->pPoolSizes[i].type,
+                                           type_list, &stride, &alignment);
+       mem_size +=
+-         MAX2(stride, max_align) * pCreateInfo->pPoolSizes[i].descriptorCount;
++         (uint64_t)MAX2(stride, max_align) * pCreateInfo->pPoolSizes[i].descriptorCount;
+    }
+ 
+    /* Individual descriptor sets are aligned to the min UBO alignment to
+@@ -632,7 +673,7 @@ kk_CreateDescriptorPool(VkDevice _device,
+     * conservative here.)  Allocate enough extra space that we can chop it
+     * into maxSets pieces and align each one of them to 32B.
+     */
+-   mem_size += kk_min_cbuf_alignment() * pCreateInfo->maxSets;
++   mem_size += (uint64_t)kk_min_cbuf_alignment() * pCreateInfo->maxSets;
+ 
+    if (mem_size) {
+       result = kk_alloc_bo(dev, &dev->vk.base, mem_size, 0u, &pool->bo);
+@@ -712,6 +753,8 @@ kk_descriptor_set_create(struct kk_device *dev, struct kk_descriptor_pool *pool,
+        (layout->binding[layout->binding_count - 1].flags &
+         VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)) {
+       uint32_t stride = layout->binding[layout->binding_count - 1].stride;
++      variable_count =
++         MIN2(variable_count, layout->binding[layout->binding_count - 1].array_size);
+       set->size += stride * variable_count;
+    }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+@@ -126,9 +126,19 @@ kk_CreateDescriptorSetLayout(VkDevice device,
+ 
+    uint32_t num_bindings = 0;
+    uint32_t immutable_sampler_count = 0;
++   uint64_t dynamic_buffers = 0, max_size = 0;
+    for (uint32_t j = 0; j < pCreateInfo->bindingCount; j++) {
+       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[j];
++      if (binding->binding == UINT32_MAX)
++         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+       num_bindings = MAX2(num_bindings, binding->binding + 1);
++      if (binding->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
++          binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
++         dynamic_buffers += binding->descriptorCount;
++      else if (binding->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
++         max_size += (uint64_t)binding->descriptorCount + KK_MAX_DESCRIPTOR_SIZE;
++      else /* Up to three planes */
++         max_size += (uint64_t)binding->descriptorCount * KK_MAX_DESCRIPTOR_SIZE * 3;
+ 
+       /* From the Vulkan 1.1.97 spec for VkDescriptorSetLayoutBinding:
+        *
+@@ -144,6 +154,9 @@ kk_CreateDescriptorSetLayout(VkDevice device,
+       if (binding_has_immutable_samplers(binding))
+          immutable_sampler_count += binding->descriptorCount;
+    }
++   /* Offsets and sizes are 32-bit, dynamic buffers have a fixed table. */
++   if (dynamic_buffers > KK_MAX_DYNAMIC_BUFFERS || max_size > UINT32_MAX)
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    VK_MULTIALLOC(ma);
+    VK_MULTIALLOC_DECL(&ma, struct kk_descriptor_set_layout, layout, 1);
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -110,6 +110,8 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+    // TODO_KOSMICKRISP Do the actual memory allocation with alignment requirements
+    uint32_t alignment = (1ULL << 12);
+ 
++   if (pAllocateInfo->allocationSize > UINT64_MAX - (1ull << 20))
++      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    const uint64_t aligned_size =
+       align64(pAllocateInfo->allocationSize, alignment);
+ 
+@@ -269,8 +271,8 @@ kk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
+     *  * If size is not equal to VK_WHOLE_SIZE, size must be less than or
+     *    equal to the size of the memory minus offset
+     */
+-   assert(size > 0);
+-   assert(offset + size <= mem->bo->size_B);
++   if (offset > mem->bo->size_B || size > mem->bo->size_B - offset)
++      return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+ 
+    if (size != (size_t)size) {
+       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1790,7 +1790,7 @@ kk_msc_set_init(struct kk_device *dev, struct kk_descriptor_set *set,
+    for (unsigned b = 0; b < layout->binding_count; b++) {
+       uint32_t n = msc_binding_count(&layout->binding[b]);
+       if (layout->binding[b].flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
+-         n = variable_count;
++         n = MIN2(variable_count, n);
+       if (n >= dev->msc->heap_slots || count > dev->msc->heap_slots - n)
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       count += n;
+@@ -1836,13 +1836,15 @@ kk_msc_set_finish(struct kk_device *dev, struct kk_descriptor_set *set)
+    set->msc_count = 0;
+ }
+ 
++/* The guest can name an element past the end of the set. */
++#define MSC_NO_INDEX UINT32_MAX
++
+ static uint32_t
+ msc_index(struct kk_descriptor_set *set, uint32_t binding, uint32_t elem)
+ {
+    uint32_t n = elem;
+    for (uint32_t b = 0; b < binding; b++) n += msc_binding_count(&set->layout->binding[b]);
+-   assert(n < set->msc_count);
+-   return set->msc_base + n;
++   return n >= elem && n < set->msc_count ? set->msc_base + n : MSC_NO_INDEX;
+ }
+ 
+ void
+@@ -1853,11 +1855,13 @@ kk_msc_write(struct kk_descriptor_set *set, uint32_t binding, uint32_t elem,
+    /* Inline writes use a byte offset; the whole block has one MSC entry. */
+    if (type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) elem = 0;
+    uint32_t index = msc_index(set, binding, elem);
++   if (index == MSC_NO_INDEX) return;
+    struct kk_device *dev = set->msc_device;
+    struct kk_msc_entry *heap = set->msc_shadow ? set->msc_shadow->msc_resources : dev->msc->heap->cpu;
+    struct kk_msc_entry *samplers = set->msc_shadow ? set->msc_shadow->msc_samplers :
+       (void *)((char *)heap + dev->msc->sampler_offset);
+    const struct kk_descriptor_set_binding_layout *b = &set->layout->binding[binding];
++   if (b->offset + (uint64_t)elem * b->stride + b->stride > set->size) return;
+    void *native = (char *)set->mapped_ptr + b->offset + elem * b->stride;
+    struct kk_msc_entry entry = {0}, sampler = {0};
+    uint64_t min_lod = 0;
+@@ -1917,6 +1921,7 @@ kk_msc_write_sampler(struct kk_descriptor_set *set, uint32_t binding,
+    if (!set->msc_count)
+       return;
+    uint32_t index = msc_index(set, binding, elem);
++   if (index == MSC_NO_INDEX) return;
+    struct kk_msc_entry *samplers = set->msc_shadow ?
+       set->msc_shadow->msc_samplers :
+       (void *)((char *)set->msc_device->msc->heap->cpu + set->msc_device->msc->sampler_offset);
+@@ -1929,6 +1934,7 @@ kk_msc_write_texel(struct kk_descriptor_set *set, uint32_t binding,
+ {
+    if (!set->msc_count) return;
+    uint32_t index = msc_index(set, binding, elem);
++   if (index == MSC_NO_INDEX) return;
+    struct kk_msc_entry *heap = set->msc_shadow ? set->msc_shadow->msc_resources : set->msc_device->msc->heap->cpu;
+    heap[index] = (struct kk_msc_entry){0};
+    if (view && view->mtl_texel_buffer_handle) {
+@@ -1959,6 +1965,7 @@ kk_msc_copy(struct kk_descriptor_set *dst, uint32_t db, uint32_t de,
+    if (dst->layout->binding[db].type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+       return;
+    uint32_t di = msc_index(dst, db, de), si = msc_index(src, sb, se);
++   if (di == MSC_NO_INDEX || si == MSC_NO_INDEX) return;
+    struct kk_msc_entry *heap = dst->msc_device->msc->heap->cpu;
+    struct kk_msc_entry *samplers = (void *)((char *)heap + dst->msc_device->msc->sampler_offset);
+    heap[di] = heap[si]; samplers[di] = samplers[si];
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -183,7 +183,26 @@ static uint64_t
+ kk_query_offset(struct kk_query_pool *pool, uint32_t query)
+ {
+    assert(query < pool->vk.query_count);
+-   return pool->query_start + query * pool->query_stride;
++   return pool->query_start + (uint64_t)query * pool->query_stride;
++}
++
++/* The guest supplies query numbers unchecked. */
++static bool
++kk_query_range_valid(const struct kk_query_pool *pool, uint32_t first,
++                     uint32_t count)
++{
++   return pool && first <= pool->vk.query_count &&
++          count <= pool->vk.query_count - first;
++}
++
++static bool
++kk_cmd_query_range(struct kk_cmd_buffer *cmd, const struct kk_query_pool *pool,
++                   uint32_t first, uint32_t count)
++{
++   if (likely(kk_query_range_valid(pool, first, count)))
++      return true;
++   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
++   return false;
+ }
+ 
+ static inline bool
+@@ -328,6 +347,12 @@ kk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
+    /* We place the availability, then index, and then data (if in this buffer).
+     * Timestamp pools carry availability in the report itself, so they need no
+     * availability array. */
++   if (pool->vk.query_count > UINT32_MAX / 128u) {
++      vk_query_pool_destroy(&dev->vk, pAllocator, &pool->vk);
++      return kk_query_pool_create_failed(dev, pCreateInfo,
++                                         VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                                         "too many queries");
++   }
+    uint32_t availability_size = 0;
+    uint32_t index_size = 0;
+    if (!kk_pool_is_ts(pool)) {
+@@ -338,7 +363,7 @@ kk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
+    }
+ 
+    pool->index_start = align(availability_size, sizeof(struct kk_query_report));
+-   uint32_t bo_size =
++   uint64_t bo_size =
+       align(pool->index_start + index_size, sizeof(struct kk_query_report));
+ 
+    uint32_t reports_per_query = kk_reports_per_query(pool);
+@@ -349,7 +374,7 @@ kk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
+       pool->query_start = 0;
+    } else {
+       pool->query_start = bo_size;
+-      bo_size += pool->query_stride * pool->vk.query_count;
++      bo_size += (uint64_t)pool->query_stride * pool->vk.query_count;
+    }
+ 
+    result = kk_alloc_bo(dev, &dev->vk.base, bo_size, 8, &pool->bo);
+@@ -397,13 +422,15 @@ kk_DestroyQueryPool(VkDevice device, VkQueryPool queryPool,
+    if (!pool)
+       return;
+ 
+-   if (kk_pool_is_oq(pool)) {
+-      kk_oq_heap_free(&dev->occlusion_queries, kk_pool_index_ptr(pool),
+-                      pool->oq.queries);
++   /* Creation can fail before there is a buffer. */
++   if (pool->bo) {
++      if (kk_pool_is_oq(pool)) {
++         kk_oq_heap_free(&dev->occlusion_queries, kk_pool_index_ptr(pool),
++                         pool->oq.queries);
++      }
++      kk_destroy_bo(dev, pool->bo);
+    }
+ 
+-   kk_destroy_bo(dev, pool->bo);
+-
+    vk_query_pool_destroy(&dev->vk, pAllocator, &pool->vk);
+ }
+ 
+@@ -414,7 +441,8 @@ kk_ResetQueryPool(VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
+    VK_FROM_HANDLE(kk_device, dev, device);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+ 
+-   host_zero_queries(dev, pool, firstQuery, queryCount, false);
++   if (kk_query_range_valid(pool, firstQuery, queryCount))
++      host_zero_queries(dev, pool, firstQuery, queryCount, false);
+ }
+ 
+ static void
+@@ -452,6 +480,8 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+ 
+    assert(cmd->metal.render == NULL);
++   if (!kk_cmd_query_range(cmd, pool, firstQuery, queryCount))
++      return;
+ 
+    /* A prior timestamp write may have a resolve still pending. Land it before
+     * the reset zeroes the pool BO, otherwise the deferred resolve would clobber
+@@ -529,6 +559,8 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
+    assert(kk_pool_is_ts(pool));
+ 
+    uint32_t count = kk_mv_query_count(cmd);
++   if (!kk_cmd_query_range(cmd, pool, query, count) || !kk_pool_is_ts(pool))
++      return;
+    enum mtl_render_stages mtl_stage =
+       kk_pipeline_stages_to_mtl_render_stage(stage);
+ 
+@@ -615,6 +647,9 @@ kk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+    kk_overlap_flush(cmd);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
++   if (index >= POLY_MAX_VERTEX_STREAMS ||
++       !kk_cmd_query_range(cmd, pool, query, 1))
++      return;
+    if (kk_msc_query_audit_enabled())
+       kk_query_audit_log("PORTWYN_QUERY_SCOPE:{\"worker\":%u,\"command_buffer\":%llu,\"recording\":%llu,\"action\":\"begin\",\"pool\":%llu,\"query\":%u,\"type\":%u,\"flags\":%u,\"statistics\":%u,\"draw\":%llu}\n",
+          (unsigned)getpid(), (unsigned long long)(uintptr_t)cmd,
+@@ -661,6 +696,9 @@ kk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+    kk_overlap_flush(cmd);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
++   if (index >= POLY_MAX_VERTEX_STREAMS ||
++       !kk_cmd_query_range(cmd, pool, query, 1))
++      return;
+    if (kk_msc_query_audit_enabled())
+       kk_query_audit_log("PORTWYN_QUERY_SCOPE:{\"worker\":%u,\"command_buffer\":%llu,\"recording\":%llu,\"action\":\"end\",\"pool\":%llu,\"query\":%u,\"type\":%u,\"draw\":%llu}\n",
+          (unsigned)getpid(), (unsigned long long)(uintptr_t)cmd,
+@@ -687,6 +725,8 @@ kk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+    uint32_t count = pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION
+                        ? kk_mv_query_count(cmd)
+                        : 1;
++   if (!kk_cmd_query_range(cmd, pool, query, count))
++      return;
+    for (uint32_t i = 0; i < count; i++) {
+       kk_cmd_write(cmd, (struct libkk_imm_write){addr, true});
+       addr += sizeof(uint32_t);
+@@ -768,6 +808,19 @@ kk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
+    if (vk_device_is_lost(&dev->vk))
+       return VK_ERROR_DEVICE_LOST;
+ 
++   if (queryCount == 0)
++      return VK_SUCCESS;
++
++   const uint64_t value_size = flags & VK_QUERY_RESULT_64_BIT ? 8u : 4u;
++   const uint64_t result_size =
++      value_size * (kk_reports_per_query(pool) +
++                    !!(flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
++   if (!kk_query_range_valid(pool, firstQuery, queryCount) ||
++       dataSize < result_size ||
++       (queryCount > 1 &&
++        stride > (dataSize - result_size) / (queryCount - 1)))
++      return vk_error(dev, VK_ERROR_UNKNOWN);
++
+    VkResult status = VK_SUCCESS;
+    for (uint32_t i = 0; i < queryCount; i++) {
+       const uint32_t query = firstQuery + i;
+@@ -815,6 +868,8 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
+    kk_overlap_flush(cmd);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   if (!kk_cmd_query_range(cmd, pool, firstQuery, queryCount))
++      return;
+ 
+    /* Timestamp results are resolved into the pool BO on a deferred command
+     * buffer; make sure any pending resolve lands before this copy reads it.
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -233,6 +233,28 @@ kk_sparse_memory_heap(const struct kk_device_memory *mem)
+    return mem ? mem->bo->mtl_handle : NULL;
+ }
+ 
++/* The guest supplies sparse ranges unchecked: `count` pages from `first` of
++ * `pages`, backed from `memory_offset` of mem if there is one. */
++static bool
++kk_sparse_range_valid(uint64_t pages, uint64_t first, uint64_t count,
++                      const struct kk_device_memory *mem,
++                      uint64_t memory_offset)
++{
++   if (count && first <= pages && count <= pages - first) {
++      if (!mem)
++         return true;
++      const uint64_t heap_pages = mem->bo->size_B / KK_SPARSE_PAGE_SIZE_B;
++      const uint64_t heap_first = memory_offset / KK_SPARSE_PAGE_SIZE_B;
++      if (mem->bo->mtl_handle && heap_first <= heap_pages &&
++          count <= heap_pages - heap_first)
++         return true;
++   }
++   static bool logged;
++   if (!p_atomic_xchg(&logged, true))
++      mesa_loge("skipped a sparse bind outside its resource or memory");
++   return false;
++}
++
+ /* Mapping updates on the Metal queue. Metal (macOS 27.0.1, M1 Max) crashes in
+  * MTL4CommandQueue updateTextureMappings (a NULL dereference in the AGX
+  * compute context) when a mapping update of a texture follows one of a buffer
+@@ -524,6 +546,8 @@ kk_buffer_view_sparse_init(struct kk_device *dev, struct kk_buffer_view *view,
+ {
+    struct kk_sparse_buffer *sparse = buffer->sparse;
+    const uint64_t texel_B = util_format_get_blocksize(layout->format.pipe);
++   if (first_page >= sparse->page_count)
++      return vk_error(dev, VK_ERROR_UNKNOWN);
+ 
+    if (sparse->msc_residency_slot) {
+       if (!util_is_power_of_two_nonzero64(texel_B) || texel_B > 16 ||
+@@ -622,6 +646,8 @@ kk_sparse_bind_buffer_pages(struct kk_queue *queue,
+    VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
+    struct kk_sparse_buffer *sparse = buffer->sparse;
+    bool unmapped = false;
++   if (!sparse)
++      return false;
+ 
+    for (uint32_t i = 0; i < info->bindCount; ++i) {
+       const VkSparseMemoryBind *bind = &info->pBinds[i];
+@@ -632,7 +658,9 @@ kk_sparse_bind_buffer_pages(struct kk_queue *queue,
+       const uint64_t count = DIV_ROUND_UP(bind->size, KK_SPARSE_PAGE_SIZE_B);
+       const uint64_t heap_first =
+          mem ? bind->memoryOffset / KK_SPARSE_PAGE_SIZE_B : 0u;
+-      assert(first + count <= sparse->page_count);
++      if (!kk_sparse_range_valid(sparse->page_count, first, count, mem,
++                                 bind->memoryOffset))
++         continue;
+ 
+       simple_mtx_lock(&sparse->lock);
+       for (uint64_t p = 0; p < count; ++p) {
+@@ -669,6 +697,8 @@ kk_sparse_bind_buffer_textures(struct kk_queue *queue,
+ {
+    VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
+    struct kk_sparse_buffer *sparse = buffer->sparse;
++   if (!sparse)
++      return;
+ 
+    for (uint32_t i = 0; i < info->bindCount; ++i) {
+       const VkSparseMemoryBind *bind = &info->pBinds[i];
+@@ -679,6 +709,9 @@ kk_sparse_bind_buffer_textures(struct kk_queue *queue,
+       const uint64_t count = DIV_ROUND_UP(bind->size, KK_SPARSE_PAGE_SIZE_B);
+       const uint64_t heap_first =
+          mem ? bind->memoryOffset / KK_SPARSE_PAGE_SIZE_B : 0u;
++      if (!kk_sparse_range_valid(sparse->page_count, first, count, mem,
++                                 bind->memoryOffset))
++         continue;
+ 
+       simple_mtx_lock(&sparse->lock);
+       if (residency) {
+@@ -823,6 +856,9 @@ kk_sparse_bind_image_opaque(struct kk_queue *queue,
+       const uint64_t count = DIV_ROUND_UP(bind->size, KK_SPARSE_PAGE_SIZE_B);
+       const uint64_t heap_first =
+          mem ? bind->memoryOffset / KK_SPARSE_PAGE_SIZE_B : 0u;
++      if (!kk_sparse_range_valid(sparse->layer_pages * image->vk.array_layers,
++                                 first, count, mem, bind->memoryOffset))
++         continue;
+ 
+       util_dynarray_clear(mappings);
+       for (uint64_t p = 0; p < count;) {
+@@ -855,7 +891,12 @@ kk_sparse_bind_image(struct kk_queue *queue,
+ 
+       /* Levels below the Vulkan mip tail; Metal walks the region's tiles in
+        * x, y, z order through consecutive heap pages. */
+-      assert(bind->subresource.mipLevel < image->sparse.vk_tail_level);
++      const uint32_t level = bind->subresource.mipLevel;
++      if (level >= MIN2(image->sparse.vk_tail_level,
++                        image->sparse.mtl_tail_level) ||
++          bind->subresource.arrayLayer >= image->vk.array_layers ||
++          bind->offset.x < 0 || bind->offset.y < 0 || bind->offset.z < 0)
++         continue;
+       const struct mtl_sparse_texture_mapping mapping = {
+          .unmap = mem == NULL,
+          .origin = {bind->offset.x / tile.width, bind->offset.y / tile.height,
+@@ -867,6 +908,15 @@ kk_sparse_bind_image(struct kk_queue *queue,
+          .slice = bind->subresource.arrayLayer,
+          .heap_offset = mem ? bind->memoryOffset / KK_SPARSE_PAGE_SIZE_B : 0u,
+       };
++      const VkExtent3D tiles = image->sparse.level_tiles[level];
++      if (mapping.origin.x + mapping.size.x > tiles.width ||
++          mapping.origin.y + mapping.size.y > tiles.height ||
++          mapping.origin.z + mapping.size.z > tiles.depth)
++         continue;
++      const uint64_t pages =
++         (uint64_t)mapping.size.x * mapping.size.y * mapping.size.z;
++      if (!kk_sparse_range_valid(pages, 0, pages, mem, bind->memoryOffset))
++         continue;
+       kk_sparse_update_texture(queue, image->planes[0].mtl_handle,
+                                kk_sparse_memory_heap(mem), &mapping, 1u);
+    }
+diff --git a/src/vulkan/runtime/vk_graphics_state.c b/src/vulkan/runtime/vk_graphics_state.c
+--- a/src/vulkan/runtime/vk_graphics_state.c
++++ b/src/vulkan/runtime/vk_graphics_state.c
+@@ -349,7 +349,8 @@ vk_vertex_input_state_init(struct vk_vertex_input_state *vi,
+       const VkVertexInputBindingDescription *desc =
+          &vi_info->pVertexBindingDescriptions[i];
+ 
+-      assert(desc->binding < MESA_VK_MAX_VERTEX_BINDINGS);
++      if (desc->binding >= MESA_VK_MAX_VERTEX_BINDINGS)
++         continue;
+       assert(desc->stride <= MESA_VK_MAX_VERTEX_BINDING_STRIDE);
+       assert(desc->inputRate <= 1);
+ 
+@@ -364,8 +365,9 @@ vk_vertex_input_state_init(struct vk_vertex_input_state *vi,
+       const VkVertexInputAttributeDescription *desc =
+          &vi_info->pVertexAttributeDescriptions[i];
+ 
+-      assert(desc->location < MESA_VK_MAX_VERTEX_ATTRIBUTES);
+-      assert(desc->binding < MESA_VK_MAX_VERTEX_BINDINGS);
++      if (desc->location >= MESA_VK_MAX_VERTEX_ATTRIBUTES ||
++          desc->binding >= MESA_VK_MAX_VERTEX_BINDINGS)
++         continue;
+       assert(vi->bindings_valid & BITFIELD_BIT(desc->binding));
+ 
+       const uint32_t a = desc->location;
+@@ -383,7 +385,8 @@ vk_vertex_input_state_init(struct vk_vertex_input_state *vi,
+          const VkVertexInputBindingDivisorDescriptionKHR *desc =
+             &vi_div_state->pVertexBindingDivisors[i];
+ 
+-         assert(desc->binding < MESA_VK_MAX_VERTEX_BINDINGS);
++         if (desc->binding >= MESA_VK_MAX_VERTEX_BINDINGS)
++            continue;
+          assert(vi->bindings_valid & BITFIELD_BIT(desc->binding));
+ 
+          const uint32_t b = desc->binding;
+@@ -491,25 +494,23 @@ vk_viewport_state_init(struct vk_viewport_state *vp,
+       return;
+ 
+    if (!IS_DYNAMIC(VP_VIEWPORT_COUNT)) {
+-      assert(vp_info->viewportCount <= MESA_VK_MAX_VIEWPORTS);
+-      vp->viewport_count = vp_info->viewportCount;
++      vp->viewport_count = MIN2(vp_info->viewportCount, MESA_VK_MAX_VIEWPORTS);
+    }
+ 
+    if (!IS_DYNAMIC(VP_VIEWPORTS)) {
+       assert(!IS_DYNAMIC(VP_VIEWPORT_COUNT));
+       typed_memcpy(vp->viewports, vp_info->pViewports,
+-                   vp_info->viewportCount);
++                   MIN2(vp_info->viewportCount, MESA_VK_MAX_VIEWPORTS));
+    }
+ 
+    if (!IS_DYNAMIC(VP_SCISSOR_COUNT)) {
+-      assert(vp_info->scissorCount <= MESA_VK_MAX_SCISSORS);
+-      vp->scissor_count = vp_info->scissorCount;
++      vp->scissor_count = MIN2(vp_info->scissorCount, MESA_VK_MAX_SCISSORS);
+    }
+ 
+    if (!IS_DYNAMIC(VP_SCISSORS)) {
+       assert(!IS_DYNAMIC(VP_SCISSOR_COUNT));
+       typed_memcpy(vp->scissors, vp_info->pScissors,
+-                   vp_info->scissorCount);
++                   MIN2(vp_info->scissorCount, MESA_VK_MAX_SCISSORS));
+    }
+ 
+    if (!IS_DYNAMIC(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
+@@ -2183,7 +2184,9 @@ vk_dynamic_graphics_state_fill(struct vk_dynamic_graphics_state *dyn,
+    SET_DYN_VALUE(dst, STATE, state, (bool)value);
+ 
+ #define SET_DYN_ARRAY(dst, STATE, state, start, count, src) do {  \
+-   assert(start + count <= ARRAY_SIZE((dst)->state));             \
++   /* Hosts of a virtual GPU get these counts unchecked */        \
++   if ((uint64_t)(start) + (count) > ARRAY_SIZE((dst)->state))    \
++      break;                                                      \
+    STATIC_ASSERT(sizeof(*(dst)->state) == sizeof(*(src)));        \
+    const size_t __state_size = sizeof(*(dst)->state) * (count);   \
+    if (!BITSET_TEST((dst)->set, MESA_VK_DYNAMIC_##STATE) ||       \
+@@ -2450,7 +2453,8 @@ vk_common_CmdSetVertexInputEXT(VkCommandBuffer commandBuffer,
+       const VkVertexInputBindingDescription2EXT *desc =
+          &pVertexBindingDescriptions[i];
+ 
+-      assert(desc->binding < MESA_VK_MAX_VERTEX_BINDINGS);
++      if (desc->binding >= MESA_VK_MAX_VERTEX_BINDINGS)
++         continue;
+       assert(desc->stride <= MESA_VK_MAX_VERTEX_BINDING_STRIDE);
+       assert(desc->inputRate <= UINT8_MAX);
+ 
+@@ -2472,8 +2476,9 @@ vk_common_CmdSetVertexInputEXT(VkCommandBuffer commandBuffer,
+       const VkVertexInputAttributeDescription2EXT *desc =
+          &pVertexAttributeDescriptions[i];
+ 
+-      assert(desc->location < MESA_VK_MAX_VERTEX_ATTRIBUTES);
+-      assert(desc->binding < MESA_VK_MAX_VERTEX_BINDINGS);
++      if (desc->location >= MESA_VK_MAX_VERTEX_ATTRIBUTES ||
++          desc->binding >= MESA_VK_MAX_VERTEX_BINDINGS)
++         continue;
+       assert(bindings_valid & BITFIELD_BIT(desc->binding));
+ 
+       const uint32_t a = desc->location;
+@@ -2610,6 +2615,7 @@ vk_common_CmdSetViewportWithCount(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(vk_command_buffer, cmd, commandBuffer);
+    struct vk_dynamic_graphics_state *dyn = &cmd->dynamic_graphics_state;
+ 
++   viewportCount = MIN2(viewportCount, MESA_VK_MAX_VIEWPORTS);
+    SET_DYN_VALUE(dyn, VP_VIEWPORT_COUNT, vp.viewport_count, viewportCount);
+    SET_DYN_ARRAY(dyn, VP_VIEWPORTS, vp.viewports, 0, viewportCount, pViewports);
+ }
+@@ -2635,6 +2641,7 @@ vk_common_CmdSetScissorWithCount(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(vk_command_buffer, cmd, commandBuffer);
+    struct vk_dynamic_graphics_state *dyn = &cmd->dynamic_graphics_state;
+ 
++   scissorCount = MIN2(scissorCount, MESA_VK_MAX_SCISSORS);
+    SET_DYN_VALUE(dyn, VP_SCISSOR_COUNT, vp.scissor_count, scissorCount);
+    SET_DYN_ARRAY(dyn, VP_SCISSORS, vp.scissors, 0, scissorCount, pScissors);
+ }
+diff --git a/src/vulkan/runtime/vk_pipeline_layout.c b/src/vulkan/runtime/vk_pipeline_layout.c
+--- a/src/vulkan/runtime/vk_pipeline_layout.c
++++ b/src/vulkan/runtime/vk_pipeline_layout.c
+@@ -77,6 +77,10 @@ void *
+ vk_pipeline_layout_zalloc(struct vk_device *device, size_t size,
+                           const VkPipelineLayoutCreateInfo *pCreateInfo)
+ {
++   if (pCreateInfo->setLayoutCount > MESA_VK_MAX_DESCRIPTOR_SETS ||
++       pCreateInfo->pushConstantRangeCount >= MESA_VK_MAX_PUSH_CONSTANT_RANGES)
++      return NULL;
++
+    /* Because we're reference counting and lifetimes may not be what the
+     * client expects, these have to be allocated off the device and not as
+     * their own object.

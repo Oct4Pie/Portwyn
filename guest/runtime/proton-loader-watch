@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Stop a closed game's persistent loader-lock deadlock, reporting failure.
+
+Require a previously visible window belonging to this prefix, no remaining
+prefix windows for 120 seconds, and recurring Wine loader-lock timeouts for
+the same waiter/owner. Failed window queries fail closed. Headless programs
+and games with visible windows are never recovered by this supervisor.
+
+Windows are looked up every few seconds until the game shows one, then only
+after a loader-lock timeout: each lookup starts a process.
+"""
+import json
+import os
+import runpy
+from pathlib import Path
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+
+
+class LoaderLockWait:
+    def __init__(self):
+        self.waits = {}
+        self.lock = None
+        self.last_wait = None
+        self.interval = 60
+
+    def feed(self, line):
+        match = re.search(r'loader_section.*wait timed out in thread ([0-9a-fA-F]+), '
+                          r'blocked by ([0-9a-fA-F]+), retrying \((60|300) sec\)', line)
+        if not match:
+            return None
+        waiter, owner = (int(value, 16) for value in match.groups()[:2])
+        self.interval = int(match[3])
+        if waiter == owner:
+            return None
+        key = (waiter, owner)
+        if key != self.lock:
+            self.waits.clear()
+        self.lock = key
+        self.waits[key] = self.waits.get(key, 0) + 1
+        return key if self.waits[key] >= 2 else None
+
+
+def prefix_windows(prefix):
+    """Return owned Xwayland windows, or None when ownership is unknown."""
+    try:
+        here = Path(__file__).parent
+        runner = [str(here / 'portwyn-py')] if (here / 'portwyn-py').is_file() else []
+        result = subprocess.run([sys.executable, *runner, str(here / 'portwyn-window-control'), '--window-pids'],
+                                capture_output=True, text=True, timeout=2, check=True)
+        windows = json.loads(result.stdout)
+        if windows is None:
+            return None
+        owned = []
+        for xid, pid in windows:
+            if pid <= 0:
+                return None
+            try:
+                env = Path('/proc', str(pid), 'environ').read_bytes().split(b'\0')
+            except FileNotFoundError:
+                continue  # Window/process disappeared during enumeration.
+            if (os.fsencode('WINEPREFIX=' + str(prefix / 'pfx')) in env or
+                    os.fsencode('STEAM_COMPAT_DATA_PATH=' + str(prefix)) in env):
+                owned.append(xid)
+        return owned
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+class ClosedGame:
+    def __init__(self, timeout=120):
+        self.seen = False
+        self.absent_since = None
+        self.timeout = timeout
+
+    def ready(self, windows, now):
+        if windows is None or windows:
+            self.absent_since = None
+            self.seen |= bool(windows)
+            return False
+        if not self.seen:
+            return False
+        if self.absent_since is None:
+            self.absent_since = now
+        return now - self.absent_since >= self.timeout
+
+
+def wait_exit(child, timeout):
+    """Popen.wait(timeout) wakes about 20 times a second; a pidfd doesn't."""
+    try:
+        pidfd = os.pidfd_open(child.pid)
+    except (AttributeError, OSError):
+        time.sleep(timeout)
+        return
+    try:
+        select.select([pidfd], [], [], timeout)
+    finally:
+        os.close(pidfd)
+
+
+def supervise(command, prefix, log, wineserver='/opt/portwyn/proton/files/bin-arm64/wineserver',
+              poll_interval=2, windows=None, closed_timeout=120, unseen_interval=5):
+    detector = LoaderLockWait()
+    closed = ClosedGame(closed_timeout)
+    windows = windows or (lambda: prefix_windows(prefix))
+    # A previous prepareprefix/run log must never trigger a new game's recovery.
+    log.unlink(missing_ok=True)
+    child = subprocess.Popen(command, start_new_session=True)
+    position = 0
+    pending = b''
+    next_lookup = 0
+    while child.poll() is None:
+        now = time.monotonic()
+        ready = False
+        if detector.lock is not None or (not closed.seen and now >= next_lookup):
+            next_lookup = now + unseen_interval
+            window_state = windows()
+            ready = closed.ready(window_state, now)
+            if window_state is None or window_state:
+                detector.waits.clear()
+                detector.last_wait = None
+            if window_state:
+                detector.lock = None
+                closed.absent_since = None
+        data = b''
+        try:
+            with log.open('rb') as stream:
+                # Proton creates/truncates its log after startup.
+                if log.stat().st_size < position:
+                    position, pending = 0, b''
+                    detector = LoaderLockWait()
+                stream.seek(position)
+                data = stream.read(4 * 1024 * 1024)
+                position = stream.tell()
+        except FileNotFoundError:
+            pass
+        lines = (pending + data).split(b'\n')
+        pending = lines.pop()[-65536:]
+        for line in lines:
+            lock = detector.feed(line.decode('utf-8', errors='replace'))
+            if lock is not None:
+                detector.last_wait = now
+        lock = detector.lock
+        if (ready and lock is not None and detector.waits.get(lock, 0) >= 2
+                and detector.last_wait is not None and now - detector.last_wait <= detector.interval + 5):
+            print('PORTWYN_GAME_RECOVERY:closed game loader-lock owner '
+                  f'{lock[1]:04x}; waiter {lock[0]:04x}; two Wine timeouts; '
+                  'no prefix windows for 120 seconds; '
+                  'terminating this game prefix; normal_exit=false', file=sys.stderr, flush=True)
+            env = dict(os.environ, WINEPREFIX=str(prefix / 'pfx'), WINEARCH='win64')
+            try:
+                stopped = subprocess.run([wineserver, '-k'],
+                                         env=env, timeout=20, check=False)
+                print(f'PORTWYN_GAME_RECOVERY:wineserver_exit={stopped.returncode}',
+                      file=sys.stderr, flush=True)
+                child.wait(timeout=20)
+            except (subprocess.TimeoutExpired, OSError) as error:
+                print(f'PORTWYN_GAME_RECOVERY:prefix cleanup failed ({error}); stopping launch group',
+                      file=sys.stderr, flush=True)
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(child.pid, sig)
+                    except ProcessLookupError:
+                        break
+                    try:
+                        child.wait(timeout=5)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+            return 124
+        wait_exit(child, poll_interval)
+    return child.returncode
+
+
+def main():
+    prefix = Path(os.environ['STEAM_COMPAT_DATA_PATH']).resolve()
+    diagnostics = runpy.run_path(str(Path(__file__).with_name('portwyn-game-diagnostics')))
+    log = Path(os.environ['PROTON_LOG_DIR']) / (diagnostics['proton_log_name'](os.environ) or 'steam-480.log')
+    return supervise(sys.argv[1:], prefix, log)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

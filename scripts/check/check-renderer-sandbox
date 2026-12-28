@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Prove the renderer Seatbelt profile allows the renderer's paths and denies the rest.
+
+    check-renderer-sandbox [APP]
+
+macOS only. Runs a probe in place of virgl_render_server through the launcher,
+in enforce and report mode, and fails unless each operation matches the
+expectation below. With APP, a built Portwyn.app or a folder with its host
+files, it uses that launcher and then draws a present image through each host
+library in enforce mode: KosmicKrisp, MoltenVK and DXMT. A route fails when the
+image isn't right in shared memory, when it leaves its shader cache empty, or
+when the sandbox refused something not listed in HARMLESS. OpenGL through VirGL
+runs in the VMM, outside this sandbox. No VM starts.
+"""
+from pathlib import Path
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+root = Path(__file__).resolve().parents[2]
+if sys.platform != 'darwin':
+    sys.exit('check-renderer-sandbox needs macOS Seatbelt')
+options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+options.add_argument('app', nargs='?', type=Path, help='built Portwyn.app or a folder with its host files')
+options.add_argument('--headers', type=Path, default=root / 'build', help='.cache folder with the DXMT and Vulkan headers')
+options = options.parse_args()
+
+# enforce: renderer paths and Metal work; unrelated files, writes, sockets,
+# other executables and Mach services do not. report: nothing is denied.
+EXPECTED = {
+    'enforce': {'sandboxed': '1', 'read_allowed': 'ok', 'read_denied': 'denied',
+                'write_allowed': 'ok', 'write_denied': 'denied', 'network': 'denied',
+                'exec_other': 'denied', 'mach_pasteboard': 'denied', 'metal_compile': 'ok',
+                'shm_renderer': 'ok', 'shm_dxmt': 'ok', 'shm_dxmt_other': 'denied',
+                'shm_other': 'denied'},
+    'report': {'sandboxed': '1', 'read_allowed': 'ok', 'read_denied': 'ok',
+               'write_allowed': 'ok', 'write_denied': 'ok', 'network': 'ok',
+               'exec_other': 'ok', 'metal_compile': 'ok', 'shm_renderer': 'ok',
+               'shm_dxmt': 'ok', 'shm_dxmt_other': 'ok', 'shm_other': 'ok'},
+}
+
+# What the sandbox refuses during a correct run: Foundation and Metal look
+# these up at start and go on without them.
+HARMLESS = [
+    r'system-info vfs\.disk-space',
+    r'mach-lookup com\.apple\.(windowserver\.active|tccd\.system|DiskArbitration\.diskarbitrationd|'
+    r'CoreServices\.coreservicesd)',
+    r'file-read-metadata /private/var/db/\.AppleSetupDone',
+    r'file-read-(data|metadata) /Users/[^/]+(/\.CFUserTextEncoding)?',
+    # Metal offers its compiler the working folder for #include.
+    r'file-issue-extension target:/ extension-class:com\.apple\.app-sandbox\.read',
+    # Foundation looks for a bundle above Contents.
+    r'file-read-data /.*/{route}',
+    # Metal saves a cache file beside its destination when this is refused.
+    r'file-read-metadata /private/var/folders/.*/T/TemporaryItems',
+]
+# Host library, its probe, the shader caches it must fill, and the settings
+# players get that start programs or write files.
+ROUTES = {
+    'KosmicKrisp': ('libvulkan_kosmickrisp.dylib', 'renderer_present_vulkan.c', ['mesa', 'metal'], {
+        'PORTWYN_KK_SHADER_COMPILER': 'msc', 'PORTWYN_KK_MSC_WORKERS': '0', 'PORTWYN_KK_MSC_LEAN': '1',
+        'PORTWYN_KK_MSC_OBSERVED': '1', 'PORTWYN_KK_MSC_WARM_WORKERS': '1', 'PORTWYN_KK_MSC_PRUNE': '1',
+        'PORTWYN_KK_PIPELINE_FUTURES': '1', 'PORTWYN_KK_METAL_ASYNC': '1'}),
+    'MoltenVK': ('libMoltenVK.dylib', 'renderer_present_vulkan.c', [], {
+        'MVK_CONFIG_LOG_LEVEL': '2', 'MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM': '3'}),
+    'DXMT': ('libdxmt-native.dylib', 'renderer_present_dxmt.cpp', ['dxmt'], {
+        'NPT_BACKEND': 'dxmt', 'DXMT_LOG_LEVEL': 'warn', 'DXMT_LOG_PATH': 'none'}),
+}
+CACHES = {'PORTWYN_KK_METAL_CACHE_DIR': 'metal', 'MESA_SHADER_CACHE_DIR': 'mesa',
+          'PORTWYN_VKR_CACHE_DIR': 'vkr', 'DXMT_SHADER_CACHE_PATH': 'dxmt', 'XDG_CACHE_HOME': 'xdg'}
+
+
+def host_file(name):
+    found = sorted(path for path in options.app.rglob(name) if path.is_file())
+    if not found:
+        sys.exit(f'{options.app} has no {name}')
+    return found[0]
+
+
+def build_probe(source, output):
+    headers = options.headers / 'upstream/dxmt/include/native'
+    driver = Path(os.environ.get('PORTWYN_KOSMICKRISP_OUTPUT_DIR') or options.headers / 'runtime/kosmickrisp')
+    language = {
+        '.c': ['-std=c11', '-isystem', str(driver / 'loader')],
+        '.cpp': ['-std=c++20', '-lc++', *(flag for folder in ('windows', 'directx', 'directx/include/directx')
+                                          for flag in ('-isystem', str(headers / folder)))],
+    }[source.suffix]
+    subprocess.run(['xcrun', 'clang', '-arch', 'arm64', '-Wall', '-Wextra', '-Werror', str(source),
+                    *language, '-o', str(output)], check=True)
+
+
+def denials(server, start):
+    # KosmicKrisp's compile worker inherits the sandbox. The log takes a moment to show the last lines.
+    time.sleep(2)
+    result = subprocess.run(
+        ['/usr/bin/log', 'show', '--start', start, '--style', 'compact', '--predicate',
+         'sender == "Sandbox" AND eventMessage CONTAINS "deny"'],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+    if result.returncode:
+        return None
+    lines = re.findall(r'Sandbox: ([^\n(]+)\((\d+)\) deny\(\d+\) ([^\n]+)', result.stdout)
+    return sorted({text.strip() for program, pid, text in lines
+                   if int(pid) == server or program == 'portwyn-msc-compile-worker'})
+
+
+def filled(folder):
+    databases = list(folder.rglob('*.db'))
+    if not databases:
+        return any(path.is_file() and path.stat().st_size for path in folder.rglob('*'))
+    with sqlite3.connect(databases[0]) as database:
+        tables = [name for name, in database.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        return any(database.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() for name in tables)
+
+
+def check_route(name, folder):
+    """Run one library in a copy of the app's folders, with the probe as the server."""
+    library, source, caches, settings = ROUTES[name]
+    macos, frameworks = folder / 'Contents/MacOS', folder / 'Contents/Frameworks'
+    for path in (macos, frameworks, folder / 'home', *(folder / 'caches' / each for each in CACHES.values())):
+        path.mkdir(parents=True)
+    for file in {library, 'libmetalirconverter.dylib', 'libSPIRV-Tools.dylib'}:
+        shutil.copy2(host_file(file), frameworks)
+    shutil.copy2(host_file('portwyn-msc-compile-worker'), macos)
+    build_probe(root / 'tools/tests/probes/transport' / source, macos / 'virgl_render_server')
+    env = {'PATH': '/usr/bin:/bin', 'HOME': str(folder / 'home'), 'PORTWYN_RENDERER_SANDBOX': 'enforce',
+           'PORTWYN_RENDERER_SANDBOX_SERVER': str(macos / 'virgl_render_server'),
+           'VIRGL_VULKAN_LIBRARY': str(frameworks / 'libvulkan_kosmickrisp.dylib'),
+           'NPT_D3D11_LIBRARY_PATH': str(frameworks / 'libdxmt-native.dylib'),
+           **{key: str(folder / 'caches' / value) for key, value in CACHES.items()}, **settings}
+    failed, refused, last = [], set(), []
+    # Twice: the second start reads what the first one saved.
+    for _ in range(2):
+        start = (datetime.datetime.now() - datetime.timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
+        process = subprocess.Popen([str(launcher), str(frameworks / library)], env=env, cwd='/',
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, errors='replace')
+        try:
+            text, _ = process.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            text, _ = process.communicate()
+            failed.append('no result after 120 seconds')
+        last = text.splitlines()
+        if process.returncode or 'PROBE drawn and shared' not in text:
+            failed.append(f'exit {process.returncode}: ' + ' | '.join(last[-6:]))
+        found = denials(process.pid, start)
+        if found is None:
+            failed.append("the system log can't be read, so refused operations are unknown")
+        refused.update(found or [])
+    failed += [f'refused: {each}' for each in sorted(refused)
+               if not any(re.fullmatch(pattern.replace('{route}', name), each) for pattern in HARMLESS)]
+    failed += [f'the {each} shader cache is empty' for each in caches if not filled(folder / 'caches' / each)]
+    return list(dict.fromkeys(failed)), sorted(refused), [line for line in last if line.startswith('PROBE')]
+
+
+if options.app:
+    launcher = host_file('portwyn-render-sandbox').resolve()
+else:
+    subprocess.run(['cargo', 'build', '--locked', '-p', 'portwyn-render-sandbox'], cwd=root, check=True)
+    launcher = root / 'target/debug/portwyn-render-sandbox'
+failures = []
+evidence = {'launcher': {'path': str(launcher),
+                         'sha256': hashlib.sha256(launcher.read_bytes()).hexdigest()},
+            'runs': {}}
+with tempfile.TemporaryDirectory(prefix='portwyn-render-sandbox-') as tmp:
+    tmp = Path(tmp).resolve()
+    for name in ('server', 'lib', 'cache', 'private'):
+        (tmp / name).mkdir()
+    (tmp / 'lib/allowed.txt').write_text('renderer library stand-in\n')
+    (tmp / 'private/secret.txt').write_text('not for the renderer\n')
+    probe = tmp / 'server/virgl_render_server'
+    subprocess.run(['xcrun', 'clang', '-x', 'objective-c', '-fobjc-arc', '-std=c11',
+                    '-Wall', '-Wextra', '-Werror',
+                    str(root / 'tools/tests/probes/transport/renderer_sandbox_probe.c'),
+                    '-framework', 'Metal', '-framework', 'Foundation', '-o', str(probe)], check=True)
+    for mode, expected in EXPECTED.items():
+        # Named as the app names a driver: a signed launcher starts without DYLD_* variables.
+        env = {'PATH': '/usr/bin:/bin', 'HOME': str(tmp / 'private'),
+               'PORTWYN_RENDERER_SANDBOX': mode, 'PORTWYN_RENDERER_SANDBOX_SERVER': str(probe),
+               'VIRGL_VULKAN_LIBRARY': str(tmp / 'lib/allowed.txt'), 'PORTWYN_VKR_CACHE_DIR': str(tmp / 'cache')}
+        result = subprocess.run(
+            [str(launcher), str(tmp / 'lib/allowed.txt'), str(tmp / 'private/secret.txt'),
+             str(tmp / 'cache'), str(tmp / 'private')],
+            env=env, capture_output=True, text=True, timeout=60)
+        observed = {}
+        for line in result.stdout.splitlines():
+            if line.startswith('PROBE '):
+                key, _, value = line[6:].partition('=')
+                observed[key] = value.split()[0]
+        evidence['runs'][mode] = {'status': result.returncode, 'observed': observed,
+                                  'launcher_stderr': [line for line in result.stderr.splitlines()
+                                                      if line.startswith('PORTWYN_RENDERER_SANDBOX')]}
+        if result.returncode != 0:
+            failures.append(f'{mode}: exit {result.returncode}: {result.stderr.strip()}')
+        for key, value in expected.items():
+            if observed.get(key) != value:
+                failures.append(f'{mode}: {key} expected {value}, got {observed.get(key)}')
+    for route in ROUTES if options.app else ():
+        failed, refused, result = check_route(route, tmp / route)
+        evidence['runs'][route] = {'refused': refused, 'result': result}
+        failures += [f'{route}: {text}' for text in failed]
+print(json.dumps(evidence, indent=2, sort_keys=True))
+print('Denials and reports are in the unified log, for example:\n'
+      "  log show --last 5m --style compact --predicate 'sender == \"Sandbox\"'")
+if failures:
+    sys.exit('renderer sandbox check failed:\n  ' + '\n  '.join(failures))
+print('renderer sandbox check passed' + ('' if options.app else '; not run without an app: ' + ', '.join(ROUTES)))

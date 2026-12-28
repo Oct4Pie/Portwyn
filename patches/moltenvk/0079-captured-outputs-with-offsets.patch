@@ -1,0 +1,33 @@
+Capture only outputs with an offset.
+
+glslang also marks gl_PerVertex as captured, without an offset. Its name was
+undeclared and the shader didn't compile.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0078.
+Upstream: no report or fix found.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index a64d601..dac279a 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -12286,7 +12286,9 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			begin_scope();
+ 			statement("uint spvXfbVertexIndex = spvXfbByteOffset / ", std::to_string(xfb_stride), "u;");
+ 			ir.for_each_typed_id<SPIRVariable>([this](uint32_t var_id, SPIRVariable &var) {
+-				if (var.storage != StorageClassOutput || !has_decoration(var_id, DecorationXfbBuffer))
++				// glslang marks gl_PerVertex as captured too, but without an offset.
++				if (var.storage != StorageClassOutput || !has_decoration(var_id, DecorationXfbBuffer) ||
++				    !has_decoration(var_id, DecorationOffset))
+ 					return;
+ 				SPIRType type = get<SPIRType>(var.basetype);
+ 				type = get<SPIRType>(type.parent_type);
+@@ -18262,7 +18264,8 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
+ 				break;
+ 			}
+ 		}
+-		else if (var.storage == StorageClassOutput && has_decoration(var_id, DecorationXfbBuffer))
++		else if (var.storage == StorageClassOutput && has_decoration(var_id, DecorationXfbBuffer) &&
++		         has_decoration(var_id, DecorationOffset))
+ 		{
+ 			if (get_execution_model() == ExecutionModelGeometry)
+ 				return;

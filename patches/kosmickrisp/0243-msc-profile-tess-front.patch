@@ -1,0 +1,24 @@
+Subject: [PATCH] kk: count a returned tessellation NIR as a successful reply
+
+The first pass returns NIR rather than AIR. Report the result the caller
+uses, without changing the return value or worker retirement policy.
+Do not treat keep_worker as success. The worker also survives rejections.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0242
+Local MSC profiling. Upstream tessellation and plans checked:
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/41038
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/16317
+
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -638,7 +638,9 @@
+               (long long)started, (long long)(serialized - started),
+               (long long)(acquired - serialized), (long long)(transported - acquired),
+               (long long)(finalized - transported), (long long)(ended - finalized),
+-              (long long)(ended - started), request_size, response_size, ok, info->stage);
++              (long long)(ended - started), request_size, response_size,
++              msc_tess_request.mode == MSC_TESS_FRONT ? msc_tess_request.result != NULL : ok,
++              info->stage);
+    }
+    return ok;
+ }

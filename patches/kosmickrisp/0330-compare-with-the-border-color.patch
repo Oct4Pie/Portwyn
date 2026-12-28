@@ -1,0 +1,47 @@
+Subject: kk: compare with the border color of shadow samplers
+
+With custom border colors enabled, every black or custom border is made from
+two samplers, one with a clear and one with a white border. A comparison can't
+be blended from the two and used the white one: shadow lookups outside a
+black-bordered map compared with 1.
+
+Samplers that compare now give Metal the border itself. Metal has only 0 and 1
+there: other values go to the nearer one.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0341.
+Upstream: same code in Mesa main. No request found.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/kosmickrisp/vulkan/kk_sampler.c
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_sampler.c b/src/kosmickrisp/vulkan/kk_sampler.c
+--- a/src/kosmickrisp/vulkan/kk_sampler.c
++++ b/src/kosmickrisp/vulkan/kk_sampler.c
+@@ -42,6 +42,18 @@ is_border_color_custom(VkBorderColor color)
+           color == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+ }
+ 
++/* Shaders don't correct the border of depth comparisons, so Metal's own has to
++ * be right: it is black or white, and only red is compared. */
++static enum mtl_sampler_border_color
++compare_border_color(const VkSamplerCreateInfo *info, VkClearColorValue color)
++{
++   const bool white = vk_border_color_is_int(info->borderColor)
++                         ? color.uint32[0] != 0
++                         : color.float32[0] >= 0.5f;
++   return white ? MTL_SAMPLER_BORDER_COLOR_OPAQUE_WHITE
++                : MTL_SAMPLER_BORDER_COLOR_TRANSPARENT_BLACK;
++}
++
+ static struct mtl_sampler_packed
+ pack_sampler_info(const struct VkSamplerCreateInfo *sampler_info,
+                   bool custom_border)
+@@ -175,6 +187,9 @@ kk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
+ 
+    struct mtl_sampler_packed packed =
+       pack_sampler_info(pCreateInfo, custom_border);
++   if (custom_border && pCreateInfo->compareEnable)
++      packed.border_color =
++         compare_border_color(pCreateInfo, sampler->vk.border_color_value);
+    result = kk_sampler_heap_add(dev, packed, &sampler->planes[0].hw);
+    if (result != VK_SUCCESS) {
+       kk_DestroySampler(device, kk_sampler_to_handle(sampler), pAllocator);

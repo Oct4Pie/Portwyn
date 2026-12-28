@@ -1,0 +1,16 @@
+#!/bin/sh
+# Every Python and Rust test. Options go to tools/validation/run_all_tests.py.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+image=${PORTWYN_RUNTIME_IMAGE:-portwyn-runtime-arm64:debian-trixie}
+failed=0
+python3 "$project_dir/tools/validation/run_all_tests.py" --rust "$@" || failed=1
+if docker image inspect "$image" >/dev/null 2>&1; then
+    "$project_dir/scripts/check/check-guest-container" || failed=1
+else
+    echo "Not run: scripts/check/check-guest-container (no $image)"
+fi
+if test "$(uname -s)" = Darwin; then
+    "$project_dir/scripts/check/check-renderer-sandbox" || failed=1
+fi
+exit "$failed"

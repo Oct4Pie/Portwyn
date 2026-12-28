@@ -1,0 +1,6 @@
+#version 450
+/* Clears the first word of the buffer the push constant selects. */
+layout(local_size_x = 1) in;
+layout(set = 2, binding = 0) buffer Output { uint data[]; } outputs[16];
+layout(push_constant) uniform Push { uint unused0, unused1, selector; } push;
+void main() { outputs[push.selector].data[0] = 0; }

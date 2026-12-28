@@ -1,0 +1,166 @@
+From: Portwyn contributors
+Subject: [LOCAL] expose exact management-to-capture identity
+
+Return the ext identifier of the exact live view, with no title or
+app-id matching.
+
+Base: labwc 6ab9d3fe464b, after labwc-capture-candidate.patch.
+Upstream: labwc #2968 (capture) and #3519 (protocol review).
+Forward explicit activation even if the active view stays the same.
+Reviewed https://github.com/labwc/labwc/issues/1826 and labwc 873a614cfe05.
+
+portwyn_covered_ms is when a Steam window was last covered, for the X11
+hidden hint. Chromium stops drawing on _NET_WM_STATE_HIDDEN alone.
+portwyn_shown_ms is when the hint was cleared, until Steam has drawn,
+portwyn_kept_ms when the held picture was replaced, while it is at hand, and
+portwyn_seq the last commit seen without a picture.
+Checked 2026-12-23: labwc 907c695a5436 and wlroots fb74a500fe0b have no
+occlusion hint for X11 windows.
+https://github.com/labwc/labwc/pull/3787 (Wayland, workspaces only)
+https://gitlab.freedesktop.org/wlroots/wlroots/-/merge_requests/4735 (open)
+https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/4083
+https://github.com/chromium/chromium/blob/126.0.6478.183/ui/ozone/platform/x11/x11_window.cc#L1964
+
+--- a/include/xwayland.h
++++ b/include/xwayland.h
+@@ -39,5 +39,8 @@
+ 	struct view base;
+ 	struct wlr_xwayland_surface *xwayland_surface;
++	uint64_t portwyn_covered_ms, portwyn_shown_ms, portwyn_kept_ms;
++	uint32_t portwyn_seq;
++	bool portwyn_away, portwyn_real, portwyn_unreadable;
+ 	bool focused_before_map;
+ 	bool initial_geometry_set;
+ 
+
+--- a/src/foreign-toplevel/wlr-foreign.c
++++ b/src/foreign-toplevel/wlr-foreign.c
+@@ -7,4 +7,6 @@
+ #include "output.h"
+ #include "view.h"
++
++void portwyn_capture_raise(struct view *view);
+ 
+ /* wlr signals */
+@@ -48,4 +50,5 @@
+ 
+ 	/* In a multi-seat world we would select seat based on event->seat here. */
++	portwyn_capture_raise(wlr_toplevel->view);
+ 	desktop_focus_view(wlr_toplevel->view, /*raise*/ true);
+ }
+--- a/include/foreign-toplevel/foreign.h
++++ b/include/foreign-toplevel/foreign.h
+@@ -10,6 +10,8 @@
+ void portwyn_toplevel_process_init(struct server *server);
+ bool foreign_toplevel_has_resource(struct foreign_toplevel *toplevel,
+ 	struct wl_resource *resource);
++const char *foreign_toplevel_capture_identifier(struct foreign_toplevel *toplevel);
++void portwyn_toplevel_capture_init(void);
+ 
+ struct foreign_toplevel *foreign_toplevel_create(struct view *view);
+ void foreign_toplevel_set_parent(struct foreign_toplevel *toplevel,
+--- a/src/foreign-toplevel/foreign.c
++++ b/src/foreign-toplevel/foreign.c
+@@ -3,5 +3,6 @@
+ #include <assert.h>
+ #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
++#include <wlr/types/wlr_ext_foreign_toplevel_list_v1.h>
+ #include "common/mem.h"
+ #include "foreign-toplevel/ext-foreign.h"
+ #include "foreign-toplevel/wlr-foreign.h"
+@@ -34,6 +35,13 @@
+ 	return false;
+ }
+ 
++const char *
++foreign_toplevel_capture_identifier(struct foreign_toplevel *toplevel)
++{
++	return toplevel && toplevel->ext_toplevel.handle
++		? toplevel->ext_toplevel.handle->identifier : "";
++}
++
+ struct foreign_toplevel *
+ foreign_toplevel_create(struct view *view)
+ {
+--- a/src/server.c
++++ b/src/server.c
+@@ -795,5 +795,6 @@
+ 		wlr_foreign_toplevel_manager_v1_create(server.wl_display);
+ 	portwyn_toplevel_process_init(&server);
++	portwyn_toplevel_capture_init();
+ 
+ 	server.foreign_toplevel_list =
+ 		wlr_ext_foreign_toplevel_list_v1_create(
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -1,5 +1,6 @@
+ labwc_sources = files(
+   'portwyn-toplevel-process.c',
++  'portwyn-toplevel-capture.c',
+   'action.c',
+   'buffer.c',
+   'debug.c',
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -16,5 +16,6 @@
+ server_protocols = [
+ 	'portwyn-toplevel-process-v1.xml',
++	'portwyn-toplevel-capture-v1.xml',
+ 	'wlr-layer-shell-unstable-v1.xml',
+ 	'wlr-output-power-management-unstable-v1.xml',
+ ]
+--- a/src/xwayland.c
++++ b/src/xwayland.c
+@@ -878,9 +878,12 @@
+ 		maximized & VIEW_AXIS_HORIZONTAL, maximized & VIEW_AXIS_VERTICAL);
+ }
+ 
++void portwyn_steam_minimize(struct view *view, bool minimized);
++
+ static void
+ xwayland_view_minimize(struct view *view, bool minimized)
+ {
++	portwyn_steam_minimize(view, minimized);
+ 	wlr_xwayland_surface_set_minimized(xwayland_surface_from_view(view),
+ 		minimized);
+ }
+--- a/src/input/cursor.c
++++ b/src/input/cursor.c
+@@ -1168,6 +1168,8 @@
+ 
+ static uint32_t press_msec;
+ 
++void portwyn_steam_input(struct wlr_surface *surface);
++
+ bool
+ cursor_process_button_press(struct seat *seat, uint32_t button, uint32_t time_msec)
+ {
+@@ -1230,6 +1232,7 @@
+ 		process_press_mousebinding(&ctx, button);
+ 
+ 	if (ctx.surface && !consumed_by_frame_context) {
++		portwyn_steam_input(ctx.surface);
+ 		/* Notify client with pointer focus of button press */
+ 		return true;
+ 	}
+--- a/src/input/keyboard.c
++++ b/src/input/keyboard.c
+@@ -626,6 +626,8 @@
+ 	}
+ }
+ 
++void portwyn_steam_input(struct wlr_surface *surface);
++
+ static void
+ handle_key(struct wl_listener *listener, void *data)
+ {
+@@ -661,6 +663,9 @@
+ 		}
+ 	} else if (!input_method_keyboard_grab_forward_key(keyboard, event)) {
+ 		wlr_seat_set_keyboard(wlr_seat, keyboard->wlr_keyboard);
++		if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
++			portwyn_steam_input(wlr_seat->keyboard_state.focused_surface);
++		}
+ 		wlr_seat_keyboard_notify_key(wlr_seat, event->time_msec,
+ 			event->keycode, event->state);
+ 	}

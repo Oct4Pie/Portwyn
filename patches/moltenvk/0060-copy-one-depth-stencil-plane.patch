@@ -1,0 +1,78 @@
+Copy only the requested plane of depth and stencil.
+
+A copy of depth or stencil alone between combined images replaced both:
+Metal's copy between textures has no choice of plane. Such copies now go
+through the buffer. Regions of one command can then differ, so count those
+that use it and align each one.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0059.
+Upstream: https://github.com/KhronosGroup/MoltenVK/issues/2880 (open, no fix).
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm b/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
+index 90e22cd..f41adc7 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
+@@ -138,6 +138,7 @@ void MVKCmdCopyImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+     uint32_t copyCnt = (uint32_t)_vkImageCopies.size();
+     VkBufferImageCopy vkSrcCopies[copyCnt];
+     VkBufferImageCopy vkDstCopies[copyCnt];
++    uint32_t tmpCopyCnt = 0;
+     size_t tmpBuffSize = 0;
+ 
+     for (uint32_t copyIdx = 0; copyIdx < copyCnt; copyIdx++) {
+@@ -170,9 +171,14 @@ void MVKCmdCopyImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+         // If source and destination can't be reinterpreted to matching formats use a temporary intermediary buffer
+         bool useTempBuffer = (srcMTLPixFmt != dstMTLPixFmt) && (isEitherCompressed || isOnlyOneColor || isOnlyOneCombinedDepthStencilAspect || !canReinterpret);
+ 
++        // A copy between textures always takes both depth and stencil.
++        const VkImageAspectFlags depthStencil = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
++        useTempBuffer |= (pixFmts->isDepthFormat(srcMTLPixFmt) && pixFmts->isStencilFormat(srcMTLPixFmt) &&
++                          !mvkAreAllFlagsEnabled(vkIC.srcSubresource.aspectMask, depthStencil));
++
+         if (useTempBuffer) {
+             // Add copy from source image to temp buffer.
+-            auto& srcCpy = vkSrcCopies[copyIdx];
++            auto& srcCpy = vkSrcCopies[tmpCopyCnt];
+             srcCpy.bufferOffset = tmpBuffSize;
+             srcCpy.bufferRowLength = 0;
+             srcCpy.bufferImageHeight = 0;
+@@ -197,7 +203,7 @@ void MVKCmdCopyImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+                 dstExtent.width *= dstBlockExtent.width;
+                 dstExtent.height *= dstBlockExtent.height;
+             }
+-            auto& dstCpy = vkDstCopies[copyIdx];
++            auto& dstCpy = vkDstCopies[tmpCopyCnt++];
+             dstCpy.bufferOffset = tmpBuffSize;
+             dstCpy.bufferRowLength = 0;
+             dstCpy.bufferImageHeight = 0;
+@@ -205,10 +211,12 @@ void MVKCmdCopyImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+             dstCpy.imageOffset = vkIC.dstOffset;
+             dstCpy.imageExtent = dstExtent;
+ 
+-            size_t bytesPerRow = pixFmts->getBytesPerRow(srcMTLPixFmt, vkIC.extent.width);
+-            size_t bytesPerRegion = pixFmts->getBytesPerLayer(srcMTLPixFmt, bytesPerRow, vkIC.extent.height);
++            MTLPixelFormat srcAspectPixFmt = getDepthStencilAspectFormat(srcMTLPixFmt, vkIC.srcSubresource.aspectMask);
++            size_t bytesPerRow = pixFmts->getBytesPerRow(srcAspectPixFmt, vkIC.extent.width);
++            size_t bytesPerRegion = pixFmts->getBytesPerLayer(srcAspectPixFmt, bytesPerRow, vkIC.extent.height);
+             // Metal copies every sample of a multisampled texture to/from a buffer, so the buffer holds sampleCount times the texels.
+             tmpBuffSize += bytesPerRegion * vkIC.extent.depth * layerCount * (size_t)mvkSampleCountFromVkSampleCountFlagBits(_srcImage->getSampleCount());
++            tmpBuffSize = mvkAlignByteCount(tmpBuffSize, 16);	// The next region may have larger texels.
+         } else {
+             // Map the source pixel format to the dest pixel format through a texture view on the reinterpretable texture.
+             // If the source and dest pixel formats are the same, this will simply degenerate to the texture itself.
+@@ -309,13 +317,13 @@ void MVKCmdCopyImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+         // Copy from source image to buffer
+         // Create and execute a temporary buffer image command.
+         // To be threadsafe...do NOT acquire and return the command from the pool.
+-        cpyCmd.setContent(cmdEncoder->_cmdBuffer, tempBuff, (VkImage)_srcImage, _srcLayout, copyCnt, vkSrcCopies, false);
++        cpyCmd.setContent(cmdEncoder->_cmdBuffer, tempBuff, (VkImage)_srcImage, _srcLayout, tmpCopyCnt, vkSrcCopies, false);
+         cpyCmd.encode(cmdEncoder);
+ 
+         // Copy from buffer to destination image
+         // Create and execute a temporary buffer image command.
+         // To be threadsafe...do NOT acquire and return the command from the pool.
+-        cpyCmd.setContent(cmdEncoder->_cmdBuffer, tempBuff, (VkImage)_dstImage, _dstLayout, copyCnt, vkDstCopies, true);
++        cpyCmd.setContent(cmdEncoder->_cmdBuffer, tempBuff, (VkImage)_dstImage, _dstLayout, tmpCopyCnt, vkDstCopies, true);
+         cpyCmd.encode(cmdEncoder);
+     }
+ }

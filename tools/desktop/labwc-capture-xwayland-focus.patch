@@ -1,0 +1,34 @@
+From: Portwyn contributors
+Subject: [LOCAL] labwc: release the departing X11 window before offering focus
+Base: labwc 6ab9d3fe464b, after labwc-capture-background-pacing.patch.
+
+When an active Wine dialog unmaps, labwc can offer focus to its owner
+before the seat has deactivated the dialog. wlroots then clears the
+pending offer on deactivation and rejects the owner's FocusIn. Drop the
+departing surface first using the existing seat policy. Keep X11 focus
+ownership checks and the client's choice to accept WM_TAKE_FOCUS.
+
+Checked labwc 907c695a on 2026-12-20. Multiple modal dialogs and the
+selection of the target are separate from the order of this handoff.
+https://github.com/labwc/labwc/pull/2811
+https://github.com/labwc/labwc/pull/3362
+https://github.com/labwc/labwc/pull/3741
+https://gitlab.freedesktop.org/wlroots/wlroots/-/merge_requests/4384
+https://gitlab.freedesktop.org/wlroots/wlroots/-/merge_requests/5487
+
+Assisted-by: LLM
+--- a/src/xwayland.c
++++ b/src/xwayland.c
+@@ -858,2 +858,10 @@ handle_unmap(struct wl_listener *listener, void *data)
+-	view->mapped = false;
+-	view_impl_unmap(view);
++	view->mapped = false;
++	/*
++	 * Deactivating the departing X11 window cancels an outstanding
++	 * WM_TAKE_FOCUS. Clear it before offering focus to the next view.
++	 */
++	struct seat *seat = &server.seat;
++	if (view->surface && view->surface == seat->wlr_seat->keyboard_state.focused_surface) {
++		seat_focus_surface(seat, NULL);
++	}
++	view_impl_unmap(view);

@@ -1,0 +1,47 @@
+Subject: winex11.drv: Don't wait for a window manager that lacks _NET_WM_FULLSCREEN_MONITORS
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0055
+Upstream: none; Wine !10620 (open) adds the same wait, and
+its review names the risk of a ConfigureNotify that never comes
+https://gitlab.winehq.org/wine/wine/-/merge_requests/10620
+https://github.com/ValveSoftware/wine/commit/a63f42b30d
+
+When the window manager makes a window fullscreen, Valve's Wine asks for its
+monitors and waits for a ConfigureNotify. wlroots doesn't support the request
+and sends none, so later size and state changes of the window stayed queued: a
+game that picked a smaller size drew in the corner of a fullscreen window.
+
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1408,28 +1408,30 @@
+         }
+     }
+ }
+ 
+ /* Update _NET_WM_FULLSCREEN_MONITORS when _NET_WM_STATE_FULLSCREEN is set to support fullscreen
+  * windows spanning multiple monitors */
+ static void update_fullscreen_monitors( struct x11drv_win_data *data, BOOL force )
+ {
+     struct monitor_indices monitors = {0};
+ 
+     /* If the current display device handler cannot detect dynamic device changes, do not use
+      * _NET_WM_FULLSCREEN_MONITORS because xinerama_get_fullscreen_monitors() may report wrong
+      * indices because of stale xinerama monitor information */
+     if (!X11DRV_DisplayDevices_SupportEventHandlers()) return;
++    /* A window manager without it sends no ConfigureNotify for the change we'd wait for. */
++    if (!is_net_supported( x11drv_atom(_NET_WM_FULLSCREEN_MONITORS) )) return;
+     if (!xinerama_get_fullscreen_monitors( &data->rects.visible, &monitors.generation, monitors.indices )) return;
+     window_set_monitors( data, &monitors, force );
+ }
+ 
+ static BOOL use_kwin_hacks(void)
+ {
+     const char *env;
+     if (!X11DRV_HasWindowManager( "KWin" ) || X11DRV_HasWindowManager( "xwayland" )) return FALSE;
+     if ((env = getenv( "WINE_USE_KWIN_HACKS" ))) return atoi( env );
+     return FALSE;
+ }
+ 
+ static void window_set_net_wm_state( struct x11drv_win_data *data, UINT new_state )
+ {

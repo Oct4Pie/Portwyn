@@ -1,0 +1,271 @@
+Pass geometry shaders only what they read.
+
+The vertex and the geometry stage each made up a layout for the data between
+them. They differed when the geometry shader read less than was written, or
+read built-ins that shared a location with other inputs.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0077.
+Upstream: no report or fix found.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index ac5f474..a64d601 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2036,6 +2036,39 @@ int CompilerMSL::get_primitive_vertex_count()
+ 	return 1;
+ }
+ 
++static const char *get_payload_builtin_name(uint32_t builtin)
++{
++	switch (builtin)
++	{
++	case BuiltInPosition:     return "spvPosition";
++	case BuiltInPointSize:    return "spvPointSize";
++	case BuiltInClipDistance: return "spvClipDistance";
++	case BuiltInCullDistance: return "spvCullDistance";
++	default:                  return nullptr;
++	}
++}
++
++static bool is_payload_builtin(uint32_t builtin)
++{
++	return get_payload_builtin_name(builtin) != nullptr;
++}
++
++// The object and the mesh function must declare the same payload. Both list the per-vertex builtins that
++// the geometry shader reads here, by builtin and element count, whether or not a shader declares them in a block.
++void CompilerMSL::emit_payload_builtins(const map<uint32_t, uint32_t> &builtins)
++{
++	for (auto &builtin : builtins)
++	{
++		string name = get_payload_builtin_name(builtin.first);
++		if (builtin.first == BuiltInPosition)
++			statement("float4 ", name, ";");
++		else if (builtin.first == BuiltInPointSize)
++			statement("float ", name, ";");
++		else
++			statement("float ", name, "[", builtin.second, "];");
++	}
++}
++
+ void CompilerMSL::emit_mesh_wrapper()
+ {
+ 	auto &execution = get_entry_point();
+@@ -2044,18 +2077,23 @@ void CompilerMSL::emit_mesh_wrapper()
+ 	{
+ 		// A vertex shader may write nothing, when the geometry shader makes up its vertices.
+ 		auto out_var_type = stage_out_var_id ? get_variable_data_type(get<SPIRVariable>(stage_out_var_id)) : SPIRType(OpTypeStruct);
+-		uint32_t per_vertex_type_id = 0;
+-		ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
+-			auto &type = get_variable_data_type(var);
+-			if (var.self != stage_out_var_id && var.storage == StorageClassOutput && is_builtin_variable(var) &&
+-			    has_decoration(type.self, DecorationBlock))
+-				per_vertex_type_id = type.self;
+-		});
+-		// The mesh stage's payload holds each builtin the geometry shader reads, so this one must too.
+-		auto is_payload_builtin = [&](uint32_t index) {
+-			BuiltIn builtin = BuiltInMax;
+-			return is_member_builtin(out_var_type, index, &builtin) && outputs_by_builtin.count(builtin) &&
+-			       !has_member_decoration(out_var_type.self, index, DecorationIndex);
++		// The payload holds what the geometry shader reads. Builtins have made-up locations.
++		bool keeps_every_output = outputs_by_location.empty();
++		map<uint32_t, uint32_t> payload_builtins;
++		for (auto &output : outputs_by_location)
++			if (is_payload_builtin(output.second.builtin))
++				payload_builtins[output.second.builtin]++;
++		auto find_payload_output = [&](uint32_t index) -> const MSLShaderInterfaceVariable * {
++			auto it = outputs_by_location.find({ get_member_location(out_var_type.self, index),
++			                                     get_member_decoration(out_var_type.self, index, DecorationComponent) });
++			return it != end(outputs_by_location) && it->second.builtin == BuiltInMax ? &it->second : nullptr;
++		};
++		// The geometry shader may read fewer components than the vertex shader writes.
++		auto get_payload_vecsize = [&](uint32_t index) -> uint32_t {
++			auto &type = get<SPIRType>(out_var_type.member_types[index]);
++			auto *output = find_payload_output(index);
++			bool is_vector = type.basetype != SPIRType::Struct && type.array.empty() && type.columns == 1;
++			return is_vector && output && output->vecsize ? min(output->vecsize, type.vecsize) : type.vecsize;
+ 		};
+ 
+ 		// Emit the payload struct
+@@ -2069,17 +2107,22 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		uint32_t member_index = 0;
+ 		for (auto &member : out_var_type.member_types)
+ 		{
+-			if ((!per_vertex_type_id && is_payload_builtin(member_index)) ||
+-			    (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
+-			    (outputs_by_location.empty() || outputs_by_location.count({ get_member_location(out_var_type.self, member_index),
+-			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) }))))
++			if (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
++			    (keeps_every_output || find_payload_output(member_index)))
+ 			{
+-				emit_struct_member(out_var_type, member, member_index);
++				auto type = get<SPIRType>(member);
++				uint32_t vecsize = get_payload_vecsize(member_index);
++				if (vecsize != type.vecsize)
++				{
++					type.vecsize = vecsize;
++					statement(type_to_glsl(type), " ", to_member_name(out_var_type, member_index), ";");
++				}
++				else
++					emit_struct_member(out_var_type, member, member_index);
+ 			}
+ 			member_index++;
+ 		}
+-		if (per_vertex_type_id && outputs_by_builtin.count(BuiltInPosition))
+-			statement(type_to_glsl(get<SPIRType>(per_vertex_type_id)), " _portwyn_per_vertex;");
++		emit_payload_builtins(payload_builtins);
+ 		end_scope_decl("in");
+ 		end_scope_decl(join("vertices[", std::to_string(vertex_count_in_primitive(msl_options.input_primitive_type)), "]"));
+ 		end_scope(";");
+@@ -2435,33 +2478,30 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 		member_index = 0;
+ 		for (auto &member : out_var_type.member_types)
+ 		{
+-			if ((!per_vertex_type_id && is_payload_builtin(member_index)) ||
+-			    (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
+-			    (outputs_by_location.empty() || outputs_by_location.count({ get_member_location(out_var_type.self, member_index),
+-			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) }))))
+-				statement("payload.vertices[i].in.", to_member_name(out_var_type, member_index), " = out.", to_member_name(out_var_type, member_index), ";");
+-			member_index++;
+-		}
+-		if (per_vertex_type_id && outputs_by_builtin.count(BuiltInPosition))
+-		{
+-			auto &per_vertex_type = get<SPIRType>(per_vertex_type_id);
+-			statement("payload.vertices[i].in._portwyn_per_vertex = {};");
+-			for (uint32_t per_vertex_member = 0; per_vertex_member < per_vertex_type.member_types.size(); per_vertex_member++)
++			string name = to_member_name(out_var_type, member_index);
++			BuiltIn builtin = BuiltInMax;
++			if (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn))
+ 			{
+-				BuiltIn builtin = BuiltInMax;
+-				if (!is_member_builtin(per_vertex_type, per_vertex_member, &builtin))
+-					continue;
+-				for (uint32_t out_member = 0; out_member < out_var_type.member_types.size(); out_member++)
++				if (keeps_every_output || find_payload_output(member_index))
+ 				{
+-					BuiltIn out_builtin = BuiltInMax;
+-					if (is_member_builtin(out_var_type, out_member, &out_builtin) && out_builtin == builtin)
+-					{
+-						statement("payload.vertices[i].in._portwyn_per_vertex.", to_member_name(per_vertex_type, per_vertex_member),
+-						          " = out.", to_member_name(out_var_type, out_member), ";");
+-						break;
+-					}
++					uint32_t vecsize = get_payload_vecsize(member_index);
++					const char *swizzle = vecsize == get<SPIRType>(member).vecsize ? "" :
++					                      vecsize == 1 ? ".x" : vecsize == 2 ? ".xy" : ".xyz";
++					statement("payload.vertices[i].in.", name, " = out.", name, swizzle, ";");
+ 				}
+ 			}
++			else if (is_member_builtin(out_var_type, member_index, &builtin) && payload_builtins.count(builtin) &&
++			         !has_member_decoration(out_var_type.self, member_index, DecorationIndex))
++			{
++				string payload_name = join("payload.vertices[i].in.", get_payload_builtin_name(builtin));
++				auto &type = get<SPIRType>(member);
++				if (type.array.empty())
++					statement(payload_name, " = out.", name, ";");
++				else
++					for (uint32_t c = 0; c < min(payload_builtins[builtin], to_array_size_literal(type)); c++)
++						statement(payload_name, "[", c, "] = out.", name, "[", c, "];");
++			}
++			member_index++;
+ 		}
+ 
+ 		end_scope();
+@@ -2493,11 +2533,48 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 		int i = 0;
+ 		for (auto &member : ib_type.member_types)
+ 		{
+-			auto type = get<SPIRType>(member);
+-			auto parent = get<SPIRType>(type.parent_type);
+-			emit_struct_member(ib_type, type.parent_type, i);
++			auto &type = get<SPIRType>(member);
++			BuiltIn builtin = BuiltInMax;
++			bool is_builtin = is_member_builtin(ib_type, i, &builtin) && is_payload_builtin(builtin);
++			bool is_builtin_block = type.basetype == SPIRType::Struct && is_member_builtin(type, 0, nullptr);
++			if (!is_builtin && !is_builtin_block)
++				emit_struct_member(ib_type, type.parent_type, i);
+ 			i++;
+ 		}
++
++		map<uint32_t, uint32_t> payload_builtins;
++		string payload_builtin_loads;
++		auto add_payload_builtin = [&](BuiltIn builtin, const string &name, const SPIRType &type) {
++			if (!is_payload_builtin(builtin) || !active_input_builtins.get(builtin))
++				return;
++			bool is_array = builtin == BuiltInClipDistance || builtin == BuiltInCullDistance;
++			uint32_t count = is_array ? to_array_size_literal(type, 0) : 1;
++			payload_builtins[builtin] = count;
++			for (uint32_t c = 0; c < count; c++)
++			{
++				string element = is_array ? join("[", c, "]") : "";
++				payload_builtin_loads += join(name, element, " = out.in.",
++				                              get_payload_builtin_name(builtin), element, "; ");
++			}
++		};
++		ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var) {
++			if (var.storage != StorageClassInput || !interface_variable_exists_in_entry_point(id) ||
++			    is_hidden_variable(var, true) || !is_builtin_variable(var))
++				return;
++			auto &type = get_variable_data_type(var);
++			if (type.basetype == SPIRType::Struct)
++			{
++				for (uint32_t m = 0; m < type.member_types.size(); m++)
++				{
++					BuiltIn builtin = BuiltInMax;
++					if (is_member_builtin(type, m, &builtin))
++						add_payload_builtin(builtin, join(to_name(id), "[i].", to_member_name(type, m)), get<SPIRType>(type.member_types[m]));
++				}
++			}
++			else if (!type.array.empty())
++				add_payload_builtin(BuiltIn(get_decoration(id, DecorationBuiltIn)), join(to_name(id), "[i]"), type);
++		});
++		emit_payload_builtins(payload_builtins);
+ 		msl_options.for_mesh_pipeline = true;
+ 
+ 		int vertex_count = get_primitive_vertex_count();
+@@ -2550,13 +2627,14 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 			if (is_hidden_variable(var, true))
+ 				return;
+ 
+-			// Scalar builtins are function arguments, not per-vertex payload arrays.
+-			if (is_builtin_variable(var) && get_variable_data_type(var).basetype != SPIRType::Struct &&
+-			    get_variable_data_type(var).array.empty())
++			// Per-vertex builtins follow below. The others are function arguments.
++			if (is_builtin_variable(var))
+ 				return;
+ 			statement("if (i < sizeof(", name, ") / sizeof(", name, "[0]))");
+ 			statement("\t", name, "[i] = out.", name, ";");
+ 		});
++		if (!payload_builtin_loads.empty())
++			statement(payload_builtin_loads);
+ 
+ 		end_scope();
+ 
+diff --git a/External/SPIRV-Cross/spirv_msl.hpp b/External/SPIRV-Cross/spirv_msl.hpp
+index 725ee53..153c0b6 100644
+--- a/External/SPIRV-Cross/spirv_msl.hpp
++++ b/External/SPIRV-Cross/spirv_msl.hpp
+@@ -1141,6 +1141,7 @@ protected:
+ 	void emit_interface_block(uint32_t ib_var_id);
+ 	bool maybe_emit_array_assignment(uint32_t id_lhs, uint32_t id_rhs);
+ 	void emit_mesh_wrapper();
++	void emit_payload_builtins(const std::map<uint32_t, uint32_t> &builtins);
+ 	bool is_var_runtime_size_array(const SPIRVariable &var) const;
+ 	uint32_t get_resource_array_size(const SPIRType &type, uint32_t id) const;
+ 
+diff --git a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVReflection.h b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVReflection.h
+index b955e4b..a16c77e 100644
+--- a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVReflection.h
++++ b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVReflection.h
+@@ -332,9 +332,9 @@ namespace mvk {
+ 				if (reflect.has_decoration(varID, spv::DecorationComponent)) {
+ 					cmp = reflect.get_decoration(varID, spv::DecorationComponent);
+ 				}
+-				// For tessellation shaders, peel away the initial array type. SPIRV-Cross adds the array back automatically.
++				// For tessellation and geometry shaders, peel away the initial array type. SPIRV-Cross adds the array back automatically.
+ 				// Only some builtins will be arrayed here.
+-				if ((model == spv::ExecutionModelTessellationControl || (model == spv::ExecutionModelTessellationEvaluation && storage == spv::StorageClassInput)) && !patch &&
++				if ((model == spv::ExecutionModelTessellationControl || ((model == spv::ExecutionModelTessellationEvaluation || model == spv::ExecutionModelGeometry) && storage == spv::StorageClassInput)) && !patch &&
+ 					(biType == spv::BuiltInMax || biType == spv::BuiltInPosition || biType == spv::BuiltInPointSize ||
+ 					 biType == spv::BuiltInClipDistance || biType == spv::BuiltInCullDistance))
+ 					type = &reflect.get_type(type->parent_type);

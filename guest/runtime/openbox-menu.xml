@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+  <menu id="root-menu" label="Portwyn">
+    <item label="Steam">
+      <action name="Execute">
+        <execute>/usr/local/bin/portwyn-steam</execute>
+      </action>
+    </item>
+    <item label="Quit Steam">
+      <action name="Execute">
+        <execute>/usr/local/bin/portwyn-steam --quit</execute>
+      </action>
+    </item>
+    <item label="Heroic">
+      <action name="Execute">
+        <execute>/usr/local/bin/portwyn-heroic start</execute>
+      </action>
+    </item>
+    <item label="Browser">
+      <action name="Execute">
+        <execute>/usr/local/bin/portwyn-browser</execute>
+      </action>
+    </item>
+    <item label="Files">
+      <action name="Execute">
+        <execute>/usr/bin/pcmanfm</execute>
+      </action>
+    </item>
+    <item label="Downloads">
+      <action name="Execute">
+        <execute>/usr/bin/pcmanfm /home/portwyn/Downloads</execute>
+      </action>
+    </item>
+    <separator />
+    <item label="Terminal">
+      <action name="Execute">
+        <execute>/usr/local/bin/portwyn-terminal</execute>
+      </action>
+    </item>
+    <separator />
+    <item label="Shut Down…">
+      <action name="Execute">
+        <execute>/usr/local/bin/portwyn-quick-settings --shut-down</execute>
+      </action>
+    </item>
+  </menu>
+</openbox_menu>

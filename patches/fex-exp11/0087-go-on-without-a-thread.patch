@@ -1,0 +1,172 @@
+Subject: Go on when a thread can't be created
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0086
+Upstream: none found, main has the same code since
+https://github.com/FEX-Emu/FEX/pull/5835
+
+The cache kept handing work to a writer that didn't exist and waited for it at
+exit. It now runs without saving. In the Linux build a guest whose
+pthread_create failed waited for ever; it gets EAGAIN.
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index 25f7260..b31078f 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -670,6 +670,11 @@ namespace DiskCache {
+     if (IsWritingDiskCache()) {
+       FEXCore::Threads::Flags WriterThreadFlags = {.LowPriority = true, .Internal = true};
+       Writer = fextl::make_unique<WorkQueueThread>(WriterThreadFlags, "FEX:DiskCache");
++      if (!Writer->Started()) {
++        LogMan::Msg::IFmt("DiskCache: no writer thread, new code is not saved");
++        Writer.reset();
++        WritingDiskCache = false;
++      }
+     }
+   }
+ 
+@@ -1039,7 +1044,7 @@ namespace DiskCache {
+     }
+ 
+     bool StoreInMemory = !FoundInLRU;
+-    if (EntrySizeWithoutGuestCode > MemoryLRUMaxSize) {
++    if (!Writer || EntrySizeWithoutGuestCode > MemoryLRUMaxSize) {
+       StoreInMemory = false;
+     }
+ 
+diff --git a/FEXCore/Source/Utils/WorkQueueThread.cpp b/FEXCore/Source/Utils/WorkQueueThread.cpp
+index cbe22ff..bc3f319 100644
+--- a/FEXCore/Source/Utils/WorkQueueThread.cpp
++++ b/FEXCore/Source/Utils/WorkQueueThread.cpp
+@@ -8,6 +8,15 @@ namespace FEXCore {
+ 
+ WorkQueueThread::WorkQueueThread(FEXCore::Threads::Flags ThreadFlags, const char* ThreadName) {
+   Thread = FEXCore::Threads::Thread::Create(ThreadEntry, this, ThreadFlags, ThreadName);
++  if (!Started()) {
++    // Nobody would take the work: refuse it, and have nothing to wait for.
++    std::lock_guard lk {Mutex};
++    Stop = true;
++  }
++}
++
++bool WorkQueueThread::Started() const {
++  return Thread && Thread->joinable();
+ }
+ 
+ WorkQueueThread::~WorkQueueThread() {
+diff --git a/FEXCore/include/FEXCore/Utils/WorkQueueThread.h b/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
+index 9ff1615..88ef64a 100644
+--- a/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
++++ b/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
+@@ -22,6 +22,8 @@ public:
+   WorkQueueThread(FEXCore::Threads::Flags Flags = {}, const char* ThreadName = nullptr);
+   ~WorkQueueThread();
+ 
++  // False if the thread couldn't be created; work is then dropped.
++  bool Started() const;
+   void QueueWork(fextl::unique_ptr<WorkItem> Work);
+   // Reject new work and finish accepted work before process-wide exit.
+   void Drain();
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+index a7a432b..866b0f6 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -712,6 +712,9 @@ uint64_t CloneHandler(FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args
+     return FEX::HLE::ForkGuest(Thread, Frame, args);
+   } else {
+     auto NewThread = FEX::HLE::CreateNewThread(Thread->CTX, Frame, args);
++    if (!NewThread) {
++      return -EAGAIN;
++    }
+ 
+     // Return the new threads TID
+     uint64_t Result = NewThread->ThreadInfo.TID;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+index 138892c..3974eff 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+@@ -120,6 +120,11 @@ FEX::HLE::ThreadStateObject* CreateNewThread(FEXCore::Context::Context* CTX, FEX
+     .Thread = NewThread,
+   };
+   NewThread->ExecutionThread = FEXCore::Threads::Thread::Create(ThreadHandler, &Arg);
++  if (!NewThread->ExecutionThread->joinable()) {
++    FEX::HLE::_SyscallHandler->TM.TrackThread(NewThread);
++    FEX::HLE::_SyscallHandler->TM.DestroyThread(NewThread);
++    return nullptr;
++  }
+ 
+   // Wait for the thread to have started.
+   Arg.ThreadWaiting.Wait();
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp
+index 8b9c259..d86daa7 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp
+@@ -221,17 +221,26 @@ namespace PThreads {
+       if (BlockingSignals) {
+         OldMask = HLE::ThreadManager::SetSignalMask(~0ULL);
+       }
+-      pthread_create(&Thread, &Attr, InitializeThread, this);
++      const int Error = pthread_create(&Thread, &Attr, InitializeThread, this);
+       if (BlockingSignals) {
+         HLE::ThreadManager::SetSignalMask(OldMask);
+       }
+       pthread_attr_destroy(&Attr);
++      if (Error) {
++        LogMan::Msg::EFmt("pthread_create failed: {}", Error);
++        STracker->DeallocateStackObjectImmediately(Stack);
++        Failed = true;
++        return;
++      }
+       if (ThreadName) {
+         pthread_setname_np(Thread, ThreadName);
+       }
+     }
+ 
+     bool joinable() override {
++      if (Failed) {
++        return false;
++      }
+       pthread_attr_t Attr {};
+       if (pthread_getattr_np(Thread, &Attr) == 0) {
+         int AttachState {};
+@@ -247,16 +256,16 @@ namespace PThreads {
+     }
+ 
+     bool join(void** ret) override {
+-      return pthread_join(Thread, ret) == 0;
++      return !Failed && pthread_join(Thread, ret) == 0;
+     }
+ 
+     bool detach() override {
+-      return pthread_detach(Thread) == 0;
++      return !Failed && pthread_detach(Thread) == 0;
+     }
+ 
+     bool IsSelf() override {
+       auto self = pthread_self();
+-      return self == Thread;
++      return !Failed && self == Thread;
+     }
+ 
+     FEXCore::Threads::ThreadFunc GetUserFunc() const {
+@@ -300,7 +309,8 @@ namespace PThreads {
+     }
+ 
+   private:
+-    pthread_t Thread;
++    pthread_t Thread {};
++    bool Failed = false;
+     StackTracker* STracker;
+     FEXCore::Threads::ThreadFunc UserFunc;
+     void* UserArg;
+diff --git a/Source/Windows/Common/Threads.cpp b/Source/Windows/Common/Threads.cpp
+index 4247ac5..7b305f8 100644
+--- a/Source/Windows/Common/Threads.cpp
++++ b/Source/Windows/Common/Threads.cpp
+@@ -27,6 +27,7 @@ namespace WinThreadImpl {
+       if (Status < 0) {
+         LogMan::Msg::EFmt("NtCreateThreadEx failed: 0x{:x}", static_cast<uint32_t>(Status));
+         Handle = nullptr;
++        return;
+       }
+ 
+       if (ThreadName) {

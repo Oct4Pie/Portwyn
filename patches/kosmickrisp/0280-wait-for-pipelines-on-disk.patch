@@ -1,0 +1,138 @@
+Subject: kk: wait briefly for pipelines that are on disk
+
+Draw skipping also skipped draws whose pipeline only had to be read back. Wait
+up to 4 ms per frame for those (PORTWYN_KK_DRAW_SKIP_WARM_MS).
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0279.
+
+diff --git a/src/kosmickrisp/vulkan/kk_draw_skip.h b/src/kosmickrisp/vulkan/kk_draw_skip.h
+--- a/src/kosmickrisp/vulkan/kk_draw_skip.h
++++ b/src/kosmickrisp/vulkan/kk_draw_skip.h
+@@ -44,6 +44,8 @@ msc_draw_skip_init(struct kk_device *dev)
+    dev->msc->draw_skip_min_frames = frames == 2 ? 2 : 0;
+    dev->msc->draw_skip_occlusion = allowed && occlusion;
+    dev->msc->draw_frame_epoch = 1;
++   dev->msc->draw_warm_ns =
++      MIN2(debug_get_num_option("PORTWYN_KK_DRAW_SKIP_WARM_MS", 4), 100) * 1000000ll;
+    fprintf(stderr, "PORTWYN_DRAW_POLICY:allowed=%d mode=%u wait_ms=%u min_frames=%u occlusion=%d\n",
+       allowed, dev->msc->draw_skip_mode, dev->msc->draw_skip_wait_ms,
+       dev->msc->draw_skip_min_frames, dev->msc->draw_skip_occlusion);
+@@ -184,11 +186,26 @@ kk_msc_draw_ready(struct kk_cmd_buffer *cmd, bool may_skip, uint32_t stages)
+       deadline.tv_sec += deadline.tv_nsec / 1000000000L;
+       deadline.tv_nsec %= 1000000000L;
+    }
++   /* A pipeline whose shaders are on disk is ready in 1-2 ms. Wait for those,
++    * within one limit for the whole frame, instead of losing the first draw. */
++   int64_t warm_left = 0;
++   if (dev->msc->draw_skip_mode == 1 && dev->msc->draw_warm_ns) {
++      uint32_t epoch = p_atomic_read(&dev->msc->draw_frame_epoch);
++      if (p_atomic_xchg(&dev->msc->draw_warm_epoch, epoch) != epoch)
++         p_atomic_set(&dev->msc->draw_warm_left, dev->msc->draw_warm_ns);
++      warm_left = p_atomic_read(&dev->msc->draw_warm_left);
++      if (warm_left > 0) {
++         int64_t end = deadline.tv_nsec + warm_left;
++         deadline.tv_sec += end / 1000000000L;
++         deadline.tv_nsec = end % 1000000000L;
++      }
++   }
+    unsigned unfinished = 0;
+    for (unsigned i = 0; i < count; ++i) {
+       int32_t result;
+       bool ready = dev->msc->draw_skip_mode == 2 ?
+          kk_future_wait_until(pending[i], &deadline, &result) :
++         warm_left > 0 ? kk_future_wait_warm(pending[i], &deadline, &result) :
+          kk_future_ready_result(pending[i], &result);
+       if (ready && result < 0) {
+          if (dev->msc->draw_skip_mode == 2)
+@@ -200,6 +217,8 @@ kk_msc_draw_ready(struct kk_cmd_buffer *cmd, bool may_skip, uint32_t stages)
+       }
+       if (!ready) pending[unfinished++] = pending[i];
+    }
++   if (warm_left > 0)
++      p_atomic_add(&dev->msc->draw_warm_left, wait_started - os_time_get_nano());
+    if (dev->msc->draw_skip_mode == 2) {
+       __atomic_store_n(&wait_data->first_use_recorded, 1, __ATOMIC_RELEASE);
+       msc_future_use_event(wait_data, "wait", unfinished ? VK_NOT_READY : VK_SUCCESS,
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -22,6 +22,9 @@ struct kk_msc_device {
+    unsigned draw_skip_mode, draw_skip_wait_ms, draw_skip_min_frames;
+    bool draw_skip_occlusion;
+    uint32_t draw_frame_epoch;
++   /* What is left of this frame's wait for pipelines that are on disk. */
++   uint32_t draw_warm_epoch;
++   int64_t draw_warm_ns, draw_warm_left;
+    VkSemaphore draw_frame_semaphore;
+    void *cache;
+    struct kk_bo *heap;
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -3469,6 +3469,7 @@ msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+          }
+          msc_cache_log("air", "miss", key);
+       }
++      kk_future_mark_cold();
+       ok = msc_preflight_loop_policy(info, state, reason) &&
+            msc_compile_isolated(dev, info, state, alloc, out, reason,
+                                 keyed ? key : NULL, &rejection, emulation);
+@@ -4145,6 +4146,7 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+    bool ok = true;
+    bool cached = keyed && msc_tess_cache_load(dev, count, infos, state, alloc, out,
+                                               stage_keys, extras_key, reason);
++   if (!cached) kk_future_mark_cold();
+    for (unsigned i = 0; cached && i < count; i++)
+       container_of(out[i], struct kk_shader, vk)->msc.emulation = emulation;
+    for (unsigned i = 0; !cached && i < count; i++) {
+diff --git a/src/kosmickrisp/vulkan/kk_pipeline_future.h b/src/kosmickrisp/vulkan/kk_pipeline_future.h
+--- a/src/kosmickrisp/vulkan/kk_pipeline_future.h
++++ b/src/kosmickrisp/vulkan/kk_pipeline_future.h
+@@ -47,6 +47,7 @@ struct kk_future {
+    int32_t result;
+    unsigned published;
+    unsigned urgent;
++   unsigned cold;
+ #ifdef __APPLE__
+    uint64_t callback_end_ns, publish_ns;
+    pthread_t runner;
+@@ -549,6 +550,39 @@ kk_future_wait_until(struct kk_future *job, const struct timespec *deadline,
+    return ready;
+ }
+ 
++#ifdef __APPLE__
++/* The running job found nothing usable on disk. Release brief waits. */
++static inline void
++kk_future_mark_cold(void)
++{
++   struct kk_future *job = kk_future_current;
++   if (!job || job->cold) return;
++   pthread_mutex_lock(&job->pool->mutex);
++   job->cold = 1;
++   if (job->notify_waiters) pthread_cond_broadcast(&job->pool->changed);
++   pthread_mutex_unlock(&job->pool->mutex);
++}
++#endif
++
++/* As above, but give up as soon as the job turns out to need a compile. */
++static bool
++kk_future_wait_warm(struct kk_future *job, const struct timespec *deadline,
++                    int32_t *result)
++{
++   struct kk_future_pool *pool = job->pool;
++   pthread_mutex_lock(&pool->mutex);
++   while (job->state != KK_FUTURE_DONE && !job->cold) {
++      job->notify_waiters = true;
++      if (pthread_cond_timedwait(&pool->changed, &pool->mutex, deadline))
++         break;
++   }
++   bool ready = job->state == KK_FUTURE_DONE;
++   if (ready)
++      *result = job->result;
++   pthread_mutex_unlock(&pool->mutex);
++   return ready;
++}
++
+ static int32_t
+ kk_future_pool_drain(struct kk_future_pool *pool)
+ {

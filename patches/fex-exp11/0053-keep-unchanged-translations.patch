@@ -1,0 +1,224 @@
+Subject: Keep translations of code that did not change
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0052
+Upstream: no report or fix found
+
+A protection change from read-only code to read-only code drops nothing. Other
+changes keep the translation, and it is used again if the guest bytes match.
+Freeing or filling plain data no longer stops translation in other threads.
+Extends 0009.
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 7ee68b5..c25f372 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -159,7 +159,7 @@ public:
+   std::optional<uintptr_t> CompileVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+   bool IsSharedVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t BlockRIP) const;
+   bool ShouldTrackVolatilePage(uint64_t Page);
+-  uintptr_t TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst);
++  uintptr_t TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
+   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
+ 
+@@ -562,11 +562,16 @@ private:
+   std::mutex VolatilePagesMutex;
+   fextl::vector<VolatileCacheEntry> VolatileCache;
+   std::mutex VolatileCacheMutex;
++  struct ReuseBlock {
++    uint64_t Entry;
++    uint64_t Size;
++  };
+   struct ReuseEntry {
+     uint64_t Hash;
+     uintptr_t Host;
+     const void* Buffer;
+     uint64_t Generation;
++    fextl::vector<ReuseBlock> Blocks;
+   };
+   fextl::unordered_map<uint64_t, ReuseEntry> ReuseCache;
+   std::mutex ReuseCacheMutex;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 9ea7ed6..609f4c4 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -154,14 +154,14 @@ static bool CodeReuseEnabled() {
+   return Enabled;
+ }
+ 
+-static uint64_t HashDecodedBlocks(const FEXCore::Frontend::Decoder::DecodedBlockInformation* BlockInfo) {
+-  uint64_t H = 0x9E3779B97F4A7C15ULL ^ BlockInfo->Blocks.size();
++static uint64_t HashDecodedBlocks(const auto& Blocks) {
++  uint64_t H = 0x9E3779B97F4A7C15ULL ^ Blocks.size();
+   auto Mix = [&H](uint64_t V) {
+     H ^= V;
+     H *= 0xff51afd7ed558ccdULL;
+     H ^= H >> 32;
+   };
+-  for (const auto& Block : BlockInfo->Blocks) {
++  for (const auto& Block : Blocks) {
+     Mix(Block.Entry);
+     Mix(Block.Size);
+     const auto* P = reinterpret_cast<const uint8_t*>(Block.Entry);
+@@ -631,7 +631,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+ 
+     const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+     if (CodeReuseEnabled()) {
+-      Thread->ReuseDecodeHash = HashDecodedBlocks(BlockInfo);
++      Thread->ReuseDecodeHash = HashDecodedBlocks(BlockInfo->Blocks);
+     }
+     const auto& CodeBlocks = BlockInfo->Blocks;
+ 
+@@ -1166,10 +1166,10 @@ std::optional<uintptr_t> ContextImpl::CompileVolatileBlock(FEXCore::Core::Intern
+   return reinterpret_cast<uintptr_t>(CodePtr);
+ }
+ 
+-// Puts back the translation of GuestRIP from the current code buffer when the guest bytes it was compiled from are back
+-// (same decode, same hash). Returns 0 (decoder reset for a normal compile) otherwise.
+-uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst) {
+-  if (Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC]) {
++// Puts back the translation of GuestRIP from the current code buffer when it is still executable and holds the guest bytes
++// it was compiled from. Returns 0 otherwise.
++uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
++  if (Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] || Thread->CurrentFrame->State.Dr7) {
+     return 0;
+   }
+   ReuseEntry Entry;
+@@ -1187,26 +1187,27 @@ uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread,
+     return 0;
+   }
+ 
+-  Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(GuestRIP));
+-  const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+-  if (HashDecodedBlocks(BlockInfo) != Entry.Hash) {
++  // The bytes alone decide what is decoded, so there is no need to decode them again.
++  if (!Thread->FrontendDecoder->PrepareRanges(Entry.Blocks) || HashDecodedBlocks(Entry.Blocks) != Entry.Hash) {
+     __atomic_fetch_add(&CodeReuseStats.Mismatch, 1, __ATOMIC_RELAXED);
+-    Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+     return 0;
+   }
+ 
+-  fextl::vector<uint64_t> CodePages(BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
++  fextl::set<uint64_t> Pages;
++  for (const auto& Block : Entry.Blocks) {
++    for (uint64_t Page = Block.Entry & FEXCore::Utils::FEX_PAGE_MASK; Page < Block.Entry + Block.Size; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
++      Pages.insert(Page);
++    }
++  }
++  const fextl::vector<uint64_t> CodePages(Pages.begin(), Pages.end());
++  const std::array<uint64_t, 1> EntryPoint {GuestRIP};
+   for (auto CodePage : CodePages) {
+-    if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
++    if (Thread->LookupCache->AddBlockExecutableRange(Thread, EntryPoint, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+       SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+     }
+   }
+   Thread->LookupCache->AddBlockMapping(Thread, GuestRIP, CodePages, reinterpret_cast<void*>(Entry.Host));
+   __atomic_fetch_add(&CodeReuseStats.Hits, 1, __ATOMIC_RELAXED);
+-
+-  Thread->FrontendDecoder->DelayedDisownBuffer();
+-  Thread->FrontendDecoder->ValidateDisownedOrFree();
+-  Thread->OpDispatcher->ValidateDisownedOrFree();
+   return Entry.Host;
+ }
+ 
+@@ -1243,14 +1244,14 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     }
+   }
+ 
+-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+-
+   if (CodeReuseEnabled()) {
+-    if (auto Host = TryReuseBlock(Thread, GuestRIP, MaxInst)) {
++    if (auto Host = TryReuseBlock(Thread, GuestRIP)) {
+       return Host;
+     }
+   }
+ 
++  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
++
+   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+   std::optional<DiskCache::CodeHitData> Hit;
+   std::optional<uint64_t> DiskCacheGuestCodeKey;
+@@ -1386,16 +1387,24 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
+   }
+ 
+-  // Remember translations of code that can be rewritten, for TryReuseBlock.
++  // Remember translations for TryReuseBlock: any page can be written after a protection change.
++  // With Mono, writable code is translated differently, so only keep that.
++  const auto* ReuseBlocks = &Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks;
+   if (CodeReuseEnabled() && NeedsAddGuestCodeRanges && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] &&
+-      SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP).Writable) {
++      std::ranges::all_of(*ReuseBlocks, [](const auto& Block) { return Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::SUCCESS; }) &&
++      (!AreMonoHacksActive() || SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP).Writable)) {
++    fextl::vector<ReuseBlock> Blocks;
++    Blocks.reserve(ReuseBlocks->size());
++    for (const auto& Block : *ReuseBlocks) {
++      Blocks.push_back({Block.Entry, Block.Size});
++    }
+     std::scoped_lock lk(ReuseCacheMutex);
+     if (ReuseCache.size() >= 262144) {
+       ReuseCache.clear();
+       __atomic_fetch_add(&CodeReuseStats.Clears, 1, __ATOMIC_RELAXED);
+     }
+     ReuseCache[GuestRIP] = {Thread->ReuseDecodeHash, reinterpret_cast<uintptr_t>(CodePtr), Thread->CPUBackend->GetCurrentCodeBufferPtr(),
+-                            Thread->CPUBackend->GetCurrentCodeBufferGeneration()};
++                            Thread->CPUBackend->GetCurrentCodeBufferGeneration(), std::move(Blocks)};
+     __atomic_fetch_add(&CodeReuseStats.Stored, 1, __ATOMIC_RELAXED);
+   }
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index a5b5fb4..60c1dee 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -11,6 +11,7 @@
+ #include <FEXCore/fextl/vector.h>
+ #include <FEXCore/fextl/robin_map.h>
+ 
++#include <algorithm>
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
+@@ -69,6 +70,13 @@ public:
+ 
+   // TrapWrites: write-protect each writable page before its first byte is read, so a later write is always noticed.
+   void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool TrapWrites = true);
++  // Traps writes as above. Returns false if any part isn't executable.
++  bool PrepareRanges(const auto& Blocks) {
++    TrapWrites = true;
++    LastTrappedPage = ~0ULL;
++    return std::ranges::all_of(
++      Blocks, [this](const auto& Block) { return CheckRangeExecutable(Block.Entry, Block.Size) == static_cast<int64_t>(Block.Size); });
++  }
+   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
+ 
+   const DecodedBlockInformation* GetDecodedBlockInfo() const {
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 2696ce5..f6d8ca8 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -119,6 +119,11 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+     const bool EffectiveRWX = EffectiveExec && ProtIsWritable(Prot);
+ 
+     if (EffectiveExec) {
++      const auto Known = XIntervals.Query(AlignedBase);
++      if (!EffectiveRWX && !DEPDisabled && Known.Enclosed && Known.Size >= AlignedSize && !RWXIntervals.Intersect(ProtInterval)) {
++        // It was executable and read-only already, so its bytes are the same.
++        return false;
++      }
+       XIntervals.Insert(ProtInterval);
+       if (EffectiveRWX) {
+         LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", AlignedBase, AlignedBase + AlignedSize);
+@@ -270,6 +275,11 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedSize = std::max(Size, (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK);
+ 
++  // Freeing or filling plain data must not stop translation in other threads.
++  if (Address && !IntersectsExecutable(AlignedBase, AlignedSize)) {
++    return;
++  }
++
+   InvalidateIntervalInternal(AlignedBase, AlignedSize);
+ 
+   if (Free) {

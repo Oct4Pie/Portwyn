@@ -1,0 +1,59 @@
+From 52efd18c005d17031fe5dd1a03153f5f383546c5 Mon Sep 17 00:00:00 2001
+From: Derek Lesho <dlesho@codeweavers.com>
+Date: Thu, 6 Aug 2026 17:52:28 +0200
+Subject: [PATCH] zink: Catch all prior updates to source valid_buffer_range.
+
+The threaded context can continue to buffer_map the new buffer store out
+of step from the driver thread. In zink_context_replace_buffer_storage,
+make sure we don't fall behind or worse, copy over a locked mutex.
+
+Backport-to: 26.2, 26.1
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43297>
+Base: Mesa 26.2.3 31e9a6b2e95e and 26.2.4 7b5c29eef7a7, after 0048. Upstream diff unchanged.
+Upstream: merged 2026-10-13, in 26.2.5 as 282dfab1. Only
+this commit of !43297; the rest adds MESA_map_buffer_client_pointer.
+
+diff --git a/src/gallium/auxiliary/util/u_range.h b/src/gallium/auxiliary/util/u_range.h
+index 7270ca7..bfafb1f 100644
+--- a/src/gallium/auxiliary/util/u_range.h
++++ b/src/gallium/auxiliary/util/u_range.h
+@@ -76,6 +76,21 @@ util_range_add(struct pipe_resource *resource, struct util_range *range,
+    }
+ }
+ 
++static inline void
++u_range_copy(struct pipe_resource *resource, struct util_range *dst, struct util_range *src)
++{
++   if (resource->flags & PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE ||
++       p_atomic_read(&resource->screen->num_contexts) == 1) {
++      dst->start = src->start;
++      dst->end = src->end;
++   } else {
++      simple_mtx_lock(&src->write_mutex);
++      dst->start = src->start;
++      dst->end = src->end;
++      simple_mtx_unlock(&src->write_mutex);
++   }
++}
++
+ static inline bool
+ util_ranges_intersect(const struct util_range *range,
+                       unsigned start, unsigned end)
+diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
+index 467928a..a1f51d3 100644
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -5748,8 +5748,12 @@ zink_context_replace_buffer_storage(struct pipe_context *pctx, struct pipe_resou
+    zink_batch_reference_resource(ctx, d);
+    /* don't be too creative */
+    zink_resource_object_reference(screen, &d->obj, s->obj);
+-   d->valid_buffer_range = s->valid_buffer_range;
++
++   /* don't miss range expansion from the tc thread on the source buffer */
++   util_range_set_empty(&d->valid_buffer_range);
+    s->real_buffer_range = &d->valid_buffer_range;
++   u_range_copy(src, &d->valid_buffer_range, &s->valid_buffer_range);
++
+    zink_resource_copies_reset(d);
+    /* force counter buffer reset */
+    d->so_valid = false;

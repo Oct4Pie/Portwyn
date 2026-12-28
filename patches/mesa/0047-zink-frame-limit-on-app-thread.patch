@@ -1,0 +1,70 @@
+Subject: zink: wait for a frame limit in the app's thread
+
+zink presents in its flush thread. A frame limiter layer sleeps after the
+present, so there the app has already read its input and started the next
+frame, and that frame waits until the sleep is over: a 60 fps limit adds up to
+a frame of delay.
+
+Portwyn's frame limiter layer has vkPortwynPaceSwapchain. Call it in
+flush_frontbuffer, after the present is queued. The present stays in the flush
+thread, so the app never waits there for the present itself, and the layer
+doesn't sleep when the frame is past its time. No other layer or driver has
+the function, so nothing changes without the limiter.
+
+Assisted-by: LLM
+Base: Mesa 26.2.3 31e9a6b2e95e and 26.2.4 7b5c29eef7a7, after 0045.
+Upstream: main still queues the present, no issue or MR
+about a limiter's delay found.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/gallium/drivers/zink/zink_kopper.c
+Local only: the function is Portwyn's.
+
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 1c15486..caca08d 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -1936,7 +1936,14 @@ zink_flush_frontbuffer(struct pipe_screen *pscreen,
+ 
+    /* always verify that this was acquired */
+    assert(zink_kopper_acquired(res->obj->dt, res->obj->dt_idx));
++   /* presenting may replace the swapchain */
++   VkSwapchainKHR swapchain = res->obj->dt->swapchain->swapchain;
+    zink_kopper_present_queue(screen, res, nboxes, sub_box);
++   /* Wait for a frame limit here, not in the present thread: the app must
++    * not start its next frame, and read its input, before the wait.
++    */
++   if (screen->pace_swapchain)
++      screen->pace_swapchain(screen->dev, swapchain);
+ }
+ 
+ bool
+@@ -3614,6 +3621,9 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+    vk_device_uncompacted_dispatch_table_load(&screen->vk.device,
+                                              screen->vk_GetDeviceProcAddr,
+                                              screen->dev);
++   /* only Portwyn's frame limiter layer has this */
++   screen->pace_swapchain = (PFN_zink_pace_swapchain)
++      screen->vk_GetDeviceProcAddr(screen->dev, "vkPortwynPaceSwapchain");
+ 
+    init_queue(screen);
+ 
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index e7447bc..1f276bc 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1370,6 +1370,8 @@ struct zink_transfer {
+ };
+ 
+ 
++typedef void (VKAPI_PTR *PFN_zink_pace_swapchain)(VkDevice device, VkSwapchainKHR swapchain);
++
+ /** screen types */
+ struct zink_modifier_props {
+     uint32_t                             drmFormatModifierCount;
+@@ -1391,6 +1393,7 @@ struct zink_screen {
+    struct util_dl_library *loader_lib;
+    PFN_vkGetInstanceProcAddr vk_GetInstanceProcAddr;
+    PFN_vkGetDeviceProcAddr vk_GetDeviceProcAddr;
++   PFN_zink_pace_swapchain pace_swapchain;
+ 
+    bool threaded;
+    bool threaded_submit;

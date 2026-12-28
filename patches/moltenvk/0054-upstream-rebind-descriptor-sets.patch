@@ -1,0 +1,42 @@
+Bind descriptor sets again after MoltenVK used their buffer slot (upstream MoltenVK #2873).
+
+A clear, fill or copy binds its own data at index 0. The next draw or
+dispatch without a new vkCmdBindDescriptorSets() then read that as set 0.
+
+From: Max (MaxLikesCode) and Evan Tang (2026-10-12, 2026-10-14)
+Upstream: https://github.com/KhronosGroup/MoltenVK/pull/2873, open at
+6b37a5e86ad0e9f7bd89b542fd75ef7bd150fb5f, reworked by a maintainer
+(2026-12-24). The code change of both commits; the release note is left out.
+Report: https://github.com/KhronosGroup/MoltenVK/issues/2872
+Apache-2.0.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index 45a0ef6..ffbb672 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -756,13 +756,19 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
+                                MVKStageResourceBits& exists,
+                                MVKStageResourceBindings& bindings,
+                                const MVKResourceBinder& RESTRICT binder) {
+-	// Clear descriptor set resource use bitarray for new sets and bind them
+-	MVKStaticBitSet<kMVKMaxDescriptorSetCount> setsNeeded = resources.resources.descriptorSetData.clearingAllIn(exists.descriptorSetData);
+-	exists.descriptorSetData |= resources.resources.descriptorSetData;
+-	for (size_t idx : setsNeeded) {
++	if (!mvkEncoder.getMetalFeatures().residencySets) {
++		// Clear descriptor set resource use bitarray for new sets
++		MVKStaticBitSet<kMVKMaxDescriptorSetCount> newSets = resources.resources.descriptorSetData.clearingAllIn(exists.descriptorSetData);
++		exists.descriptorSetData |= resources.resources.descriptorSetData;
++		for (size_t idx : newSets) {
++			const MVKDescriptorSetLayout* layout = common._layout->getDescriptorSetLayout(idx);
++			bindings.descriptorSetResourceUse[idx].resizeAndClear(layout->bindings().size());
++		}
++	}
++
++	// Bind required descriptor sets
++	for (size_t idx : resources.resources.descriptorSetData) {
+ 		MVKDescriptorSet* set = common._descriptorSets[idx];
+-		const MVKDescriptorSetLayout* layout = common._layout->getDescriptorSetLayout(idx);
+-		bindings.descriptorSetResourceUse[idx].resizeAndClear(layout->bindings().size());
+ 		bindBuffer(encoder, set->gpuBufferObject, set->gpuBufferOffset, idx, exists, bindings, binder);
+ 	}
+ 

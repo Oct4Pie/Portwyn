@@ -1,0 +1,39 @@
+Subject: winepulse.drv: Pause a recording when the program stops it
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0064
+Upstream: no report or fix found, WineHQ master and Valve's bleeding-edge have
+the same code
+https://gitlab.winehq.org/wine/wine/-/blob/master/dlls/winepulse.drv/pulse.c
+
+Only playback was paused. A stopped recording that stays open kept receiving
+sound, and starting it again returned old sound first.
+PipeWire 1.4 also sends nothing for a recording while another message for the
+same program is queued, so the next recording got almost no sound. PipeWire
+!2916 (1.6) fixes that part. Two running recordings in one program still need
+it.
+https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/2916
+
+Assisted-by: LLM
+
+diff --git a/dlls/winepulse.drv/pulse.c b/dlls/winepulse.drv/pulse.c
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -2037,13 +2037,11 @@
+     }
+ 
+     params->result = S_OK;
+-    if (stream->dataflow == eRender)
+-    {
+-        if (!wait_pa_operation_complete(pa_stream_cork(stream->stream, 1, pulse_op_cb, &success)))
+-            success = 0;
+-        if (!success)
+-            params->result = E_FAIL;
+-    }
++    /* A capture stream left running keeps filling up and starves other captures. */
++    if (!wait_pa_operation_complete(pa_stream_cork(stream->stream, 1, pulse_op_cb, &success)))
++        success = 0;
++    if (!success)
++        params->result = E_FAIL;
+     if (SUCCEEDED(params->result))
+     {
+         stream->started = FALSE;

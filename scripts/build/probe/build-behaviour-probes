@@ -1,0 +1,40 @@
+#!/bin/sh
+# Pause, alert, dynamic code, FEX and scheduler checks, built with the pinned Proton SDK.
+# Copy the output folder into the guest and run there, from a desktop session:
+#   ./run_behaviour.sh        exits 1 if any check fails
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+output_dir="$project_dir/build/runtime/behaviour-probes"
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+mkdir -p "$output_dir"
+docker run --rm --platform linux/arm64 --network none --memory 1g --cpus 2 \
+    -v "$project_dir/tools/tests/probes:/source:ro" -v "$project_dir/guest/fex-qualification:/fex:ro" -v "$output_dir:/out" "$sdk" sh -ec '
+    mkdir -p /out/thread_pause /out/thread_alert /out/dyncode /out/sched_handoff /out/fex
+    for width in x86_64:64 i686:32; do
+        arch=${width%:*} bits=${width#*:}
+        "$arch-w64-mingw32-gcc" -O2 -msse2 -Wall -Werror -static -ffile-prefix-map=/source=. \
+            /source/thread_pause/thread_pause.c -o /out/thread_pause/thread_pause$bits.exe
+        "$arch-w64-mingw32-gcc" -O2 -Wall -Werror -static -ffile-prefix-map=/source=. \
+            /source/dyncode/dyncode.c -o /out/dyncode/dyncode$bits.exe
+        "$arch-w64-mingw32-gcc" -O2 -Wall -Werror -static -ffile-prefix-map=/source=. \
+            /source/wine/thread_alert.c -o /out/thread_alert/thread_alert$bits.exe
+        for source in /fex/*.c; do
+            name=$(basename $source .c) more=
+            case $name in
+                fork-threads | linux-fixes) continue ;;  # Linux programs
+                callret-depth | x87-registers) test $bits = 64 || continue ;;
+                context-state) more=-fms-extensions ;;
+                masked-store) more="-mavx -pthread" ;;
+                shared-code) more="-lpsapi -lsynchronization" ;;
+            esac
+            "$arch-w64-mingw32-gcc" -O1 -Wall -Werror -static -ffile-prefix-map=/fex=. $source -o /out/fex/$name$bits.exe $more
+        done
+    done
+    gcc -O2 -pthread -ffile-prefix-map=/source=. /source/sched_handoff/sched_handoff.c \
+        -o /out/sched_handoff/sched_handoff
+    for name in thread_pause dyncode sched_handoff; do cp /source/$name/run.sh /out/$name/; done
+    cp /source/wine/thread_alert.sh /out/thread_alert/run.sh
+    cp /fex/run.sh /out/fex/
+    cp /source/run_behaviour.sh /out/'
+(cd "$output_dir" && shasum -a 256 */*.exe sched_handoff/sched_handoff > artifacts.sha256)
+printf '%s\n' "$output_dir"

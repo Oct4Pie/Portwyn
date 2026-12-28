@@ -1,0 +1,185 @@
+Subject: Let file reads write to pages that hold translated code
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0032
+Upstream: issue 5907 is why no lock is held during the read; no fix or report found
+
+A read into a trapped page failed. Both modules now untrap the buffer first.
+Replaces the P5R.exe case. Reads into memory without code take no lock.
+Also invalidates after STATUS_PENDING, which disk files return when done.
+Needs the Wine patch for a page trapped again before the data arrives.
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 398605a..c70bc6b 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -163,7 +163,6 @@ struct ThreadCPUArea {
+ 
+ struct FrontendThreadData {
+   FEX::Windows::ScopedHandle ThreadHandle;
+-  bool InLockedRWXRead {};
+   FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle)
+     : ThreadHandle {std::move(ThreadHandle)} {}
+ };
+@@ -1579,51 +1578,20 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+     return;
+   }
+ 
+-  // On file read this can cause JIT code invalidations. FEX previously used to hold locks on `CodeInvalidationMutex` and `ThreadCreationMutex` during
+-  // this. This was a problem that file reads are blocking and may necessarily never return. A simple unit-test that holds a blocking read, then tries
+-  // to create threads or JIT code would immediately hang.
+-  //
+-  // - PhysX msiexec installer (From Dishonored AppID 205100) did exactly this and hung forever.
+-  //
+-  // The alternative approach is to let the read progress as normal and only notify invalidation when the read actually returns. This introduces an
+-  // unavoidable race which by my logic is fine.
+-  //
+-  // 1) If a thread is already jitting code from the address range then in a "real" x86 environment it may see old, new, or a combination of both.
+-  //   - NtReadFile isn't guaranteed to return new data atomically, in order, or anything of the sort.
+-  // 2) The calling thread only ever sees the before code, and the after code because `NtReadFile` never leaves "kernel" space before invalidation.
+-  //
+-  // The only "gotcha" is that FEX could have write-protected the memory region when a JIT executed the code, and once the `NtReadFile` tries
+-  // returning data, it faults. This requires coordination between Wine and FEX in order to handle this edge case.
+-  //
+-  // Additionally, async reads are still completely untracked with invalidation, which never worked before anyway.
+-
+-  if (AppConfigName == "P5R.exe") {
+-    // Use the locking mechanism for (Persona 5 Royal AppID 1687950) which does exactly the problem described above.
+-    auto& InLockedRWXRead = GetFrontendThreadData(ThreadState)->InLockedRWXRead;
+-    if (!After) {
+-      ThreadCreationMutex.lock();
+-      CTX->GetCodeInvalidationMutex().lock();
+-      if (InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
+-        InLockedRWXRead = true;
+-      } else {
+-        CTX->GetCodeInvalidationMutex().unlock();
+-        ThreadCreationMutex.unlock();
+-      }
+-    } else {
+-      if (InLockedRWXRead) {
+-        InLockedRWXRead = false;
+-        CTX->GetCodeInvalidationMutex().unlock();
+-        ThreadCreationMutex.unlock();
+-      }
++  // No lock may be held during the read: it can block forever, and other threads must still be able to compile code or
++  // start (the PhysX installer of Dishonored, AppID 205100, hung this way). Another thread can therefore run code from the
++  // buffer and trap a page again before the data arrives. The read then fails, and Wine retries it through a temporary buffer.
++  const auto Start = reinterpret_cast<uint64_t>(Address);
++  if (!After) {
++    if (InvalidationTracker->IntersectsTrapped(Start, Size)) {
++      std::scoped_lock Lock(ThreadCreationMutex);
++      InvalidationTracker->PrepareKernelWrite(Start, Size);
+     }
+-
+-    return;
+-  }
+-
+-  if (After && Status == STATUS_SUCCESS) {
++  } else if ((Status == STATUS_SUCCESS || Status == STATUS_PENDING) && InvalidationTracker->IntersectsExecutable(Start, Size)) {
++    // An asynchronous read of a regular file has already finished when it returns STATUS_PENDING.
+     std::scoped_lock Lock(ThreadCreationMutex);
+-    FEX::Windows::NativeLeaf::Invalidate(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+-    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
++    FEX::Windows::NativeLeaf::Invalidate(Start, Size);
++    InvalidationTracker->InvalidateAlignedInterval(Start, Size, false);
+   }
+ }
+ 
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 2bc799d..fc5b865 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -328,6 +328,21 @@ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t S
+   return ProtectRWXIntervalsInternal(Address, Size, true);
+ }
+ 
++bool InvalidationTracker::IntersectsTrapped(uint64_t Address, uint64_t Size) {
++  std::scoped_lock TLock(TrappedLock);
++  return Size && TrappedIntervals.Intersect({Address, Address + Size});
++}
++
++bool InvalidationTracker::IntersectsExecutable(uint64_t Address, uint64_t Size) {
++  std::shared_lock Lock(IntervalsLock);
++  return Size && XIntervals.Intersect({Address, Address + Size});
++}
++
++void InvalidationTracker::PrepareKernelWrite(uint64_t Address, uint64_t Size) {
++  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
++  BeginUntrackedWriteLocked(Address, Size);
++}
++
+ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
+   std::shared_lock Lock(IntervalsLock);
+   const auto XResult = XIntervals.Query(Address);
+@@ -465,8 +480,7 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+           SIZE_T TmpSize = FEXCore::Utils::FEX_PAGE_SIZE;
+           ULONG TmpProt = 0;
+           const ULONG TrapProt = GetTrapProt(Page);
+-          if (!NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, TrapProt, &TmpProt) && (TmpProt & 0xff) != TrapProt &&
+-              (TmpProt & 0xff) == GetUntrapProt(Page)) {
++          if (!NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, TrapProt, &TmpProt) && ProtIsWritable(TmpProt)) {
+             RecordTrapped(Page, FEXCore::Utils::FEX_PAGE_SIZE);
+           }
+         }
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 7b00dff..5b51fb4 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -39,6 +39,13 @@ public:
+   // NOTE: CodeInvalidationMutex must be locked when calling this, and if true is returned, kept locked until the write ends.
+   bool BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size);
+ 
++  // For system calls that write to guest memory. No lock is held during the call, as it may block forever.
++  bool IntersectsTrapped(uint64_t Address, uint64_t Size);
++  bool IntersectsExecutable(uint64_t Address, uint64_t Size);
++  // Gives trapped pages in the range their write permission back and invalidates their code.
++  // NOTE: ThreadCreationMutex must be locked when calling this.
++  void PrepareKernelWrite(uint64_t Address, uint64_t Size);
++
+   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
+ 
+   // The SMC write trap changes the protection of guest pages behind the guest's back. These two report what the
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 0d6cb59..5379a81 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -118,7 +118,6 @@ WOW64_CONTEXT* GetWow64Context() {
+ struct FrontendThreadData {
+   FEX::Windows::ScopedHandle ThreadHandle;
+   EXCEPTION_RECORD TmpRecord {};
+-  bool InLockedRWXRead {};
+   CHPE_V2_CPU_AREA_INFO CpuArea {};
+ 
+   FrontendThreadData(const TLS& TLS, FEX::Windows::ScopedHandle&& ThreadHandle)
+@@ -1127,15 +1126,25 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
+     return;
+   }
+ 
+-  // See arm64ec `BTCpu64NotifyReadFile` for why this like this.
+-  if (After && Status == STATUS_SUCCESS) {
+-    Context::LockJITContext(Context::NeedStateSave::False);
+-    {
+-      std::scoped_lock Lock(ThreadCreationMutex);
+-      InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
++  // See arm64ec `BTCpu64NotifyReadFile`.
++  const auto Start = reinterpret_cast<uint64_t>(Address);
++  const bool Prepare = !After && InvalidationTracker->IntersectsTrapped(Start, Size);
++  const bool Finish =
++    After && (Status == STATUS_SUCCESS || Status == STATUS_PENDING) && InvalidationTracker->IntersectsExecutable(Start, Size);
++  if (!Prepare && !Finish) {
++    return;
++  }
++
++  Context::LockJITContext(Context::NeedStateSave::False);
++  {
++    std::scoped_lock Lock(ThreadCreationMutex);
++    if (Prepare) {
++      InvalidationTracker->PrepareKernelWrite(Start, Size);
++    } else {
++      InvalidationTracker->InvalidateAlignedInterval(Start, Size, false);
+     }
+-    Context::UnlockJITContext();
+   }
++  Context::UnlockJITContext();
+ }
+ 
+ void BTCpuNotifyProcessExecuteFlagsChange(ULONG Flags) {

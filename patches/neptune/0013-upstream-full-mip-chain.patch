@@ -1,0 +1,70 @@
+Subject: neptune: fill the whole mip chain when MipLevels is 0
+
+Base: osy/virtio-win-mesa 9af316b3d8690c6f8a3026e4e88bd8035362d0b1 after 0012.
+Upstream: osy/virtio-win-mesa 45fd71dc20.
+https://github.com/osy/virtio-win-mesa/commit/45fd71dc20
+
+diff --git a/src/virtio/neptune/npt_overrides_d3d11_device.c b/src/virtio/neptune/npt_overrides_d3d11_device.c
+index 458d8582d209..6bb380069b80 100644
+--- a/src/virtio/neptune/npt_overrides_d3d11_device.c
++++ b/src/virtio/neptune/npt_overrides_d3d11_device.c
+@@ -213,7 +213,7 @@ finish_create_texture(void *self,
+    const uint64_t raw_id  = (uint64_t)(uintptr_t)raw;
+ 
+    if (pInitialData) {
+-      const uint32_t mips = desc->mip_levels ? desc->mip_levels : 1u;
++      const uint32_t mips = npt_d3d11_texture_desc_mip_levels(desc);
+       const uint32_t arr  = desc->array_size ? desc->array_size : 1u;
+       npt_upload_texture_initial_data(dev, raw_id,
+                                       pInitialData, mips * arr,
+diff --git a/src/virtio/neptune/npt_resource.c b/src/virtio/neptune/npt_resource.c
+index 305cb4be15a6..d7d2fe3481f7 100644
+--- a/src/virtio/neptune/npt_resource.c
++++ b/src/virtio/neptune/npt_resource.c
+@@ -669,6 +669,23 @@ npt_dxgi_format_subresource_rows(DXGI_FORMAT fmt, uint32_t height)
+    }
+ }
+ 
++uint32_t
++npt_d3d11_texture_desc_mip_levels(const struct npt_d3d11_texture_desc *d)
++{
++   if (d->mip_levels)
++      return d->mip_levels;
++   /* MipLevels 0 asks for the full chain, down to 1x1x1. */
++   uint32_t extent = d->width;
++   if (d->height > extent) extent = d->height;
++   if (d->depth > extent) extent = d->depth;
++   uint32_t levels = 1;
++   while (extent > 1) {
++      extent >>= 1;
++      levels++;
++   }
++   return levels;
++}
++
+ void
+ npt_d3d11_texture_set_desc(struct npt_d3d11_texture *t,
+                            const struct npt_d3d11_texture_desc *d)
+@@ -678,7 +695,7 @@ npt_d3d11_texture_set_desc(struct npt_d3d11_texture *t,
+    aux->width = d->width;
+    aux->height = d->height ? d->height : 1;
+    aux->depth = d->depth ? d->depth : 1;
+-   aux->mip_levels = d->mip_levels ? d->mip_levels : 1;
++   aux->mip_levels = npt_d3d11_texture_desc_mip_levels(d);
+    aux->array_size = d->array_size ? d->array_size : 1;
+    aux->format = d->format;
+    aux->bytes_per_pixel = npt_dxgi_format_bytes_per_pixel(d->format);
+diff --git a/src/virtio/neptune/npt_resource.h b/src/virtio/neptune/npt_resource.h
+index 35c39add9d40..ef726f87fa7f 100644
+--- a/src/virtio/neptune/npt_resource.h
++++ b/src/virtio/neptune/npt_resource.h
+@@ -173,6 +173,9 @@ struct npt_d3d11_texture_desc {
+    D3D11_TEXTURE_LAYOUT texture_layout;
+ };
+ 
++/* The desc's mip count with MipLevels 0 resolved to the full chain. */
++uint32_t npt_d3d11_texture_desc_mip_levels(const struct npt_d3d11_texture_desc *d);
++
+ /* Must be called before any Map(); otherwise dimensions are 0 and
+  * the cached bytes-per-pixel is 0. */
+ void npt_d3d11_texture_set_desc(struct npt_d3d11_texture *t,

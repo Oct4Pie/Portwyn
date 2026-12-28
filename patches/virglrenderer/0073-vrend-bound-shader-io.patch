@@ -1,0 +1,226 @@
+Subject: vrend: bound shader inputs, colours and stream outputs
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0072.
+CVE-2026-130506. Upstream has no fix.
+https://bugzilla.redhat.com/show_bug.cgi?id=2574263
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/issues/681
+
+Refuse shaders that need more than 64 inputs, ignore colour indices above 1
+and outputs past the layout table, and fail on stream outputs that name a
+missing register. Two inputs on one register no longer loop for ever. Don't
+read the variant of a shader that failed to translate.
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 19a941c18cc9..e324c64f00db 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -4163,11 +4163,14 @@ static inline void vrend_sync_shader_io(struct vrend_sub_context *sub_ctx,
+       key->ssbo_binding_offset = prev->sinfo.ssbo_last_binding + 1;
+       key->image_binding_offset = prev->sinfo.image_last_binding + 1;
+ 
+-      key->num_in_clip = sub_ctx->shaders[prev_type]->current->var_sinfo.num_out_clip;
+-      key->num_in_cull = sub_ctx->shaders[prev_type]->current->var_sinfo.num_out_cull;
++      /* A bound shader has no variant after its translation failed. */
++      if (prev->current) {
++         key->num_in_clip = prev->current->var_sinfo.num_out_clip;
++         key->num_in_cull = prev->current->var_sinfo.num_out_cull;
+ 
+-      if (vrend_state.use_gles && type == PIPE_SHADER_FRAGMENT)
+-         key->fs.available_color_in_bits = sub_ctx->shaders[prev_type]->current->var_sinfo.legacy_color_bits;
++         if (vrend_state.use_gles && type == PIPE_SHADER_FRAGMENT)
++            key->fs.available_color_in_bits = prev->current->var_sinfo.legacy_color_bits;
++      }
+    }
+ 
+    enum pipe_shader_type next_type = PIPE_SHADER_INVALID;
+@@ -4231,7 +4234,8 @@ static inline void vrend_sync_shader_io(struct vrend_sub_context *sub_ctx,
+      break;
+    }
+ 
+-   if (next_type != PIPE_SHADER_INVALID && sub_ctx->shaders[next_type]) {
++   if (next_type != PIPE_SHADER_INVALID && sub_ctx->shaders[next_type] &&
++       sub_ctx->shaders[next_type]->current) {
+       if (!sub_ctx->shaders[next_type]->sinfo.separable_program ||
+           !sel->sinfo.separable_program) {
+          struct vrend_shader_selector *next = sub_ctx->shaders[next_type];
+@@ -5993,7 +5997,8 @@ void vrend_link_program_hook(struct vrend_context *ctx, uint32_t *handles)
+ 
+    /* Force early-linking for separable shaders, since they don't depend on other stages */
+    for (uint32_t type = 0; type < PIPE_SHADER_TYPES; ++type) {
+-       if (ctx->sub->shaders[type] && ctx->sub->shaders[type]->sinfo.separable_program) {
++       if (ctx->sub->shaders[type] && ctx->sub->shaders[type]->sinfo.separable_program &&
++           ctx->sub->shaders[type]->current) {
+            if (!ctx->sub->shaders[type]->current->is_compiled)
+                vrend_compile_shader(ctx->sub, ctx->sub->shaders[type]->current);
+            if (!ctx->sub->shaders[type]->current->is_linked)
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index 6928fcb073ab..f8c26f7bce34 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -2316,7 +2316,7 @@ static const struct vrend_shader_io *get_io_slot(const struct vrend_shader_io *s
+       if ((result->first <=  idx) && (result->last >=  idx))
+          return result;
+    }
+-   assert(0 && "Output not found");
++   virgl_error("Stream output names register %d, which the shader doesn't write\n", idx);
+    return NULL;
+ }
+ 
+@@ -2369,6 +2369,10 @@ static void emit_so_movs(const struct dump_ctx *ctx,
+ 
+    for (i = 0; i < ctx->so->num_outputs; i++) {
+       const struct vrend_shader_io *output = get_io_slot(&ctx->outputs[0], ctx->num_outputs, ctx->so->output[i].register_index);
++      if (!output) {
++         set_buf_error(glsl_strbufs);
++         return;
++      }
+       if (ctx->so->output[i].start_component != 0) {
+          int wm_idx = 0;
+          writemask[wm_idx++] = '.';
+@@ -5320,7 +5324,8 @@ collapse_vars_to_arrays(struct vrend_shader_io *io,
+       if (io[start_index].name == semantic && !io[start_index].glsl_predefined_no_emit) {
+          int new_start_index = make_array_from_semantic(io, start_index, num_entries, semantic);
+          retval |= io[start_index].first != io[start_index].last;
+-         start_index = new_start_index;
++         /* This is a register number. It can be behind the entry. */
++         start_index = MAX2(new_start_index, start_index + 1);
+       } else {
+          ++start_index;
+       }
+@@ -5484,8 +5489,8 @@ compare_shader_io(const void *vlhs, const void *vrhs)
+    return lhs->sid - rhs->sid;
+ }
+ 
+-static void
+-add_missing_semantic_inputs(struct vrend_shader_io *inputs, int *num_inputs,
++static bool
++add_missing_semantic_inputs(struct vrend_shader_io inputs[static 64], int *num_inputs,
+                             int *next_location, uint64_t sids_missing,
+                             const char *prefix, char *type_prefix,
+                             enum tgsi_semantic name,
+@@ -5494,6 +5499,10 @@ add_missing_semantic_inputs(struct vrend_shader_io *inputs, int *num_inputs,
+ 
+    while (sids_missing) {
+       int sid = u_bit_scan64(&sids_missing);
++      if (*num_inputs >= 64) {
++         virgl_error("Number of inputs exceeded, max is 64\n");
++         return false;
++      }
+       struct vrend_shader_io *io = &inputs[*num_inputs];
+       io->sid = sid;
+       io->last = io->first = *next_location;
+@@ -5521,12 +5530,14 @@ add_missing_semantic_inputs(struct vrend_shader_io *inputs, int *num_inputs,
+       snprintf(io->glsl_name, 128, "%s%s%d", prefix, type_prefix, sid);
+       (*num_inputs)++;
+    }
++   return true;
+ }
+ 
+-static int
+-add_missing_inputs(const struct dump_ctx *ctx, struct vrend_shader_io *inputs,
+-                   int num_inputs)
++static bool
++add_missing_inputs(struct dump_ctx *ctx)
+ {
++   struct vrend_shader_io *inputs = ctx->inputs;
++   int num_inputs = ctx->num_inputs;
+    uint64_t generics_declared = 0;
+    uint64_t patches_declared = 0;
+    uint8_t texcoord_declared = 0;
+@@ -5560,19 +5571,21 @@ add_missing_inputs(const struct dump_ctx *ctx, struct vrend_shader_io *inputs,
+    uint64_t texcoord_missing = ctx->key->in_texcoord_expected_mask & ~texcoord_declared;
+ 
+    const char *prefix = get_stage_input_name_prefix(ctx, ctx->prog_type);
+-   add_missing_semantic_inputs(inputs, &num_inputs, &next_location,
+-                               generics_missing, prefix, "_g",
+-                               TGSI_SEMANTIC_GENERIC, ctx->key);
+-   add_missing_semantic_inputs(inputs, &num_inputs, &next_location,
+-                               texcoord_missing, prefix, "_t",
+-                               TGSI_SEMANTIC_TEXCOORD, ctx->key);
+-   add_missing_semantic_inputs(inputs, &num_inputs, &next_location,
+-                               patches_missing, "patch", "",
+-                               TGSI_SEMANTIC_PATCH, ctx->key);
++   if (!add_missing_semantic_inputs(inputs, &num_inputs, &next_location,
++                                    generics_missing, prefix, "_g",
++                                    TGSI_SEMANTIC_GENERIC, ctx->key) ||
++       !add_missing_semantic_inputs(inputs, &num_inputs, &next_location,
++                                    texcoord_missing, prefix, "_t",
++                                    TGSI_SEMANTIC_TEXCOORD, ctx->key) ||
++       !add_missing_semantic_inputs(inputs, &num_inputs, &next_location,
++                                    patches_missing, "patch", "",
++                                    TGSI_SEMANTIC_PATCH, ctx->key))
++      return false;
+ 
+    qsort(inputs, num_inputs, sizeof(struct vrend_shader_io),
+          compare_shader_io);
+-   return num_inputs;
++   ctx->num_inputs = num_inputs;
++   return true;
+ }
+ 
+ static bool
+@@ -5595,8 +5608,8 @@ iter_instruction(struct tgsi_iterate_context *iter,
+       ctx->prog_type = iter->processor.Processor;
+ 
+    if (instno == 0) {
+-      if (ctx->prog_type != TGSI_PROCESSOR_VERTEX)
+-         ctx->num_inputs = add_missing_inputs(ctx, ctx->inputs, ctx->num_inputs);
++      if (ctx->prog_type != TGSI_PROCESSOR_VERTEX && !add_missing_inputs(ctx))
++         return false;
+       handle_io_arrays(ctx);
+ 
+       /* Vertex shader inputs are not send as arrays, but the access may still be
+@@ -6850,6 +6863,10 @@ static void emit_ios_streamout(const struct dump_ctx *ctx,
+          else  {
+             const struct vrend_shader_io *output = get_io_slot(&ctx->outputs[0], ctx->num_outputs,
+                   ctx->so->output[i].register_index);
++            if (!output) {
++               set_hdr_error(glsl_strbufs);
++               return;
++            }
+             if (ctx->so->output[i].need_temp || output->name == TGSI_SEMANTIC_CLIPDIST ||
+                 ctx->prog_type == TGSI_PROCESSOR_GEOMETRY || output->glsl_predefined_no_emit) {
+ 
+@@ -7227,8 +7244,9 @@ static void emit_ios_vs(const struct dump_ctx *ctx,
+       enum tgsi_interpolate_loc interp_loc[2] = { TGSI_INTERPOLATE_LOC_CENTER, TGSI_INTERPOLATE_LOC_CENTER};
+       for (int k = 0; k < ctx->key->fs_info.num_interps; k++) {
+          const struct vrend_interp_info *interp_info = &ctx->key->fs_info.interpinfo[k];
+-         if (interp_info->semantic_name == TGSI_SEMANTIC_COLOR ||
+-             interp_info->semantic_name == TGSI_SEMANTIC_BCOLOR) {
++         if ((interp_info->semantic_name == TGSI_SEMANTIC_COLOR ||
++              interp_info->semantic_name == TGSI_SEMANTIC_BCOLOR) &&
++             interp_info->semantic_index < ARRAY_SIZE(interpolators)) {
+             interpolators[interp_info->semantic_index] = interp_info->interpolate;
+             interp_loc[interp_info->semantic_index] = interp_info->location;
+          }
+@@ -7956,7 +7974,7 @@ static void fill_sinfo(const struct dump_ctx *ctx, struct vrend_shader_info *sin
+     * to the next shader stage. mesa/tgsi doesn't provide this information for
+     * TCS, TES, and GEOM shaders.
+     */
+-   for(uint32_t i = 0; i < ctx->num_outputs; i++) {
++   for(uint32_t i = 0; i < MIN2(ctx->num_outputs, ARRAY_SIZE(sinfo->fs_output_layout)); i++) {
+       if (ctx->prog_type == TGSI_PROCESSOR_FRAGMENT) {
+          if (ctx->outputs[i].name == TGSI_SEMANTIC_COLOR)
+             sinfo->fs_output_layout[i] = ctx->outputs[i].sid;
+@@ -8358,6 +8376,11 @@ iter_vs_declaration(struct tgsi_iterate_context *iter,
+               (ctx->inputs[j].array_id  == decl->Array.ArrayID)))
+             return true;
+       }
++      if (ctx->num_inputs >= ARRAY_SIZE(ctx->inputs) ||
++          ctx->num_outputs >= ARRAY_SIZE(ctx->outputs)) {
++         virgl_error("Number of inputs exceeded, max is %zu\n", ARRAY_SIZE(ctx->inputs));
++         return false;
++      }
+       i = ctx->num_inputs++;
+ 
+       ctx->inputs[i].name = decl->Semantic.Name;
+@@ -8466,7 +8489,8 @@ bool vrend_shader_create_passthrough_tcs(const struct vrend_context *rctx,
+    if (!allocate_strbuffers(&ctx.glsl_strbufs))
+       goto fail;
+ 
+-   tgsi_iterate_shader(vs_tokens, &ctx.iter);
++   if (!tgsi_iterate_shader(vs_tokens, &ctx.iter))
++      goto fail;
+ 
+    /*  What is the default on GL? */
+    ctx.tcs_vertices_out = vertices_per_patch;

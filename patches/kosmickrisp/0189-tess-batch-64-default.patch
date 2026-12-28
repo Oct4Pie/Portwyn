@@ -1,0 +1,23 @@
+From: Portwyn contributors
+Subject: [PATCH] kk: batch up to 64 tessellated draws by default
+
+With batches of 8, scenes with hundreds of tessellated draws per frame still
+end the render pass for every batch's tessellation compute. Batch up to 64
+draws by default, within the 512 MB poly heap that batching already
+reserves. PORTWYN_KK_TESS_BATCH still overrides the default; the GPU-capture
+test build keeps its own default of 1 (0177). Runtime only, no shader
+codegen change.
+---
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1319,7 +1319,7 @@ kk_tess_batch(void)
+    static int value = -1;
+    if (value < 0) {
+       const char *env = getenv("PORTWYN_KK_TESS_BATCH");
+-      int parsed = env ? atoi(env) : 8;
++      int parsed = env ? atoi(env) : 64;
+       value = CLAMP(parsed, 1, 64);
+    }
+    return value;

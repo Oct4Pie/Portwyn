@@ -1,0 +1,54 @@
+Subject: [PATCH] kk: notify a starting converter when a draw needs it
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn MSC through 0238
+
+Before the ready handshake the converter cannot read a new request.
+Attach the first request's priority pipe before spawn so the helper
+can check for demand before loading the driver and converter. Leave
+the notification in the pipe for the ordinary sequence monitor.
+Detach before any descriptor can be closed. The normal request path
+reattaches after acquisition and also covers reused workers.
+
+Portwyn MSC only. Upstream checked
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/41842
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/16881
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -156,3 +156,4 @@
++#include "kk_pipeline_future.h"
+ static struct msc_worker *
+ msc_worker_spawn(int64_t deadline)
+ {
+@@ -222,7 +223,12 @@ msc_worker_spawn(int64_t deadline)
+    char *argv[] = {(char *)helper.fileSystemRepresentation, (char *)driver.fileSystemRepresentation, NULL};
+    extern char **environ;
+    w = calloc(1, sizeof(*w));
++   /* A draw can start waiting during spawn, before the ready handshake. */
++   bool notify = msc_waiter_urgent && msc_compile_qos_enabled();
++   if (notify)
++      kk_future_attach_priority(priority[1], 1);
+    if (!w || posix_spawn(&w->pid, argv[0], &actions, &attributes, argv, environ)) {
++      if (notify) kk_future_detach_priority();
+       free(w);
+       goto failed;
+    }
+@@ -237,11 +243,13 @@ msc_worker_spawn(int64_t deadline)
+       bool ok = ready && bytes == sizeof(*ready) && *ready == MSC_WORKER_READY;
+       free(ready);
+       if (!ok) {
++         if (notify) kk_future_detach_priority();
+          msc_worker_destroy(w);
+          return NULL;
+       }
+    }
++   if (notify) kk_future_detach_priority();
+    return w;
+ failed:
+    if (attributes_ready) posix_spawnattr_destroy(&attributes);
+    if (actions_ready) posix_spawn_file_actions_destroy(&actions);
+@@ -372,3 +380,2 @@
+-#include "kk_pipeline_future.h"
+ #include "kk_compile_qos.h"
+ #include <libproc.h>

@@ -1,0 +1,238 @@
+#!/bin/sh
+set -eu
+# Keep library diagnostics in the compositor/XWayland log, not client terminals.
+unset LD_DEBUG
+
+log_dir="${XDG_CACHE_HOME:-$HOME/.cache}/portwyn/log"
+# Logs and preferences are optional: a full disk must not stop the desktop.
+# dash exits when `:` can't open its file, so those writes use `true`.
+mkdir -p "$log_dir" || :
+echo "PORTWYN_BOOT_PHASE:compositor:$(cut -d' ' -f1 /proc/uptime)" || :
+if test -n "${PORTWYN_AUDIO_SESSION_PID:-}"; then
+    . /usr/local/lib/portwyn/audio-session
+    wait_for_audio_session "$PORTWYN_AUDIO_SESSION_PID"
+    unset PORTWYN_AUDIO_SESSION_PID
+    echo "PORTWYN_BOOT_PHASE:audio:$(cut -d' ' -f1 /proc/uptime)" || :
+fi
+# A new compositor runs this script again; its services replace these.
+session_mark="$XDG_RUNTIME_DIR/portwyn-desktop.autostart"
+echo $$ > "$session_mark" || :
+# Helpers without a Wayland connection outlive the compositor.
+helpers="$XDG_RUNTIME_DIR/portwyn-desktop.helpers"
+start_time() {
+    # Field 22 of stat tells a process from a later one with its PID.
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    set -- ${stat##*) }
+    test "$#" -ge 20 || return 1
+    shift 19
+    echo "$1"
+}
+remember() { echo "$1 $2 $(start_time "$2")" >> "$helpers" || :; }
+still_running() {
+    test "$(start_time "$2")" = "$3" && test -n "$3"
+}
+# Shader work needs no display and holds locks: let it finish, don't start a second.
+working=
+if test -f "$helpers"; then
+    while read -r service pid started; do
+        still_running "$service" "$pid" "$started" || continue
+        case "$service" in
+            shader-*) working="$working $service:$pid" ;;
+            *) kill "$pid" 2>/dev/null || : ;;
+        esac
+    done < "$helpers"
+fi
+true > "$helpers" || :
+# A full or read-only log directory must not prevent a helper from starting.
+# Use exec so the PID recorded for shutdown is the helper's own.
+logged() {
+    dest=$log_dir/$1; mode=$2; shift 2
+    if test "$mode" = append; then
+        { exec "$@" >&3 2>&1 3>&-; } 2>/dev/null 3>> "$dest" || :
+    else
+        { exec "$@" >&3 2>&1 3>&-; } 2>/dev/null 3> "$dest" || :
+    fi
+    exec "$@" >/dev/null 2>&1
+}
+start_once() {
+    service=$1
+    log=$2
+    shift 2
+    case "$working " in
+        *" $service:"*)
+            running=${working##* "$service":}
+            remember "$service" "${running%% *}"
+            return 0 ;;
+    esac
+    logged "$log" write "$@" &
+    remember "$service" $!
+}
+keep_running() {
+    service=$1
+    shift
+    true > "$log_dir/$service.log" || :
+    failures=0
+    delay=1
+    while :; do
+        started=$(date +%s)
+        logged "$service.log" append "$@" &
+        helper_pid=$!
+        remember "$service" "$helper_pid"
+        wait "$helper_pid" && status=0 || status=$?
+        if test -e "$XDG_RUNTIME_DIR/portwyn-desktop.shutdown" ||
+           test -e /run/portwyn/control.shutdown ||
+           test "$(cat "$session_mark" 2>/dev/null)" != $$; then return 0; fi
+        if test $(($(date +%s) - started)) -ge 60; then failures=0; delay=1; fi
+        failures=$((failures + 1))
+        if test "$failures" -gt 10; then
+            echo "PORTWYN_DESKTOP_DEGRADED:$service:stopped:status=$status" >&2 || :
+            return 0
+        fi
+        echo "PORTWYN_DESKTOP_DEGRADED:$service:restarting:status=$status:delay=$delay" >&2 || :
+        sleep "$delay"
+        delay=$((delay * 2))
+        test "$delay" -le 30 || delay=30
+    done
+}
+start_once shader-cache shader-capture-recovery.log /usr/local/bin/portwyn-shader-cache serve
+start_once shader-jobs prepared-shaders.log /usr/local/bin/portwyn-prepared-shaders
+keep_running window-control /usr/local/bin/portwyn-window-control &
+# Guest tray icons show in the Mac menu bar.
+keep_running tray /usr/local/bin/portwyn-tray &
+start_once crash-retries crash-retries.log /usr/local/bin/portwyn-game-diagnostics serve-retries
+logged memory-notices.log write /usr/local/bin/portwyn-memory-notices &
+# GTK reads its theme and font from GSettings on Wayland, not settings.ini.
+# Running apps follow changes, so this needn't delay the bar and dock.
+(
+    for setting in "gtk-theme 'Yaru-blue-dark'" "icon-theme 'Papirus-Dark'" \
+        "font-name 'Inter Variable 10'" "document-font-name 'Inter Variable 10'" \
+        "color-scheme 'prefer-dark'" "cursor-theme 'Adwaita'"; do
+        eval "timeout 5 gsettings set org.gnome.desktop.interface $setting" 2>/dev/null || true
+    done
+) > "$log_dir/desktop-theme.log" 2>&1 &
+# Files (Thunar) starts like a Mac Finder window: no menu bar, path buttons.
+thunar_prefs="${XDG_CONFIG_HOME:-$HOME/.config}/xfce4/xfconf/xfce-perchannel-xml/thunar.xml"
+# Preferences are optional: a failure here must not stop the bar and dock.
+if ! test -e "$thunar_prefs" && test -f /etc/portwyn/thunar.xml; then
+    mkdir -p "${thunar_prefs%/*}" && cp /etc/portwyn/thunar.xml "$thunar_prefs" || true
+fi
+# The desktop icon layer spans the whole output under the bars, so keep its
+# icons clear of the top bar and dock. pcmanfm-qt writes its stock
+# 12px margins into the player file on first run; replace only that stock value.
+desktop_settings="${XDG_CONFIG_HOME:-$HOME/.config}/pcmanfm-qt/portwyn/settings.conf"
+if test -f "$desktop_settings"; then
+    # portwyn-steam-icons does this too, but only after the desktop has read it.
+    sed -i 's/^FallbackIconThemeName=Adwaita$/FallbackIconThemeName=Papirus/' "$desktop_settings" || :
+    sed -i 's/^WorkAreaMargins=12, 12, 12, 12$/WorkAreaMargins=12, 46, 12, 66/' "$desktop_settings" || :
+    # Older settings files hold the stock QuickExec=false, which asks
+    # Open/Execute for every desktop shortcut. Switch it once, so a player
+    # who later turns the question back on in Preferences keeps that choice.
+    quick_exec_marker="${XDG_CONFIG_HOME:-$HOME/.config}/pcmanfm-qt/portwyn/.portwyn-quick-exec"
+    if ! test -e "$quick_exec_marker"; then
+        sed 's/^QuickExec=false$/QuickExec=true/' "$desktop_settings" \
+            > "$desktop_settings.portwyn-new" &&
+            mv "$desktop_settings.portwyn-new" "$desktop_settings" &&
+            true > "$quick_exec_marker" || :
+    fi
+    # Files is Thunar now; desktop folders follow the inode/directory default.
+    file_manager_marker="${XDG_CONFIG_HOME:-$HOME/.config}/pcmanfm-qt/portwyn/.portwyn-default-file-manager"
+    if ! test -e "$file_manager_marker"; then
+        sed 's/^OpenWithDefaultFileManager=false$/OpenWithDefaultFileManager=true/' "$desktop_settings" \
+            > "$desktop_settings.portwyn-new" &&
+            mv "$desktop_settings.portwyn-new" "$desktop_settings" &&
+            true > "$file_manager_marker" || :
+    fi
+fi
+QT_QPA_PLATFORM=wayland logged desktop-icons.log write pcmanfm-qt --desktop --profile=portwyn &
+desktop_pid=$!
+logged display-dimmer.log write /usr/local/bin/portwyn-display-dimmer --serve &
+dimmer_pid=$!
+# portwyn-settings --apply writes the bar with the player's clock choices.
+top_bar_config="${XDG_CACHE_HOME:-$HOME/.cache}/portwyn/waybar-top.json"
+test -s "$top_bar_config" || top_bar_config=/etc/xdg/waybar/portwyn-top.json
+logged waybar-top.log write waybar -c "$top_bar_config" -s /etc/xdg/waybar/portwyn.css &
+top_pid=$!
+logged dock.log write /usr/local/bin/portwyn-dock &
+dock_pid=$!
+start_once steam-icons steam-icons.log /usr/local/bin/portwyn-steam-icons --watch
+keep_running display-follow-wayland /usr/local/bin/portwyn-wayland-display-follow &
+display_follow_pid=$!
+
+if test "${PORTWYN_DESKTOP_SCALE:-1}" = 2; then
+    wlr-randr | awk '/^[^[:space:]]/ { print $1 }' | while IFS= read -r output; do
+        wlr-randr --output "$output" --scale 2 || exit 1
+    done || echo PORTWYN_DESKTOP_DEGRADED:output-scale >&2
+fi
+# X11 clients take text DPI and cursor size from these resources; with
+# native-scale Xwayland an X pixel is a panel pixel. Xwayland lives as long
+# as labwc (xwaylandPersistence), so set them here, before Steam starts.
+x11_scale=${PORTWYN_X11_SCALE:-1}
+case "$x11_scale" in 1|2) ;; *) x11_scale=1 ;; esac
+printf '%s\n' "Xft.dpi: $((96 * x11_scale))" 'Xft.antialias: 1' 'Xft.hinting: 1' \
+    'Xft.hintstyle: hintslight' 'Xft.rgba: none' 'Xcursor.theme: Adwaita' \
+    "Xcursor.size: $((24 * x11_scale))" |
+    timeout 10 xrdb -nocpp -merge || echo PORTWYN_DESKTOP_DEGRADED:x11-resources >&2
+# Rootless Xwayland names no RandR primary output; mutter and KWin set one.
+# Without it Wine logs "Primary is set to a disconnected XRandR output" and
+# falls back to the output at 0,0, which is the same one here.
+primary=$(timeout 5 xrandr 2>/dev/null | awk '$2 == "connected" { print $1; exit }') || primary=
+test -z "$primary" || timeout 5 xrandr --output "$primary" --primary || :
+
+ready=0
+for _attempt in $(seq 1 50); do
+    if wlr-randr 2>/dev/null | grep -q '^[^[:space:]]' &&
+       kill -0 "$desktop_pid" "$dimmer_pid" "$top_pid" "$dock_pid" "$display_follow_pid" 2>/dev/null; then
+        ready=1
+        break
+    fi
+    sleep 0.1
+done
+if test "$ready" != 1 || ! kill -0 "$desktop_pid" "$dimmer_pid" "$display_follow_pid" 2>/dev/null; then
+    # Missing decorations or a slow helper must not take every client down.
+    echo PORTWYN_DESKTOP_DEGRADED:labwc-components >&2
+fi
+# Readiness means that the compositor answers, independent of optional panels.
+# A loaded host can take longer than five seconds to finish output setup.
+until outputs=$(wlr-randr 2>&1) && test -n "$outputs"; do
+    test ! -e /run/portwyn/control.shutdown || exit 0
+    sleep 1
+done
+printf '%s\n' "$outputs" > "$log_dir/display-wayland.log" || :
+printf '%s\n' ready > "$XDG_RUNTIME_DIR/portwyn-desktop.ready"
+printf 'PORTWYN_DESKTOP_READY:labwc,xwayland,waybar,dock,desktop-icons,dimmer\n' || :
+echo "PORTWYN_BOOT_PHASE:desktop:$(cut -d' ' -f1 /proc/uptime)" || :
+
+if grep -qw portwyn.linux_shell_test=1 /proc/cmdline; then
+    if grep -qw portwyn.xwayland_frames=1 /proc/cmdline; then
+        rm -f "$log_dir/xwayland-frames.done"
+        python3 /usr/local/bin/xwayland-frames.py > "$log_dir/xwayland-frames.log" 2>&1 &
+    fi
+    if grep -qw portwyn.desktop_probe=1 /proc/cmdline; then
+        vulkaninfo --summary > "$log_dir/vulkan-probe.log" 2>&1 &
+        # Force the normally lazy XWayland server and its glamor allocation.
+        xterm -fa 'DejaVu Sans Mono' -fs 12 -title 'Portwyn XWayland allocation probe' -e /bin/sh -c \
+            'i=0; while test "$i" -lt 70; do printf "\rXWayland frame %s" "$i"; i=$((i+1)); sleep 0.1; done; sleep 3' \
+            > "$log_dir/xwayland-probe.log" 2>&1 &
+    fi
+    foot --title='Portwyn Linux Test' /bin/sh -c '
+        count=0
+        while test "$count" -lt 50; do
+            printf "\rPortwyn Wayland test %02d" "$count"
+            count=$((count + 1))
+            sleep 0.1
+        done
+        sleep 2
+    ' \
+        > "$log_dir/foot-smoke.log" 2>&1 &
+fi
+if test -e "$XDG_RUNTIME_DIR/portwyn-desktop.restore-steam"; then
+    # Restore the client, never the last game's startup URL after a crash.
+    rm -f "$XDG_RUNTIME_DIR/portwyn-desktop.restore-steam"
+    logged steam-autostart.log write /usr/local/bin/portwyn-steam &
+elif test ! -e "$XDG_RUNTIME_DIR/portwyn-desktop.steam-seen" &&
+     grep -qw portwyn.launch_steam=1 /proc/cmdline; then
+    logged steam-autostart.log write /usr/local/bin/portwyn-steam-autostart &
+fi
+if grep -qw portwyn.linux_browser=1 /proc/cmdline; then
+    portwyn-browser https://example.com > "$log_dir/browser-autostart.log" 2>&1 &
+fi

@@ -1,0 +1,34 @@
+Subject: Store before changing RSP in POP to memory
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0065
+Upstream: no report or fix found
+
+If the store faulted, RSP had already moved, and the repeated instruction
+popped the next slot. An address with RSP in it still uses the new value.
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 770f796..afc140f 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -412,8 +412,20 @@ void OpDispatchBuilder::PUSHSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
+ }
+ 
+ void OpDispatchBuilder::POPOp(OpcodeArgs) {
+-  Ref Value = Pop(OpSizeFromSrc(Op));
++  const auto Size = OpSizeFromSrc(Op);
++  if (Op->Dest.IsGPR()) {
++    StoreResultGPR(Op, Pop(Size));
++    return;
++  }
++
++  // The store can fault, and RSP must not have changed then. An address with RSP in it uses the new one, though. That
++  // first value only lives in the register cache.
++  const auto GPRSize = GetGPROpSize();
++  Ref SP = LoadGPRRegister(X86State::REG_RSP);
++  Ref Value = _LoadMemGPR(Size, SP, Size);
++  StoreGPRRegister(X86State::REG_RSP, Add(GPRSize, SP, IR::OpSizeToSize(Size)));
+   StoreResultGPR(Op, Value);
++  StoreGPRRegister(X86State::REG_RSP, Add(GPRSize, SP, IR::OpSizeToSize(Size)));
+ }
+ 
+ void OpDispatchBuilder::POPAOp(OpcodeArgs) {

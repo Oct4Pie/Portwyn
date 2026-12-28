@@ -1,0 +1,48 @@
+#!/bin/sh
+# Copies between images of different formats, planes, blocks and samples.
+#   check-moltenvk-image-copies NEW_RESULT_DIR
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/../../.." && pwd)
+source_dir=${PORTWYN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/upstream/moltenvk-utm"}
+runtime_dir=${PORTWYN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+out=${1:?choose a new result directory}
+test ! -e "$out"
+mkdir -p "$out"
+probes=$project_dir/tools/tests/graphics
+
+# Metal keeps the colors of E5B9G9R9 but not always the bits: it changes texels
+# whose mantissas are all below 256. Avoiding that costs its compression.
+for name in kk_image_copies kk_multisample_copies; do
+    xcrun clang -O1 -DSET_BITS=256 -I"$source_dir/External/Vulkan-Headers/include" "$probes/$name.c" \
+        -L"$runtime_dir" -lMoltenVK -Wl,-rpath,"$runtime_dir" -o "$out/$name"
+done
+shader() {
+    glslangValidator -V --quiet --target-env vulkan1.3 $3 "$probes/kk_multisample_copies.$2" -o "$out/$1.spv"
+}
+shader vert vert ''
+shader color frag ''
+shader float frag -DFLOAT
+shader uint frag -DUINT
+shader depth frag -DDEPTH
+shader read comp ''
+shader read-uint comp -DUINT
+
+. "$project_dir/scripts/lib/metal-validation"
+unset DYLD_LIBRARY_PATH
+export MVK_CONFIG_LOG_LEVEL=1 DYLD_PRINT_LIBRARIES=1
+status=0
+run() {
+    log=$out/$1.log
+    shift
+    if run_both_validation_modes "$@" >"$log" 2>&1; then result=PASS; else result=FAIL status=1; fi
+    printf '%s %s\n' "$result" "$(basename "$log" .log)"
+    grep '^cases=' "$log" || status=1
+    grep -Fq "$runtime_dir/libMoltenVK.dylib" "$log" || status=1
+}
+for seed in 1 2 5; do
+    run "seed-$seed" "$out/kk_image_copies" "$seed" 1500
+done
+run multisample "$out/kk_multisample_copies" 300 "$out/vert.spv" "$out/color.spv" "$out/float.spv" \
+    "$out/uint.spv" "$out/depth.spv" "$out/read.spv" "$out/read-uint.spv"
+exit "$status"

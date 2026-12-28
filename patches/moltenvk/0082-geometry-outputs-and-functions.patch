@@ -1,0 +1,173 @@
+Give each emitted vertex its outputs, and allow helper functions.
+
+Geometry outputs in a block or a structure, and clip distances for the
+fragment shader, were copied after the last vertex, so no vertex had them.
+Outputs that are arrays or matrices didn't compile. A helper function that
+reads gl_in crashed the converter, one that emits got empty outputs, and one
+that returns a value didn't compile. Neither did a vertex shader that declares
+a builtin without using it.
+
+The Portwyn cache archive marker becomes 4c4d0016 for this and 0081.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0081.
+Upstream: MoltenVK has no geometry shaders. No fix in UTM's fork.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 07b28ce..435db1d 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2438,12 +2438,19 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 				statement(need_comma ? ", " : "", resource.name);
+ 			need_comma = true;
+ 		}
++		Bitset passed_builtins;
+ 		ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var)
+ 		{
+ 			if (var.storage == StorageClassInput && is_builtin_variable(var))
+ 			{
+ 				uint32_t builtin = get_decoration(var_id, DecorationBuiltIn);
+ 
++				// The function takes each builtin that it uses, once.
++				if (!active_input_builtins.get(builtin) || !interface_variable_exists_in_entry_point(var_id) ||
++				    passed_builtins.get(builtin))
++					return;
++				passed_builtins.set(builtin);
++
+ 				switch (builtin)
+ 				{
+ 				case BuiltInInstanceIndex: {
+@@ -3549,6 +3556,14 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
+ 				break;
+ 			}
+ 
++			case OpEmitVertex:
++				// Emitting copies the flattened outputs into the vertex.
++				for (auto &var_id : get<SPIRFunction>(ir.default_entry_point).local_variables)
++					if (get<SPIRVariable>(var_id).storage == StorageClassOutput && var_id != stage_out_var_id &&
++					    var_id != stage_out_mesh_primitive_var_id)
++						added_arg_ids.insert(var_id);
++				break;
++
+ 			case OpSetMeshOutputsEXT:
+ 			{
+ 				if (builtin_local_invocation_index_id != 0)
+@@ -3685,7 +3700,8 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
+ 				}
+ 				ir.meta[next_id] = ir.meta[arg_id];
+ 			}
+-			else if (is_builtin && has_decoration(p_type->self, DecorationBlock))
++			else if (is_builtin && has_decoration(p_type->self, DecorationBlock) &&
++			         !(get_execution_model() == ExecutionModelGeometry && var.storage == StorageClassInput))
+ 			{
+ 				// Get the pointee type
+ 				type_id = get_pointee_type_id(type_id);
+@@ -5316,7 +5332,9 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
+ 				is_builtin = false;
+ 
+ 			// MSL does not allow matrices or arrays in input or output variables, so need to handle it specially.
+-			if (!msl_options.for_mesh_pipeline && (!is_builtin || attribute_load_store) && storage_is_stage_io && is_composite_type)
++			bool flatten = !msl_options.for_mesh_pipeline ||
++			               (get_execution_model() == ExecutionModelGeometry && storage == StorageClassOutput);
++			if (flatten && (!is_builtin || attribute_load_store) && storage_is_stage_io && is_composite_type)
+ 			{
+ 				add_composite_variable_to_interface_block(storage, ib_var_ref, ib_type, var, meta);
+ 			}
+@@ -11713,40 +11731,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 				arglist.push_back(to_func_call_arg(callee.arguments[i], arg[i]));
+ 			}
+ 
+-			begin_scope();
+-			for (uint32_t i = length; i < callee.arguments.size(); i++)
+-			{
+-				uint32_t arg_id = callee.arguments[i].id;
+-				// implicit arguments usually alias variables.
+-				// If it's not a variable, just pass it (it might be an expression, although rare for implicit args).
+-				if (ir.ids[arg_id].get_type() == TypeVariable)
+-				{
+-					auto &var = get<SPIRVariable>(arg_id);
+-					string name = to_name(arg_id);
+-					string arg_str = to_func_call_arg(callee.arguments[i], arg_id);
+-					auto space = arg_str.find_last_of(' ');
+-					if (space != string::npos)
+-					{
+-						string last_part = arg_str.substr(space + 1);
+-						if (last_part == name || (name.find('.') != string::npos && last_part == name.substr(name.find_last_of('.') + 1)))
+-							arg_str = last_part;
+-					}
+-
+-					if (name.find('.') == string::npos && arg_str == name)
+-					{
+-						bool old_deferred = var.deferred_declaration;
+-						var.deferred_declaration = false;
+-						statement(CompilerGLSL::variable_decl(var), ";");
+-						var.deferred_declaration = old_deferred;
+-					}
+-					arglist.push_back(arg_str);
+-				}
+-				else
+-				{
+-					arglist.push_back(to_func_call_arg(callee.arguments[i], arg_id));
+-				}
+-			}
+-
+ 			for (auto &combined : callee.combined_parameters)
+ 			{
+ 				uint32_t image_id = combined.global_image ? combined.global_image : arg[combined.image_id];
+@@ -11754,6 +11738,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 				arglist.push_back(to_combined_image_sampler(image_id, sampler_id));
+ 			}
+ 
++			append_global_func_args(callee, length, arglist);
++
+ 			funexpr += merge(arglist);
+ 			funexpr += ")";
+ 
+@@ -11769,7 +11755,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			}
+ 			else
+ 				statement(funexpr, ";");
+-			end_scope();
+ 		}
+ 		else
+ 			CompilerGLSL::emit_instruction(instruction);
+@@ -12323,6 +12308,18 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			end_scope();
+ 		}
+ 		add_spv_func_and_recompile(SPVFuncImplEmitVertex);
++
++		// The vertex takes the flattened outputs as they are now, not as they are at the end of the function.
++		auto &hooks = get<SPIRFunction>(ir.default_entry_point).fixup_hooks_out;
++		if (stage_out_var_id && !hooks.empty())
++		{
++			begin_scope();
++			if (!processing_entry_point)
++				statement("thread auto &", to_name(stage_out_var_id), " = meshStream.vertexData;");
++			for (auto &hook : hooks)
++				hook();
++			end_scope();
++		}
+ 		statement("meshStream.EmitVertex();");
+ 		break;
+ 	}
+@@ -16480,7 +16477,7 @@ bool CompilerMSL::entry_point_requires_const_device_buffers() const
+ string CompilerMSL::func_type_decl(SPIRType &type)
+ {
+ 	auto &execution = get_entry_point();
+-	if (execution.model == ExecutionModelGeometry)
++	if (processing_entry_point && execution.model == ExecutionModelGeometry)
+ 		return "void";
+ 
+ 	// The regular function return type. If not processing the entry point function, that's all we need
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 5952e1c..500ff0b 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3300,7 +3300,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Portwyn archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0015);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0016);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and

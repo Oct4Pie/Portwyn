@@ -1,0 +1,44 @@
+Subject: vkr: reserve less for Zink and Wine's OpenGL helper on 8 GiB Macs
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0077.
+Local, follows 0069. Ship only with the KosmicKrisp patch that gives Zink
+2 M descriptor slots and "Wine WGL" 256 K, or devices use more than this.
+
+diff --git a/src/venus/portwyn_kk_reserve.h b/src/venus/portwyn_kk_reserve.h
+index f2b55c8f61ad..d13685ce2148 100644
+--- a/src/venus/portwyn_kk_reserve.h
++++ b/src/venus/portwyn_kk_reserve.h
+@@ -11,6 +11,7 @@
+ enum portwyn_kk_program {
+    PORTWYN_KK_OTHER,
+    PORTWYN_KK_DESKTOP,
++   PORTWYN_KK_ZINK,
+    PORTWYN_KK_DXVK,
+    PORTWYN_KK_BASIC,
+ };
+@@ -18,11 +19,13 @@ enum portwyn_kk_program {
+ static inline enum portwyn_kk_program
+ portwyn_kk_program(const char *app, const char *engine)
+ {
++   if (engine && !strcmp(engine, "Wine WGL"))
++      return PORTWYN_KK_DESKTOP;
++   if (engine && !strcmp(engine, "mesa zink"))
++      return app && (!strcmp(app, "labwc") || !strcmp(app, "Xwayland") ||
++                     !strcmp(app, "explorer.exe")) ? PORTWYN_KK_DESKTOP : PORTWYN_KK_ZINK;
+    if (!app || !engine)
+       return PORTWYN_KK_OTHER;
+-   if (!strcmp(engine, "mesa zink") &&
+-       (!strcmp(app, "labwc") || !strcmp(app, "Xwayland") || !strcmp(app, "explorer.exe")))
+-      return PORTWYN_KK_DESKTOP;
+    if (!strcmp(engine, "DXVK"))
+       return PORTWYN_KK_DXVK;
+    if (!strcmp(engine, "VulkanDrv") || !strcmp(engine, "Godot Engine"))
+@@ -44,6 +47,8 @@ portwyn_kk_device_reserve(uint64_t ram, enum portwyn_kk_program program,
+       return full;
+    if (program == PORTWYN_KK_DESKTOP)
+       return UINT64_C(16) << 20;
++   if (program == PORTWYN_KK_ZINK)
++      return UINT64_C(114) << 20;
+ 
+    bool variable_count = false, runtime_array = false;
+    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {

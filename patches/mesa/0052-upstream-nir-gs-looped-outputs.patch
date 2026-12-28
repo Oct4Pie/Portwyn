@@ -1,0 +1,45 @@
+From f367f74ba61ce19bbb477a95e1e5ddc02ddbf5ad Mon Sep 17 00:00:00 2001
+From: Rhys Perry <pendingchaos02@gmail.com>
+Date: Thu, 24 Sep 2026 17:15:44 +0100
+Subject: [PATCH] nir/opt_varyings: clear output_equal_mask when GS has looped
+ output stores
+
+Without it a smooth output that a geometry shader writes in a loop can become
+a flat one. The Mac's Mesa has the same patch as kosmickrisp/0324.
+
+Signed-off-by: Rhys Perry <pendingchaos02@gmail.com>
+Backport-to: *
+Reviewed-by: Mel Henning <mhenning@darkrefraction.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44386>
+Base: Mesa 26.2.3 31e9a6b2e95e and 26.2.4 7b5c29eef7a7, after 0051. Upstream diff unchanged.
+Upstream: merged, in 26.2.8 as b6799e2b.
+
+diff --git a/src/compiler/nir/nir_opt_varyings.c b/src/compiler/nir/nir_opt_varyings.c
+index 014522760..e7eac190c 100644
+--- a/src/compiler/nir/nir_opt_varyings.c
++++ b/src/compiler/nir/nir_opt_varyings.c
+@@ -1762,6 +1762,24 @@ gather_outputs(struct nir_builder *builder, nir_intrinsic_instr *intr, void *cb_
+          }
+       }
+ 
++      /* If the store value is inside a loop, there might be multiple
++       * different store values to the output. This matters for geometry
++       * shaders because they can each be for a different vertex.
++       *
++       * TODO: This can disable uniform expression propagation and promotion
++       * of convergent varyings to flat. We should use some kind of proper
++       * loop invariance analysis to determine equility of output values.
++       */
++      if (linkage->producer_stage == MESA_SHADER_GEOMETRY && !nir_scalar_is_const(value)) {
++         for (nir_cf_node *node = &nir_def_instr(value.def)->block->cf_node;
++            node->type != nir_cf_node_function; node = node->parent) {
++            if (node->type == nir_cf_node_loop) {
++               BITSET_CLEAR(linkage->output_equal_mask, slot);
++               break;
++            }
++         }
++      }
++
+       if (linkage->producer_stage == MESA_SHADER_MESH &&
+           intr->intrinsic == nir_intrinsic_store_per_vertex_output) {
+          nir_src *vertex_index_src = nir_get_io_arrayed_index_src(intr);

@@ -1,0 +1,89 @@
+[package]
+name = "portwyn-vmm"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+build = "build.rs"
+
+[features]
+default = []
+venus = []
+neptune = ["venus"]
+virgl-cgl = ["venus"]
+
+[[bin]]
+name = "portwyn-vmm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+portwyn-core = { path = "../portwyn-core" }
+portwyn-disk-lease = { path = "../portwyn-disk-lease" }
+portwyn-protocol = { path = "../portwyn-protocol" }
+portwyn-renderer-protocol = { path = "../portwyn-renderer-protocol" }
+portwyn-xpc = { path = "../portwyn-xpc" }
+clap.workspace = true
+rustix = { workspace = true, features = ["event"] }
+flate2.workspace = true
+sha2.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+vm-fdt.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "NSArray",
+  "NSDate",
+  "NSError",
+  "NSFileHandle",
+  "NSObject",
+  "NSRunLoop",
+  "NSString",
+  "NSURL",
+  "std",
+] }
+objc2-io-surface = "0.3"
+objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
+objc2-quartz-core = "0.3"
+objc2-virtualization = { version = "0.3", default-features = false, features = [
+  "VZBootLoader",
+  "VZDiskImageStorageDeviceAttachment",
+  "VZFileHandleSerialPortAttachment",
+  "VZLinuxBootLoader",
+  "VZPlatformConfiguration",
+  "VZSerialPortAttachment",
+  "VZSerialPortConfiguration",
+  "VZStorageDeviceAttachment",
+  "VZStorageDeviceConfiguration",
+  "VZVirtualMachine",
+  "VZVirtualMachineConfiguration",
+  "VZVirtioBlockDeviceConfiguration",
+  "VZVirtioConsoleDeviceSerialPortConfiguration",
+  "block2",
+  "std",
+] }
+
+[dev-dependencies]
+portwyn-xpc = { path = "../portwyn-xpc", features = ["test-home"] }
+
+[build-dependencies]
+cc = "1.2"
+pkg-config = "0.3"
+
+# This crate is Portwyn's only Objective-C FFI boundary. All other workspace
+# crates continue to inherit `unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

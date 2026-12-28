@@ -1,0 +1,31 @@
+From: Portwyn contributors
+Subject: [LOCAL] backend/drm: keep the requested rate for custom modes
+Base: wlroots 0.20.3 with patches 0001-0012
+
+CVT rounds the pixel clock down to 0.25 MHz. virtio-gpu drives vblank from a
+timer that follows this clock, so modes ran a little slow and repeated a
+frame now and then. Derive the clock from the requested rate, 0.02%
+low: a guest faster than the Mac's display would queue frames there.
+
+Checked upstream master on 2026-12-23: same code, no merge request found.
+
+diff --git a/backend/drm/drm.c b/backend/drm/drm.c
+--- a/backend/drm/drm.c
++++ b/backend/drm/drm.c
+@@ -694,6 +694,16 @@
+ 		state->mode = drm_mode->drm_mode;
+ 	} else {
+ 		generate_cvt_mode(&state->mode, width, height, (float)refresh / 1000);
++		// CVT's rounded clock makes a timer-driven vblank up to 0.3% slow.
++		// Stay 0.02% low: a faster guest would queue frames in the host.
++		if (refresh > 0) {
++			uint64_t clock = ((uint64_t)state->mode.htotal * state->mode.vtotal *
++				refresh) / 1000200;
++			if (clock > 0 && clock <= UINT32_MAX) {
++				state->mode.clock = clock;
++				state->mode.vrefresh = (refresh + 500) / 1000;
++			}
++		}
+ 		state->mode.type = DRM_MODE_TYPE_USERDEF;
+ 	}
+ 

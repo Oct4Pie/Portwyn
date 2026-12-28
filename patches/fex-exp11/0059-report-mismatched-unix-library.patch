@@ -1,0 +1,27 @@
+Subject: Report a FEX library from another build in the game log
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0058
+Upstream: no report or fix found
+
+FEX's own log is off by default. Follows 0043.
+
+diff --git a/Source/Windows/Common/FEXUnixLib.cpp b/Source/Windows/Common/FEXUnixLib.cpp
+index 53d948d..9c7c38d 100644
+--- a/Source/Windows/Common/FEXUnixLib.cpp
++++ b/Source/Windows/Common/FEXUnixLib.cpp
+@@ -94,8 +94,13 @@ bool Init(HMODULE NtDll) {
+     FunctionCount = Args.FunctionCount;
+   }
+   if (FunctionCount != FEXCore::ToUnderlying(FEXUnixLibFunctions::MAX)) {
+-    LogMan::Msg::EFmt("FEX: The FEX DLL and its Linux library (.so) are from different builds: {} functions, expected {}. Reinstall Proton.",
+-                      FunctionCount, FEXCore::ToUnderlying(FEXUnixLibFunctions::MAX));
++    // Logging is off by default, and this has to reach the game's log.
++    const auto Message = fextl::fmt::format("FEX: The FEX DLL and its Linux library (.so) are from different builds: {} functions, expected {}. "
++                                            "Reinstall Proton.\n",
++                                            FunctionCount, FEXCore::ToUnderlying(FEXUnixLibFunctions::MAX));
++    if (const auto Output = reinterpret_cast<int(CDECL*)(const char*)>(GetProcAddress(NtDll, "__wine_dbg_output"))) {
++      Output(Message.c_str());
++    }
+   }
+ 
+   // Give a log saying that the unix lib was loaded.

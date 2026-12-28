@@ -1,0 +1,21 @@
+#!/bin/sh
+# Exports only for the opt-in capture compositor; runtime packaging never uses it.
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+output="$project_dir/build/runtime/labwc-capture-unqualified"
+test -f "$output/build.lock"
+grep -q '^qualification=unqualified$' "$output/build.lock"
+if ! grep -q 'portwyn-toplevel-capture-v1.xml' "$output/build.lock"; then
+    printf '%s\n' 'Rebuild the isolated capture compositor: exact thumbnail identity is required.' >&2
+    exit 1
+fi
+bin="$output/root/opt/portwyn/labwc-capture-unqualified/bin"
+mkdir -p "$bin"
+python3 -m py_compile "$project_dir/guest/runtime/portwyn-overview" "$project_dir/guest/runtime/portwyn-window-control"
+install -m 755 "$project_dir/guest/runtime/portwyn-overview" "$bin/portwyn-overview"
+install -m 755 "$project_dir/guest/runtime/portwyn-window-control" "$bin/portwyn-window-control"
+{
+    printf 'qualification=unqualified\nrequires=labwc-0.20.2-wlroots-0.20.3-capture-lane\n'
+    shasum -a 256 "$bin/portwyn-overview" "$bin/portwyn-window-control" "$output/build.lock"
+} > "$output/overview.lock"
+printf '%s\n' "$bin/portwyn-overview"

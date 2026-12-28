@@ -1,0 +1,63 @@
+From: Portwyn contributors
+Subject: [LOCAL] Xwayland: ignore focus requests for children of iconic windows
+
+Base: Debian Xwayland 24.1.15-1 after xwayland-hidden-present.patch.
+The rootless WM keeps minimized windows mapped. Steam's embedded view
+continually asks for focus after each FocusOut, provoking thousands of
+focus corrections per second. Ignore only child requests under a WM_STATE
+Iconic parent, as for an out-of-date focus request. Keep normal top-level
+activation and immediate WM focus correction.
+
+Checked 2026-12-14 at 0da4d2480066. Pointer focus and wl_keyboard
+transitions upstream cover different cases.
+https://gitlab.freedesktop.org/xorg/xserver/-/issues/1818
+https://gitlab.freedesktop.org/xorg/xserver/-/merge_requests/2256
+https://gitlab.freedesktop.org/xorg/xserver/-/merge_requests/422
+
+--- a/dix/events.c
++++ b/dix/events.c
+@@ -113,6 +113,7 @@
+ #include "resource.h"
+ #include <X11/Xproto.h>
+ #include "windowstr.h"
++#include "propertyst.h"
+ #include "inputstr.h"
+ #include "inpututils.h"
+ #include "scrnintstr.h"
+@@ -4826,6 +4827,27 @@
+     }
+ }
+ 
++static Bool
++portwyn_iconic_child(WindowPtr window)
++{
++    WindowPtr top = window;
++    PropertyPtr state;
++    Atom atom;
++
++    while (top->parent && top->parent->parent)
++        top = top->parent;
++    if (top == window || top->overrideRedirect)
++        return FALSE;
++
++    atom = MakeAtom("WM_STATE", 8, FALSE);
++    if (atom == None || dixLookupProperty(&state, top, atom, serverClient,
++                                          DixGetAttrAccess) != Success)
++        return FALSE;
++
++    return state->type == atom && state->format == 32 && state->size == 2 &&
++           ((CARD32 *) state->data)[0] == 3; /* ICCCM IconicState */
++}
++
+ /**
+  * Set the input focus to the given window. Subsequent keyboard events will be
+  * delivered to the given window.
+@@ -4879,6 +4901,8 @@
+            unviewable window. */
+         if (!focusWin->realized)
+             return BadMatch;
++        if (portwyn_iconic_child(focusWin))
++            return Success;
+     }
+     rc = XaceHook(XACE_DEVICE_ACCESS, client, dev, DixSetFocusAccess);
+     if (rc != Success)

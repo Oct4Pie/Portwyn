@@ -1,0 +1,96 @@
+Subject: kk: use legal render stages before preparing indirect draws
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0229
+
+Metal rejects a fragment-to-vertex dependency inside a render encoder.
+Keep vertex, object and mesh dependencies in the encoder. If an indirect
+read depends on fragment storage writes, use the existing lazy restart
+instead. This affects the local count and converted mesh helpers.
+
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46247
+          https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46524
+          https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46525
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -159,6 +159,7 @@ struct kk_rendering_state {
+    bool write_available;
+    bool ds_write_available;
+    bool storage_write_available;
++   bool fragment_write_available;
+    bool sample_locations_enable;
+    uint32_t sample_locations_count;
+    VkSampleLocationEXT sample_locations[KK_MAX_SAMPLES];
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -571,6 +571,7 @@
+    state->render.write_available = false;
+    state->render.ds_write_available = false;
+    state->render.storage_write_available = false;
++   state->render.fragment_write_available = false;
+ 
+    uint32_t layer_ids[KK_MAX_MULTIVIEW_VIEW_COUNT] = {};
+    uint32_t count = 0u;
+@@ -852,12 +853,15 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
+    VkAccessFlags2 src = 0, dst = 0;
++   VkPipelineStageFlags2 sources = 0;
+    for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
++      sources |= dep->pMemoryBarriers[i].srcStageMask;
+       src |= dep->pMemoryBarriers[i].srcAccessMask;
+       dst |= dep->pMemoryBarriers[i].dstAccessMask;
+    }
+    for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
++      sources |= dep->pBufferMemoryBarriers[i].srcStageMask;
+       src |= dep->pBufferMemoryBarriers[i].srcAccessMask;
+       dst |= dep->pBufferMemoryBarriers[i].dstAccessMask;
+    }
+    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+       src |= dep->pImageMemoryBarriers[i].srcAccessMask;
+       dst |= dep->pImageMemoryBarriers[i].dstAccessMask;
+@@ -869,8 +873,16 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
+       render->ds_write_available = true;
+    if (src & storage_write_access)
+       render->storage_write_available = true;
++   if ((src & storage_write_access) &&
++       (sources & (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
++                   VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
++                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)))
++      render->fragment_write_available = true;
+ 
+-   if (render->write_available && (dst & texture_read_access)) {
++   /* Fragment writes cannot be ordered before vertex work in this encoder. */
++   if ((render->write_available && (dst & texture_read_access)) ||
++       (render->fragment_write_available &&
++        (dst & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT))) {
+       kk_es_add(KK_ES_SPLIT_READ);
+       return true;
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2328,8 +2328,8 @@
+    mtl_render_encoder *enc = cs_get_render(cmd);
+    kk_cmd_set_address(cmd, params.gpu, 0);
+    mtl_render_set_pipeline_state(enc, dev->count_vertex_pipeline);
+-   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT,
+-                                    MTL_STAGE_VERTEX);
++   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX | MTL_STAGE_OBJECTS |
++                                    MTL_STAGE_MESH, MTL_STAGE_VERTEX);
+    mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0, data->draw_count, 1, 0);
+    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX, MTL_STAGE_VERTEX);
+    kk_cmd_set_address(cmd, cmd->state.root_addr, 0);
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4734,7 +4734,7 @@
+    mtl_render_encoder *enc = cs_get_render(cmd);
+    kk_cmd_set_address(cmd, params.gpu, 0);
+    mtl_render_set_pipeline_state(enc, dev->msc->tess_groups_pipeline);
+-   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT |
++   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX |
+                                     MTL_STAGE_OBJECTS | MTL_STAGE_MESH, MTL_STAGE_VERTEX);
+    mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0, draws, 1, 0);
+    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX,

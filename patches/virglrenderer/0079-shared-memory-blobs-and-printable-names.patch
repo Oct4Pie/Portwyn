@@ -1,0 +1,76 @@
+Subject: proxy, vkr: accept only shared memory on macOS, keep names on one line
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0077.
+Upstream: none; other systems do export dma-buf and opaque memory.
+
+A worker chose the type of a blob's descriptor, and an opaque one would
+have been imported by a driver outside the sandbox. Control bytes in a
+program's name could forge log lines.
+
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index 6df2e5990406..c7d4a1620e71 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -522,6 +522,7 @@ proxy_context_get_blob(struct virgl_context *base,
+ 
+    bool reply_fd_valid = false;
+    switch (reply.fd_type) {
++#ifndef __APPLE__ /* macOS workers only export shared memory */
+    case VIRGL_RESOURCE_FD_DMABUF:
+       /* TODO validate the fd is dmabuf >= blob_size */
+       reply_fd_valid = true;
+@@ -530,6 +531,7 @@ proxy_context_get_blob(struct virgl_context *base,
+       /* this will be validated when imported by the client */
+       reply_fd_valid = true;
+       break;
++#endif
+    case VIRGL_RESOURCE_FD_SHM:
+       /* validate the seals and size here */
+       reply_fd_valid = !add_required_seals_to_fd(reply_fd) &&
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 54462298fd17..3ec5d4833a69 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -764,6 +764,7 @@ vkr_context_create(uint32_t ctx_id,
+ 
+    memcpy(ctx->debug_name, debug_name, debug_len);
+    ctx->debug_name[debug_len] = '\0';
++   vkr_printable_name(ctx->debug_name);
+ 
+    ctx->validate_level = VKR_CONTEXT_VALIDATE_NONE;
+    ctx->validate_fatal = false;
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 0ac8747bdf13..39e4fc8548d6 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -277,6 +277,15 @@ vkr_context_wait_ring_seqno(struct vkr_context *ctx,
+                             struct vkr_ring *ring,
+                             uint64_t ring_seqno);
+ 
++/* Replace control bytes, so a guest's name can't add a line to the log. */
++static inline void
++vkr_printable_name(char *name)
++{
++   for (; name && *name; name++)
++      if ((unsigned char)*name < 0x20 || *name == 0x7f)
++         *name = '?';
++}
++
+ void
+ vkr_context_add_instance(struct vkr_context *ctx,
+                          struct vkr_instance *instance,
+diff --git a/src/venus/vkr_instance.c b/src/venus/vkr_instance.c
+index 68ad401c1c96..02cf28b9e5c4 100644
+--- a/src/venus/vkr_instance.c
++++ b/src/venus/vkr_instance.c
+@@ -207,6 +207,10 @@ vkr_dispatch_vkCreateInstance(struct vn_dispatch_context *dispatch,
+    }
+    create_info->pApplicationInfo = &app_info;
+ 
++   /* The names are decoded copies and go to the log. */
++   vkr_printable_name((char *)app_info.pApplicationName);
++   vkr_printable_name((char *)app_info.pEngineName);
++
+    const bool descriptor_batch = portwyn_vkr_descriptor_batch(app_info.pApplicationName);
+    atomic_store_explicit(&ctx->descriptor_decode_batch, descriptor_batch, memory_order_relaxed);
+    fprintf(stderr, "PORTWYN_VKR_DECODE:descriptor_batch=%u\n", descriptor_batch);

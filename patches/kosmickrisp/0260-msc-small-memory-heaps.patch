@@ -1,0 +1,379 @@
+Subject: kk: size resident MSC descriptor storage for small unified-memory devices
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 after Portwyn 0259.
+Reviewed at 3330365c239819d7be054920f5d0485bed909b89:
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47144
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44788
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/15998
+Upstream residency work does not cover Portwyn's MSC descriptor heap.
+
+An anonymous mapping still wires all 448 MiB when Metal uses the heap.
+On 8 GiB Macs, use a smaller backing buffer and matching index limits for
+the desktop and selected engines. Scale the table arena with it, retaining
+its individual buffer fallback. Keep full capacity on the remaining paths,
+including D3D12 (0162). Preserve shader keys and the descriptor ABI. Only
+the host-provided offsets, lengths and allocation ranges change.
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -46,19 +46,19 @@
+ #undef IR_INLINE
+ #undef IR_PRIVATE_IMPLEMENTATION
+ 
+-#define MSC_SLOTS (8 * 1024 * 1024)
+-#define MSC_SAMPLER_OFFSET (MSC_SLOTS * sizeof(struct kk_msc_entry))
+-#define MSC_MIN_LOD_OFFSET (2 * MSC_SAMPLER_OFFSET)
++#define MSC_MAX_SLOTS (8 * 1024 * 1024)
+ #define MSC_MIN_LOD_SLOT 1
+ #define MSC_SAMPLER_LOD_SLOT 2
+ #define MSC_SAMPLER_READ_SLOT 3
+ #define MSC_RESOURCE_READ_SLOT 4
+-#define MSC_SAMPLER_LOD_OFFSET (MSC_MIN_LOD_OFFSET + MSC_SLOTS * sizeof(uint64_t))
+ struct msc_sampler_lod { float min, max; uint32_t aniso_reduction, base; };
+ struct msc_allocation { uint32_t base, count; };
+ 
+ #include "util/u_debug.h"
+ 
++DEBUG_GET_ONCE_BOOL_OPTION(msc_heap_trace, "PORTWYN_KK_MEMORY_TRACE", false)
++DEBUG_GET_ONCE_NUM_OPTION(msc_small_test, "PORTWYN_KK_TEST_WORKING_SET_MIB", 0)
++
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_vertex_log, "PORTWYN_KK_MSC_VERTEX_LOG", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_static_vertex, "PORTWYN_KK_MSC_STATIC_VERTEX", true)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_vertex_grouped, "PORTWYN_KK_MSC_VERTEX_GROUPED", false)
+@@ -1290,14 +1290,45 @@
+ static bool msc_worker_pool_hold(bool hold);
+ static bool msc_future_pool_init(struct kk_device *dev);
+ static void msc_future_pool_finish(struct kk_device *dev);
++
++static uint32_t
++msc_heap_slots(const struct kk_device *dev)
++{
++   /* The no-copy buffer still wires its full length when Metal uses it.
++    * Keep the original capacity for unknown workloads and in particular
++    * for vkd3d's concurrent million-entry variable descriptor sets. */
++   const uint64_t ram = NSProcessInfo.processInfo.physicalMemory;
++   const int64_t test_mib = debug_get_option_msc_small_test();
++   if (ram > (UINT64_C(8) << 30) && !(test_mib > 0 && test_mib <= 6144))
++      return MSC_MAX_SLOTS;
++   const struct vk_app_info *info = &dev->vk.physical->instance->app_info;
++   const char *app = info->app_name, *engine = info->engine_name;
++   if (!app || !engine)
++      return MSC_MAX_SLOTS;
++   if (!strcmp(engine, "mesa zink") &&
++       (!strcmp(app, "labwc") || !strcmp(app, "Xwayland") ||
++        !strcmp(app, "explorer.exe")))
++      return 256 * 1024;
++   if (dev->vk.enabled_features.descriptorBindingVariableDescriptorCount)
++      return MSC_MAX_SLOTS;
++   if (!strcmp(engine, "DXVK") ||
++       (!dev->vk.enabled_features.runtimeDescriptorArray &&
++        (!strcmp(engine, "VulkanDrv") || !strcmp(engine, "Godot Engine"))))
++      return 1024 * 1024;
++   return MSC_MAX_SLOTS;
++}
+ 
+ static VkResult
+-msc_alloc_descriptor_heap(struct kk_device *dev, struct kk_bo **out)
++msc_alloc_descriptor_heap(struct kk_device *dev, struct kk_msc_device *msc)
+ {
+    struct kk_bo *bo = calloc(1, sizeof(*bo));
+    if (!bo)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   bo->size_B = align64(MSC_SAMPLER_LOD_OFFSET +
++   msc->heap_slots = msc_heap_slots(dev);
++   msc->sampler_offset = msc->heap_slots * sizeof(struct kk_msc_entry);
++   msc->min_lod_offset = 2 * msc->sampler_offset;
++   msc->sampler_lod_offset = msc->min_lod_offset + msc->heap_slots * sizeof(uint64_t);
++   bo->size_B = align64(msc->sampler_lod_offset +
+       MSL_MAX_SAMPLERS * sizeof(struct msc_sampler_lod), getpagesize());
+    bo->cpu = mmap(NULL, bo->size_B, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+@@ -1313,7 +1344,10 @@
+    }
+    bo->gpu = mtl_buffer_get_gpu_address(bo->map);
+    kk_device_add_allocation_to_residency_set(dev, (mtl_allocation *)bo->map);
+-   *out = bo;
++   msc->heap = bo;
++   if (debug_get_option_msc_heap_trace())
++      fprintf(stderr, "PORTWYN_MSC_HEAP:pid=%d slots=%u bytes=%llu\n",
++              getpid(), msc->heap_slots, (unsigned long long)bo->size_B);
+    return VK_SUCCESS;
+ }
+ 
+@@ -1334,7 +1368,7 @@
+       return VK_SUCCESS;
+    struct kk_msc_device *msc = calloc(1, sizeof(*msc));
+    if (!msc) return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   VkResult result = msc_alloc_descriptor_heap(dev, &msc->heap);
++   VkResult result = msc_alloc_descriptor_heap(dev, msc);
+    if (result != VK_SUCCESS) { free(msc); return result; }
+    result = kk_alloc_bo(dev, NULL, 2 * KK_BUFFER_TAIL_PAD, 8, &msc->null_table);
+    if (result != VK_SUCCESS) { msc_destroy_descriptor_heap(dev, msc->heap); free(msc); return result; }
+@@ -1345,23 +1379,23 @@
+    simple_mtx_init(&msc->observed_lock, mtx_plain);
+    list_inithead(&msc->recipes);
+    ((struct kk_msc_entry *)msc->heap->cpu)[MSC_MIN_LOD_SLOT] = (struct kk_msc_entry){
+-      .address = msc->heap->gpu + MSC_MIN_LOD_OFFSET,
+-      .metadata = MSC_SLOTS * sizeof(uint64_t),
++      .address = msc->heap->gpu + msc->min_lod_offset,
++      .metadata = msc->heap_slots * sizeof(uint64_t),
+    };
+    ((struct kk_msc_entry *)msc->heap->cpu)[MSC_SAMPLER_LOD_SLOT] = (struct kk_msc_entry){
+-      .address = msc->heap->gpu + MSC_SAMPLER_LOD_OFFSET,
++      .address = msc->heap->gpu + msc->sampler_lod_offset,
+       .metadata = MSL_MAX_SAMPLERS * sizeof(struct msc_sampler_lod),
+    };
+    ((struct kk_msc_entry *)msc->heap->cpu)[MSC_SAMPLER_READ_SLOT] = (struct kk_msc_entry){
+-      .address = msc->heap->gpu + MSC_SAMPLER_OFFSET,
+-      .metadata = MSC_SAMPLER_OFFSET,
++      .address = msc->heap->gpu + msc->sampler_offset,
++      .metadata = msc->sampler_offset,
+    };
+    ((struct kk_msc_entry *)msc->heap->cpu)[MSC_RESOURCE_READ_SLOT] = (struct kk_msc_entry){
+       .address = msc->heap->gpu,
+-      .metadata = MSC_SAMPLER_OFFSET,
++      .metadata = msc->sampler_offset,
+    };
+    util_vma_heap_init(&msc->slots, MSC_RESOURCE_READ_SLOT + 1,
+-                       MSC_SLOTS - MSC_RESOURCE_READ_SLOT - 1);
++                       msc->heap_slots - MSC_RESOURCE_READ_SLOT - 1);
+    list_inithead(&msc->address_buffers);
+    /* Seed before any shader compiles, so replay and game build one variant. */
+    if (msc_lean()) {
+@@ -1425,7 +1459,7 @@
+    if (!pages || pages > KK_MSC_SPARSE_MAX_PAGES)
+       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                        "MSC sparse texel mirror page count is not representable");
+-   static_assert(MSC_SLOTS <= KK_MSC_SPARSE_SLOT_MASK + 1u,
++   static_assert(MSC_MAX_SLOTS <= KK_MSC_SPARSE_SLOT_MASK + 1u,
+                  "MSC sparse metadata holds every heap slot");
+    simple_mtx_lock(&dev->msc->lock);
+    VkResult result = VK_SUCCESS;
+@@ -1445,7 +1479,7 @@
+    }
+    ((struct kk_msc_entry *)dev->msc->heap->cpu)[slot] =
+       (struct kk_msc_entry){.texture = mtl_texture_get_gpu_resource_id(texture)};
+-   uint64_t *metadata = (void *)((char *)dev->msc->heap->cpu + MSC_MIN_LOD_OFFSET);
++   uint64_t *metadata = (void *)((char *)dev->msc->heap->cpu + dev->msc->min_lod_offset);
+    metadata[slot] = pages - 1;
+    *slot_out = slot;
+ unlock:
+@@ -1460,7 +1494,7 @@
+       return;
+    simple_mtx_lock(&dev->msc->lock);
+    ((struct kk_msc_entry *)dev->msc->heap->cpu)[slot] = (struct kk_msc_entry){0};
+-   uint64_t *metadata = (void *)((char *)dev->msc->heap->cpu + MSC_MIN_LOD_OFFSET);
++   uint64_t *metadata = (void *)((char *)dev->msc->heap->cpu + dev->msc->min_lod_offset);
+    metadata[slot] = 0;
+    util_vma_heap_free(&dev->msc->slots, slot, 1);
+    simple_mtx_unlock(&dev->msc->lock);
+@@ -1469,7 +1503,7 @@
+ static struct msc_sampler_lod *
+ msc_sampler_lods(struct kk_device *dev)
+ {
+-   return (void *)((char *)dev->msc->heap->cpu + MSC_SAMPLER_LOD_OFFSET);
++   return (void *)((char *)dev->msc->heap->cpu + dev->msc->sampler_lod_offset);
+ }
+ 
+ VkResult
+@@ -1491,7 +1525,7 @@
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    struct kk_msc_entry *samplers =
+-      (void *)((char *)dev->msc->heap->cpu + MSC_SAMPLER_OFFSET);
++      (void *)((char *)dev->msc->heap->cpu + dev->msc->sampler_offset);
+    samplers[base] = (struct kk_msc_entry){
+       .address = mtl_sampler_get_gpu_resource_id(min_filter->handle),
+    };
+@@ -1543,8 +1577,8 @@
+    }
+    struct kk_msc_entry *heap = dev->msc->heap->cpu;
+    struct kk_msc_entry *samplers =
+-      (void *)((char *)heap + MSC_SAMPLER_OFFSET);
+-   uint64_t *min_lod = (void *)((char *)heap + MSC_MIN_LOD_OFFSET);
++      (void *)((char *)heap + dev->msc->sampler_offset);
++   uint64_t *min_lod = (void *)((char *)heap + dev->msc->min_lod_offset);
+    heap[slot] = (struct kk_msc_entry){0};
+    memcpy(&heap[slot], sampler->custom_border.uint32,
+           sizeof(sampler->custom_border));
+@@ -1661,10 +1695,10 @@
+       if (!table.gpu)
+          return false;
+       struct kk_msc_entry *heap = dev->msc->heap->cpu;
+-      struct kk_msc_entry *samplers = (void *)((char *)heap + MSC_SAMPLER_OFFSET);
++      struct kk_msc_entry *samplers = (void *)((char *)heap + dev->msc->sampler_offset);
+       memcpy(heap + base, push->msc_resources, count * sizeof(*heap));
+       memcpy(samplers + base, push->msc_samplers, count * sizeof(*samplers));
+-      uint64_t *min_lod = (void *)((char *)heap + MSC_MIN_LOD_OFFSET);
++      uint64_t *min_lod = (void *)((char *)heap + dev->msc->min_lod_offset);
+       memcpy(min_lod + base, push->msc_min_lod, count * sizeof(*min_lod));
+       memset(table.cpu, 0, (count + 1) * 8);
+       for (unsigned i = 0; i < count; i++) {
+@@ -1698,7 +1732,6 @@
+  * can saturate the Venus ring thread. Sets take a range of one
+  * device-wide resident buffer instead; a full arena falls back to a buffer.
+  */
+-#define MSC_TABLE_ARENA_SIZE (64ull << 20)
+ #define MSC_TABLE_ARENA_START 64ull
+ 
+ static VkResult
+@@ -1708,9 +1741,10 @@
+    uint64_t offset = 0;
+    simple_mtx_lock(&dev->msc->lock);
+    if (!dev->msc->table_arena && !dev->msc->table_arena_failed) {
+-      if (kk_alloc_bo(dev, NULL, MSC_TABLE_ARENA_SIZE, 64, &dev->msc->table_arena) == VK_SUCCESS)
++      const uint64_t capacity = dev->msc->heap_slots * 8ull;
++      if (kk_alloc_bo(dev, NULL, capacity, 64, &dev->msc->table_arena) == VK_SUCCESS)
+          util_vma_heap_init(&dev->msc->table_heap, MSC_TABLE_ARENA_START,
+-                            MSC_TABLE_ARENA_SIZE - MSC_TABLE_ARENA_START);
++                            capacity - MSC_TABLE_ARENA_START);
+       else
+          dev->msc->table_arena_failed = true;
+    }
+@@ -1757,7 +1791,8 @@
+       uint32_t n = msc_binding_count(&layout->binding[b]);
+       if (layout->binding[b].flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
+          n = variable_count;
+-      if (n >= MSC_SLOTS || count > MSC_SLOTS - n) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      if (n >= dev->msc->heap_slots || count > dev->msc->heap_slots - n)
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       count += n;
+    }
+    if (!count) return VK_SUCCESS;
+@@ -1781,8 +1816,8 @@
+    for (unsigned i = 0; i < count; i++)
+       ((struct kk_msc_entry *)dev->msc->heap->cpu)[base + i] =
+          (struct kk_msc_entry){.address = dev->msc->null_table->gpu};
+-   memset((char *)dev->msc->heap->cpu + MSC_SAMPLER_OFFSET + base * 24, 0, count * 24);
+-   memset((char *)dev->msc->heap->cpu + MSC_MIN_LOD_OFFSET + base * 8, 0, count * 8);
++   memset((char *)dev->msc->heap->cpu + dev->msc->sampler_offset + base * 24, 0, count * 24);
++   memset((char *)dev->msc->heap->cpu + dev->msc->min_lod_offset + base * 8, 0, count * 8);
+    for (unsigned b = 0; b < layout->binding_count; b++)
+       if (layout->binding[b].type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+          kk_msc_write(set, b, 0, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK);
+@@ -1821,7 +1856,7 @@
+    struct kk_device *dev = set->msc_device;
+    struct kk_msc_entry *heap = set->msc_shadow ? set->msc_shadow->msc_resources : dev->msc->heap->cpu;
+    struct kk_msc_entry *samplers = set->msc_shadow ? set->msc_shadow->msc_samplers :
+-      (void *)((char *)heap + MSC_SAMPLER_OFFSET);
++      (void *)((char *)heap + dev->msc->sampler_offset);
+    const struct kk_descriptor_set_binding_layout *b = &set->layout->binding[binding];
+    void *native = (char *)set->mapped_ptr + b->offset + elem * b->stride;
+    struct kk_msc_entry entry = {0}, sampler = {0};
+@@ -1866,7 +1901,7 @@
+    samplers[index] = sampler;
+    uint32_t logical = index - set->msc_base;
+    uint64_t *min_lods = set->msc_shadow ? set->msc_shadow->msc_min_lod :
+-      (void *)((char *)dev->msc->heap->cpu + MSC_MIN_LOD_OFFSET);
++      (void *)((char *)dev->msc->heap->cpu + dev->msc->min_lod_offset);
+    min_lods[set->msc_shadow ? logical : index] = min_lod;
+    set->msc_sampler_indices[logical] = type == VK_DESCRIPTOR_TYPE_SAMPLER || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    uint32_t *aux = set->msc_shadow ? &set->msc_shadow->msc_aux[logical] :
+@@ -1884,7 +1919,7 @@
+    uint32_t index = msc_index(set, binding, elem);
+    struct kk_msc_entry *samplers = set->msc_shadow ?
+       set->msc_shadow->msc_samplers :
+-      (void *)((char *)set->msc_device->msc->heap->cpu + MSC_SAMPLER_OFFSET);
++      (void *)((char *)set->msc_device->msc->heap->cpu + set->msc_device->msc->sampler_offset);
+    samplers[index].texture = sampler ? sampler->msc_border : 0;
+ }
+ 
+@@ -1904,7 +1939,7 @@
+    }
+    uint32_t logical = index - set->msc_base;
+    uint64_t *metadata = set->msc_shadow ? set->msc_shadow->msc_min_lod :
+-      (void *)((char *)set->msc_device->msc->heap->cpu + MSC_MIN_LOD_OFFSET);
++      (void *)((char *)set->msc_device->msc->heap->cpu + set->msc_device->msc->min_lod_offset);
+    metadata[set->msc_shadow ? logical : index] =
+       kk_msc_sparse_texel_metadata(view && view->mtl_texel_buffer_handle,
+           view ? view->msc_residency_metadata : 0);
+@@ -1925,9 +1960,9 @@
+       return;
+    uint32_t di = msc_index(dst, db, de), si = msc_index(src, sb, se);
+    struct kk_msc_entry *heap = dst->msc_device->msc->heap->cpu;
+-   struct kk_msc_entry *samplers = (void *)((char *)heap + MSC_SAMPLER_OFFSET);
++   struct kk_msc_entry *samplers = (void *)((char *)heap + dst->msc_device->msc->sampler_offset);
+    heap[di] = heap[si]; samplers[di] = samplers[si];
+-   uint64_t *min_lod = (void *)((char *)heap + MSC_MIN_LOD_OFFSET);
++   uint64_t *min_lod = (void *)((char *)heap + dst->msc_device->msc->min_lod_offset);
+    min_lod[di] = min_lod[si];
+    uint32_t *d = dst->msc_table->cpu, *s = src->msc_table->cpu;
+    dst->msc_sampler_indices[di - dst->msc_base] = src->msc_sampler_indices[si - src->msc_base];
+@@ -4384,7 +4419,7 @@
+       memcpy((char *)top.cpu + r->offset, &entry, r->size);
+    }
+    kk_cmd_set_address(cmd, dev->msc->heap->gpu, 0);
+-   kk_cmd_set_address(cmd, dev->msc->heap->gpu + MSC_SAMPLER_OFFSET, 1);
++   kk_cmd_set_address(cmd, dev->msc->heap->gpu + dev->msc->sampler_offset, 1);
+    kk_cmd_set_address(cmd, top.gpu, 2);
+ }
+ 
+@@ -4556,7 +4591,7 @@
+ {
+    /* Slot 3 belongs to other paths. Compare only addresses produced by
+     * this draw, after uploads and descriptor resolution have finished. */
+-   const uint64_t values[] = {heap, heap + MSC_SAMPLER_OFFSET, top, 0, args, info};
++   const uint64_t values[] = {heap, heap + kk_cmd_buffer_device(cmd)->msc->sampler_offset, top, 0, args, info};
+    const uint32_t slots = 0x37;
+    uint32_t changed = slots & ~cmd->arg_shadow_valid;
+    u_foreach_bit(i, slots) {
+@@ -4611,7 +4646,7 @@
+       cmd->msc_bind_last.index_size == index_size &&
+       (cmd->arg_shadow_valid & 0x37) == 0x37 &&
+       cmd->arg_shadow[0] == heap_gpu &&
+-      cmd->arg_shadow[1] == heap_gpu + MSC_SAMPLER_OFFSET &&
++      cmd->arg_shadow[1] == heap_gpu + dev->msc->sampler_offset &&
+       cmd->arg_shadow[2] == cmd->msc_bind_last.top &&
+       cmd->arg_shadow[5] == cmd->msc_bind_last.draw_info &&
+       cmd->msc_blend_valid &&
+@@ -4725,7 +4760,7 @@
+    if (!top.gpu || !push.gpu || !rt.gpu || !draw_info.gpu) return;
+    if (kk_arg_shadow_mode()) {
+       kk_cmd_set_address(cmd, heap_gpu, 0);
+-      kk_cmd_set_address(cmd, heap_gpu + MSC_SAMPLER_OFFSET, 1);
++      kk_cmd_set_address(cmd, heap_gpu + dev->msc->sampler_offset, 1);
+       kk_cmd_set_address(cmd, top.gpu, 2);
+       kk_cmd_set_address(cmd, args, 4);
+       kk_cmd_set_address(cmd, draw_info.gpu, 5);
+@@ -4735,7 +4770,7 @@
+       @autoreleasepool {
+          id<MTL4ArgumentTable> table = (id<MTL4ArgumentTable>)cmd->argument_table;
+          [table setAddress:heap_gpu atIndex:0];
+-         [table setAddress:heap_gpu + MSC_SAMPLER_OFFSET atIndex:1];
++         [table setAddress:heap_gpu + dev->msc->sampler_offset atIndex:1];
+          [table setAddress:top.gpu atIndex:2];
+          [table setAddress:args atIndex:4];
+          [table setAddress:draw_info.gpu atIndex:5];
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -25,6 +25,8 @@
+    VkSemaphore draw_frame_semaphore;
+    void *cache;
+    struct kk_bo *heap;
++   uint32_t heap_slots;
++   uint32_t sampler_offset, min_lod_offset, sampler_lod_offset;
+    struct kk_bo *null_table;
+    /* Immutable byte-one page shared by sparse texel residency mirrors. */
+    struct kk_bo *sparse_ones;
+--- a/src/kosmickrisp/vulkan/kk_msc_address_runtime.h
++++ b/src/kosmickrisp/vulkan/kk_msc_address_runtime.h
+@@ -83,7 +83,7 @@
+       if (buffer->vk.device_address > UINT64_MAX - buffer->vk.size)
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       count += DIV_ROUND_UP(buffer->vk.size, MSC_ADDRESS_CHUNK_SIZE);
+-      if (count > MSC_SLOTS - 3)
++      if (count > dev->msc->heap_slots - 3)
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    uint64_t bytes = MSC_ADDRESS_RECORD_OFFSET +
+--- a/src/kosmickrisp/vulkan/kk_msc_vertex.h
++++ b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+@@ -319,7 +319,7 @@
+       uint64_t size = ALIGN_POT(range->range + (range->addr & 3), 4);
+       uint64_t n = size / MSC_VERTEX_CHUNK_SIZE +
+                    (size % MSC_VERTEX_CHUNK_SIZE != 0);
+-      if (n >= MSC_SLOTS || count > MSC_SLOTS - n) {
++      if (n >= dev->msc->heap_slots || count > dev->msc->heap_slots - n) {
+          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+          return false;
+       }

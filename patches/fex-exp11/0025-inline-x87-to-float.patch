@@ -1,0 +1,92 @@
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0024
+Upstream: none found
+
+Convert normal F80 values to F32 and F64 inline when rounding to nearest.
+Other values and modes still call softfloat.
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -2362,6 +2362,55 @@ void Dispatcher::EmitF64FPREM1() {
+   ret();
+ }
+ 
++// Converts normal numbers when rounding to nearest and returns. Falls through for anything else.
++void Dispatcher::EmitExtF80ToFloat(bool F64) {
++  const uint32_t Dropped = F64 ? 11 : 40; // Mantissa bits
++  const uint32_t MaxExponent = F64 ? 0x7FE : 0xFE;
++  const uint32_t BiasDifference = F64 ? 0x3C00 : 0x3F80;
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  ARMEmitter::ForwardLabel Slow;
++
++  // NZCV is live. TMP4 and VTMP1 are the arguments of the slow path.
++  ldrh(TMP1.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
++  ubfx(X, TMP1, TMP1, 10, 2);
++  (void)cbnz(X, TMP1, &Slow);
++
++  // TMP1: the result's exponent - 1, which has to be in [0, MaxExponent - 2].
++  umov<ARMEmitter::SubRegSize::i16Bit>(TMP2, VTMP1, 4);
++  ubfx(X, TMP1, TMP2, 0, 15);
++  sub(X, TMP1, TMP1, (BiasDifference + 1) & 0xF000);
++  sub(X, TMP1, TMP1, (BiasDifference + 1) & 0xFFF);
++  mov(X, TMP3, MaxExponent - 2);
++  sub(X, TMP3, TMP3, TMP1);
++  orr(X, TMP3, TMP3, TMP1);
++  (void)tbnz(TMP3, 63, &Slow);
++
++  fmov(X, TMP3, VTMP1.D());
++  (void)tbz(TMP3, 63, &Slow);
++
++  // The explicit integer bit adds the 1 back to the exponent.
++  lsr(X, TMP2, TMP2, 15);
++  orr(X, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, F64 ? 11 : 8);
++  lsl(X, TMP1, TMP1, F64 ? 52 : 23);
++  add(X, TMP1, TMP1, TMP3, ARMEmitter::ShiftType::LSR, Dropped);
++
++  // Round to nearest, ties to even. A carry moves on to the exponent.
++  ubfx(X, TMP2, TMP3, Dropped, 1);
++  ubfx(X, TMP3, TMP3, 0, Dropped);
++  add(X, TMP2, TMP2, TMP3);
++  LoadConstant(X, TMP3, (1ULL << (Dropped - 1)) - 1);
++  add(X, TMP2, TMP2, TMP3);
++  add(X, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSR, Dropped);
++
++  if (F64) {
++    fmov(X, VTMP1.D(), TMP1);
++  } else {
++    fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), TMP1);
++  }
++  ret();
++  (void)Bind(&Slow);
++}
++
+ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+   auto Address = GetCursorAddress<uint64_t>();
+   constexpr static auto FallbackPointerReg = TMP4;
+@@ -2463,6 +2512,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
+   } break;
+   case FABI_F32_I16_F80_PTR: {
++    EmitExtF80ToFloat(false);
+     // Linux Reg/Win32 Reg:
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+@@ -2484,6 +2534,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     FillF32Result();
+   } break;
+   case FABI_F64_I16_F80_PTR: {
++    EmitExtF80ToFloat(true);
+     // Linux Reg/Win32 Reg:
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -117,6 +117,7 @@ private:
+   uint64_t F64FPREM1HandlerAddress {};
+ 
+   void EmitDispatcher();
++  void EmitExtF80ToFloat(bool F64);
+   uint64_t GenerateABICall(FallbackABI ABI);
+ 
+   // Inline softfloat conversion emitters - avoid FPCR save/restore overhead

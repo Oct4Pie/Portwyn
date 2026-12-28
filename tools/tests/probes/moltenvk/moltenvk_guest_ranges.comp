@@ -1,0 +1,12 @@
+#version 450
+// Copies one word of each descriptor of bindings 0 and 1.
+layout(set=0, binding=0, std430) buffer A { uint value; } a[3];
+layout(set=0, binding=1, std430) buffer B { uint value; } b[3];
+layout(set=0, binding=2, std430) buffer Result { uint values[]; } result;
+layout(push_constant) uniform Push { uint add; uint at; } push;
+void main() {
+    for (uint i = 0; i < 3; i++) {
+        result.values[push.at + i] = a[i].value + push.add;
+        result.values[push.at + 3 + i] = b[i].value + push.add;
+    }
+}

@@ -1,0 +1,233 @@
+Subject: Keep four translations of code that changes
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0082
+Upstream: not affected, this extends 0053
+
+Code that changes between a few forms was translated for each change, as only
+the last translation of an address was kept. Keep four. Code translated for one
+visit is kept too: each visit used more of the code buffer.
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 12511b8..3e9aca7 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -167,8 +167,18 @@ public:
+     uint64_t Entry;
+     uint64_t Size;
+   };
+-  void StoreReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, fextl::vector<ReuseBlock> Blocks, uint64_t Hash,
+-                       uintptr_t Host, bool HasReturnTargets);
++  struct ReuseEntry {
++    uint64_t Hash;
++    uintptr_t Host;
++    // Of the code buffer.
++    uint64_t Generation;
++    fextl::vector<ReuseBlock> Blocks;
++    bool HasReturnTargets;
++    // Made by CompileVolatileBlock.
++    bool OneVisit;
++  };
++  void StoreReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uintptr_t Host, bool HasReturnTargets, bool OneVisit);
++  fextl::shared_ptr<const ReuseEntry> FindReuseEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool OneVisit);
+   uintptr_t TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE,
+                                       bool CFInverted) override;
+@@ -576,15 +586,10 @@ private:
+   std::mutex VolatilePagesMutex;
+   fextl::vector<VolatileCacheEntry> VolatileCache;
+   std::mutex VolatileCacheMutex;
+-  struct ReuseEntry {
+-    uint64_t Hash;
+-    uintptr_t Host;
+-    const void* Buffer;
+-    uint64_t Generation;
+-    fextl::vector<ReuseBlock> Blocks;
+-    bool HasReturnTargets;
+-  };
+-  fextl::unordered_map<uint64_t, ReuseEntry> ReuseCache;
++  // The last translations of each address, as some code changes between a few forms.
++  static constexpr size_t REUSE_VERSIONS = 4;
++  fextl::unordered_map<uint64_t, fextl::vector<fextl::shared_ptr<const ReuseEntry>>> ReuseCache;
++  size_t ReuseCacheEntries {};
+   std::mutex ReuseCacheMutex;
+ 
+   std::mutex CodeBufferListLock;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 3b76e0b..b4e04d4 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1224,6 +1224,11 @@ std::optional<uintptr_t> ContextImpl::CompileVolatileBlock(FEXCore::Core::Intern
+     }
+   } else if (ShouldTrackVolatilePage(GuestRIP & FEXCore::Utils::FEX_PAGE_MASK)) {
+     return std::nullopt;
++  } else if (auto Visited = FindReuseEntry(Thread, GuestRIP, true)) {
++    Thread->FrontendDecoder->DelayedDisownBuffer();
++    Thread->FrontendDecoder->ValidateDisownedOrFree();
++    Thread->OpDispatcher->ValidateDisownedOrFree();
++    return Visited->Host;
+   }
+ 
+   // Compile for this visit only: no lookup cache entry, no executable-range tracking (so no write trap).
+@@ -1276,59 +1281,92 @@ std::optional<uintptr_t> ContextImpl::CompileVolatileBlock(FEXCore::Core::Intern
+     memcpy(E.Bytes, Bytes, Len);
+     __atomic_fetch_add(&VolatileCodeStats.Misses, 1, __ATOMIC_RELAXED);
+   } else {
++    if (!Eligible && NeedsAddGuestCodeRanges) {
++      StoreReuseBlock(Thread, GuestRIP, reinterpret_cast<uintptr_t>(CodePtr), false, true);
++    }
+     __atomic_fetch_add(&VolatileCodeStats.Ineligible, 1, __ATOMIC_RELAXED);
+   }
+   return reinterpret_cast<uintptr_t>(CodePtr);
+ }
+ 
+-// Remembers a translation for TryReuseBlock.
+-void ContextImpl::StoreReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, fextl::vector<ReuseBlock> Blocks, uint64_t Hash,
+-                                  uintptr_t Host, bool HasReturnTargets) {
++// Remembers the translation of what was just decoded. With OneVisit it wasn't tracked and may end early.
++void ContextImpl::StoreReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uintptr_t Host, bool HasReturnTargets,
++                                  bool OneVisit) {
+   // With Mono, writable code is translated differently, so only keep that.
+   if (!CodeReuseEnabled() || Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] ||
+       (AreMonoHacksActive() && !SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP).Writable)) {
+     return;
+   }
++  const auto& Decoded = Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks;
++  if (!std::ranges::all_of(Decoded, [](const auto& Block) { return Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::SUCCESS; })) {
++    return;
++  }
++  fextl::vector<ReuseBlock> Blocks;
++  Blocks.reserve(Decoded.size());
++  for (const auto& Block : Decoded) {
++    Blocks.push_back({Block.Entry, Block.Size});
++  }
++  const auto Hash = Thread->ReuseDecodeHash;
++  const auto Generation = Thread->CPUBackend->GetCurrentCodeBufferGeneration();
++  auto Entry =
++    fextl::make_shared<ReuseEntry>(ReuseEntry {Hash, Host, Generation, std::move(Blocks), HasReturnTargets, OneVisit});
++
+   std::scoped_lock lk(ReuseCacheMutex);
+-  if (ReuseCache.size() >= 262144) {
++  if (ReuseCacheEntries >= 262144) {
+     ReuseCache.clear();
++    ReuseCacheEntries = 0;
+     __atomic_fetch_add(&CodeReuseStats.Clears, 1, __ATOMIC_RELAXED);
+   }
+-  ReuseCache[GuestRIP] = {Hash,
+-                          Host,
+-                          Thread->CPUBackend->GetCurrentCodeBufferPtr(),
+-                          Thread->CPUBackend->GetCurrentCodeBufferGeneration(),
+-                          std::move(Blocks),
+-                          HasReturnTargets};
++  auto& Versions = ReuseCache[GuestRIP];
++  ReuseCacheEntries -= Versions.size();
++  std::erase_if(Versions, [&](const auto& Old) { return Old->Generation != Generation || (Old->Hash == Hash && Old->OneVisit == OneVisit); });
++  if (Versions.size() == REUSE_VERSIONS) {
++    Versions.erase(Versions.begin());
++  }
++  Versions.push_back(std::move(Entry));
++  ReuseCacheEntries += Versions.size();
+   __atomic_fetch_add(&CodeReuseStats.Stored, 1, __ATOMIC_RELAXED);
+ }
+ 
+-// Puts back the translation of GuestRIP from the current code buffer when it is still executable and holds the guest bytes
+-// it was compiled from. Returns 0 otherwise.
+-uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
+-  if (Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] || Thread->CurrentFrame->State.Dr7) {
+-    return 0;
++// Finds a translation in the current code buffer of the guest bytes that are at GuestRIP now.
++fextl::shared_ptr<const ContextImpl::ReuseEntry>
++ContextImpl::FindReuseEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool OneVisit) {
++  if (!CodeReuseEnabled() || Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] || Thread->CurrentFrame->State.Dr7) {
++    return nullptr;
+   }
+-  ReuseEntry Entry;
++  fextl::vector<fextl::shared_ptr<const ReuseEntry>> Versions;
+   {
+     std::scoped_lock lk(ReuseCacheMutex);
+     auto It = ReuseCache.find(GuestRIP);
+     if (It == ReuseCache.end()) {
+-      return 0;
++      return nullptr;
+     }
+-    Entry = It->second;
++    Versions = It->second;
+   }
+   __atomic_fetch_add(&CodeReuseStats.Lookups, 1, __ATOMIC_RELAXED);
+-  if (Entry.Buffer != Thread->CPUBackend->GetCurrentCodeBufferPtr() || Entry.Generation != Thread->CPUBackend->GetCurrentCodeBufferGeneration()) {
++  if (Versions.back()->Generation != Thread->CPUBackend->GetCurrentCodeBufferGeneration()) {
+     __atomic_fetch_add(&CodeReuseStats.OtherBuffer, 1, __ATOMIC_RELAXED);
+-    return 0;
++    return nullptr;
+   }
+ 
+   // The bytes alone decide what is decoded, so there is no need to decode them again.
+-  if (!Thread->FrontendDecoder->PrepareRanges(Entry.Blocks) || HashDecodedBlocks(Entry.Blocks, nullptr) != Entry.Hash) {
+-    __atomic_fetch_add(&CodeReuseStats.Mismatch, 1, __ATOMIC_RELAXED);
++  for (auto& Entry : Versions) {
++    if (Entry->OneVisit == OneVisit && Thread->FrontendDecoder->PrepareRanges(Entry->Blocks, !OneVisit) &&
++        HashDecodedBlocks(Entry->Blocks, nullptr) == Entry->Hash) {
++      return Entry;
++    }
++  }
++  __atomic_fetch_add(&CodeReuseStats.Mismatch, 1, __ATOMIC_RELAXED);
++  return nullptr;
++}
++
++// Puts back the translation of GuestRIP when there is one of the current guest bytes. Returns 0 otherwise.
++uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
++  const auto Found = FindReuseEntry(Thread, GuestRIP, false);
++  if (!Found) {
+     return 0;
+   }
++  const auto& Entry = *Found;
+ 
+   fextl::set<uint64_t> Pages;
+   for (const auto& Block : Entry.Blocks) {
+@@ -1397,10 +1435,8 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     return HostCode;
+   }
+ 
+-  if (CodeReuseEnabled()) {
+-    if (auto Host = TryReuseBlock(Thread, GuestRIP)) {
+-      return Host;
+-    }
++  if (auto Host = TryReuseBlock(Thread, GuestRIP)) {
++    return Host;
+   }
+ 
+   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+@@ -1541,16 +1577,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   }
+ 
+   if (NeedsAddGuestCodeRanges) {
+-    const auto& Decoded = Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks;
+-    if (std::ranges::all_of(Decoded, [](const auto& Block) { return Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::SUCCESS; })) {
+-      fextl::vector<ReuseBlock> Blocks;
+-      Blocks.reserve(Decoded.size());
+-      for (const auto& Block : Decoded) {
+-        Blocks.push_back({Block.Entry, Block.Size});
+-      }
+-      StoreReuseBlock(Thread, GuestRIP, std::move(Blocks), Thread->ReuseDecodeHash, reinterpret_cast<uintptr_t>(CodePtr),
+-                      CompiledCode.EntryPoints.size() > 1);
+-    }
++    StoreReuseBlock(Thread, GuestRIP, reinterpret_cast<uintptr_t>(CodePtr), CompiledCode.EntryPoints.size() > 1, false);
+   }
+ 
+   // Clear any relocations that might have been generated
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 36733d8..55a56bd 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -72,9 +72,9 @@ public:
+ 
+   // TrapWrites: write-protect each writable page before its first byte is read, so a later write is always noticed.
+   void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool TrapWrites = true);
+-  // Traps writes as above. Returns false if any part isn't executable.
+-  bool PrepareRanges(const auto& Blocks) {
+-    TrapWrites = true;
++  // Trap: as TrapWrites. Returns false if any part isn't executable.
++  bool PrepareRanges(const auto& Blocks, bool Trap) {
++    TrapWrites = Trap;
+     LastTrappedPage = ~0ULL;
+     return std::ranges::all_of(
+       Blocks, [this](const auto& Block) { return CheckRangeExecutable(Block.Entry, Block.Size) == static_cast<int64_t>(Block.Size); });

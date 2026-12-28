@@ -1,0 +1,45 @@
+Venus: avoid snapshotting large persistent caches on every small batch
+
+A periodic checkpoint needs at least 512 pipeline calls since the last
+store and must also be due by the storage helper's interval; the helper
+owns the timing. Device and cache destruction still force a final store.
+Local cache policy, not a Vulkan driver change.
+
+Apply after 0029.
+Upstream: virgl main 07a5bc398dff; no open or recently merged
+renderer-owned persistence work in cache MR searches.
+
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -22,6 +22,7 @@ struct vkr_device {
+    pthread_rwlock_t portwyn_cache_lock;
+    VkPipelineCache portwyn_cache;
+    unsigned portwyn_cache_dirty;
++   uint64_t portwyn_cache_checkpoint_ns;
+    char portwyn_cache_path[PATH_MAX];
+ 
+    struct vkr_physical_device *physical_device;
+diff --git a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -191,7 +191,8 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
+    pthread_rwlock_unlock(&dev->portwyn_cache_lock);
+    vkr_pipeline_event(ctx, operation, arr.count, false, host_ns, args->ret);
+    pthread_rwlock_wrlock(&dev->portwyn_cache_lock);
+-   if (dev->portwyn_cache && ++dev->portwyn_cache_dirty >= 128) {
++   if (dev->portwyn_cache && ++dev->portwyn_cache_dirty >= 512 &&
++       portwyn_cache_checkpoint_due(dev)) {
+       if (args->pipelineCache && args->pipelineCache != dev->portwyn_cache)
+          dev->proc_table.MergePipelineCaches(dev->base.handle.device, dev->portwyn_cache, 1, &args->pipelineCache);
+       portwyn_cache_store(dev);
+@@ -238,7 +239,8 @@ vkr_dispatch_vkCreateComputePipelines(struct vn_dispatch_context *dispatch,
+    pthread_rwlock_unlock(&dev->portwyn_cache_lock);
+    vkr_pipeline_event(ctx, operation, arr.count, false, host_ns, args->ret);
+    pthread_rwlock_wrlock(&dev->portwyn_cache_lock);
+-   if (dev->portwyn_cache && ++dev->portwyn_cache_dirty >= 128) {
++   if (dev->portwyn_cache && ++dev->portwyn_cache_dirty >= 512 &&
++       portwyn_cache_checkpoint_due(dev)) {
+       if (args->pipelineCache && args->pipelineCache != dev->portwyn_cache)
+          dev->proc_table.MergePipelineCaches(dev->base.handle.device, dev->portwyn_cache, 1, &args->pipelineCache);
+       portwyn_cache_store(dev);

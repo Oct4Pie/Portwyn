@@ -1,0 +1,36 @@
+PORTWYN_MEMORY_READY:zram_bytes=6000000000:algorithm=zstd:priority=100:swappiness=180:page_cluster=0:mglru_min_ttl_ms=1000
+PORTWYN_FREE_PAGE_REPORTING:reports=1:reported_bytes=134217728:returned_bytes=134217728:refused_bytes=0
+PORTWYN_KK_MSC converter=/Applications/Portwyn.app/Contents/Frameworks/libmetalirconverter.dylib sha256=0000000000000000000000000000000000000000000000000000000000000000 abi=1 sm=6.6 validator=1.8 sdk=4.0b3
+PORTWYN_METAL_CACHE:loaded=19:bytes=10000000:budget=4294967296:path=/Users/portwyn/Library/Application Support/Portwyn/machines/default/shader-caches/metal/device-0123456789abcdef
+Jan  1 00:00:00  virgl_render_server[4242] <Debug>: vkr: PORTWYN_PIPELINE_CACHE:load:driver=KosmicKrisp:bytes=0:result=0:path=/x/vkr/driver-28.bin
+Jan  1 00:00:00  virgl_render_server[4242] <Debug>: vkr: PORTWYN_PIPELINE_CACHE:incompatible-or-invalid-header:path=/x/vkr/driver-28.bin
+PORTWYN_KK_MSC worker_request pid=4300 bytes=2308
+PORTWYN_COMPILE_QOS:phase=converter-begin pid=4300 sequence=1 requested=9 assigned=9 override=0 current_priority=4 base_priority=4 mach_status=0
+PORTWYN_COMPILE_QOS:phase=converter-promote pid=4300 sequence=1 requested=33 assigned=9 override=1 current_priority=31 base_priority=31 mach_status=0
+PORTWYN_COMPILE_QOS:phase=converter-end pid=4300 sequence=1 requested=0 assigned=9 override=1 current_priority=31 base_priority=31 mach_status=0
+[stderr] PORTWYN_SHADER_COMPILE:{"worker":4242,"thread":1001,"path":"msc","stages":2,"reason":"none","future":1}
+PORTWYN_KK_SHADER_COMPILER path=msc stages=2
+PORTWYN_KK_MSC worker_request pid=4300 bytes=4060
+[stderr] PORTWYN_SHADER_COMPILE:{"worker":4242,"thread":1002,"path":"msl","stages":2,"reason":"runtime sampler reduction may require MSL","future":2}
+PORTWYN_KK_SHADER_COMPILER path=msl stages=2 reason=runtime sampler reduction may require MSL
+PORTWYN_KK_SHADER_COMPILER path=msl stages=2 reason=runtime sampler reduction may require MSLPORTWYN_PIPELINE_EVENT:{"context":5,"worker":4242,"operation":9,"count":1,"begin":true,"host_ns":0,"result":0}
+PORTWYN_KK_FUTURE_MSL_CACHE:result=stored stages=2 bytes=14000
+[stderr] PORTWYN_SHADER_COMPILE:{"worker":4243,"thread":7,"path":"msl-cache","stages":2,"reason":"none","future":3}
+PORTWYN_KK_SHADER_COMPILER path=msl-cache stages=2
+PORTWYN_KK_SHADER_COMPILER path=meta-msl stages=1
+PORTWYN_KK_FUTURE_MSL_CACHE:result=rejected stages=2
+PORTWYN_KK_MSC library-fallback=1 stage=1 reason=unsupported
+PORTWYN_KK_MSC worker_failed pid=4300 signal=11 exit=0
+PORTWYN_KK_MSC worker_idle_retired pid=4301 idle_seconds=45
+PORTWYN_KK_MSC_CACHE kind=render result=hit key=ab12
+PORTWYN_KK_MSC_CACHE kind=render result=miss key=cd34
+PORTWYN_KK_MSC_CONVERSION pid=4300 thread=12 stage=0 elapsed_ns=12000000 success=1
+PORTWYN_KK_MSC_CONVERSION pid=4300 thread=12 stage=1 elapsed_ns=30000000 success=1
+PORTWYN_GPL:fallback=1:stage=4:reason=body-compilation
+[stderr] PORTWYN_PIPELINE_FUTURE:{"worker":4242,"id":1,"creator_thread":1002,"thread":1001,"phase":"end","count":2,"result":0,"elapsed_ns":85000000,"timestamp_ns":1}
+[stderr] PORTWYN_PIPELINE_FUTURE:{"worker":4242,"id":2,"creator_thread":1002,"thread":1001,"phase":"end","count":2,"result":0,"elapsed_ns":750000000,"timestamp_ns":2}
+[stderr] PORTWYN_PIPELINE_FUTURE:{"worker":4243,"id":3,"creator_thread":1002,"thread":1001,"phase":"end","count":2,"result":0,"elapsed_ns":5000000,"timestamp_ns":3}
+PORTWYN_PIPELINE_EVENT:{"context":5,"worker":4242,"operation":9,"count":1,"begin":false,"host_ns":500000,"result":0}
+ MiB (98.77%), sPORTWYN_PIPELINE_EVENT:{"context":5,"worker":4242,"operation":10,"count":1,"begin":false,"host_ns":100000000,"result":0}
+PORTWYN_METAL_CACHE:store:saved=1:bytes=50000:retained=10000000:misses=1:dirty=0:duration-ms=2.000
+PORTWYN_FREE_PAGE_REPORTING:reports=10:reported_bytes=1258291200:returned_bytes=1258291200:refused_bytes=0

@@ -1,0 +1,97 @@
+Subject: kk: let vertex work start beside image dispatches
+
+Compute shaders that write only images don't change what vertex fetch reads, so
+they no longer hold back the next vertex stage.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0286.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -151,14 +151,15 @@ static bool
+ kk_vertex_dispatch_writes_buffers(struct kk_cmd_buffer *cmd)
+ {
+    const struct kk_shader *cs = cmd->state.shaders[MESA_SHADER_COMPUTE];
++   if (cs && (cs->info.memory_access == KK_SHADER_MEMORY_READS ||
++              cs->info.memory_access == KK_SHADER_MEMORY_WRITES_IMAGES)) {
++      kk_vertex_release_why[5]++;
++      return false;
++   }
+    if (!cs || kk_cmd_buffer_device(cmd)->vk.enabled_features.bufferDeviceAddress) {
+       kk_vertex_release_why[4]++;
+       return true;
+    }
+-   if (cs->info.memory_access == KK_SHADER_MEMORY_READS) {
+-      kk_vertex_release_why[5]++;
+-      return false;
+-   }
+    const struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
+    if (desc->msc_push_active || desc->push_dirty)
+       return true;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1294,6 +1294,41 @@ fs_uses_flat_varying(nir_shader *nir)
+    return false;
+ }
+ 
++static bool
++shader_writes_buffers(const struct nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_call)
++               return true;
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (!nir_intrinsic_writes_external_memory(intr))
++               continue;
++            switch (intr->intrinsic) {
++            case nir_intrinsic_image_deref_store:
++            case nir_intrinsic_image_deref_atomic:
++            case nir_intrinsic_image_deref_atomic_swap:
++            case nir_intrinsic_image_store:
++            case nir_intrinsic_image_atomic:
++            case nir_intrinsic_image_atomic_swap:
++            case nir_intrinsic_bindless_image_store:
++            case nir_intrinsic_bindless_image_atomic:
++            case nir_intrinsic_bindless_image_atomic_swap:
++               if (nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF)
++                  break;
++               return true;
++            default:
++               return true;
++            }
++         }
++      }
++   }
++   return false;
++}
++
+ void
+ kk_shader_info_gather_access(struct kk_shader_info *info,
+                              const struct nir_shader *nir)
+@@ -1302,6 +1337,9 @@ kk_shader_info_gather_access(struct kk_shader_info *info,
+       nir->info.writes_memory || nir->info.has_transform_feedback_varyings
+          ? KK_SHADER_MEMORY_WRITES
+          : KK_SHADER_MEMORY_READS;
++   if (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.writes_memory &&
++       !shader_writes_buffers(nir))
++      info->memory_access = KK_SHADER_MEMORY_WRITES_IMAGES;
+    info->image_sets = 0;
+    if (nir->info.stage != MESA_SHADER_VERTEX)
+       return;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -53,6 +53,8 @@ enum kk_shader_memory_access {
+    KK_SHADER_MEMORY_UNKNOWN = 0,
+    KK_SHADER_MEMORY_READS = 1,
+    KK_SHADER_MEMORY_WRITES = 2,
++   /* Writes images, but no buffers. */
++   KK_SHADER_MEMORY_WRITES_IMAGES = 3,
+ };
+ 
+ struct kk_shader_info {

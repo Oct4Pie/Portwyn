@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+output="$project_dir/build/runtime/earlyoom"
+context=$(mktemp -d /tmp/portwyn-earlyoom.XXXXXX)
+container=
+cleanup() {
+    test -z "$container" || docker rm "$container" >/dev/null
+    rm -rf "$context"
+}
+trap cleanup EXIT
+cp "$project_dir"/tools/desktop/earlyoom/* "$context/"
+cp "$project_dir/tools/containers/linux-kernel-builder/debian.sources" "$context/"
+docker build --platform linux/arm64 --tag portwyn-earlyoom:1.9.0 "$context"
+container=$(docker create portwyn-earlyoom:1.9.0)
+# Files from earlier builds would ship too.
+rm -rf "$output/usr"
+mkdir -p "$output"
+docker cp "$container:/out/." "$output/"
+test -x "$output/usr/local/bin/earlyoom"
+(cd "$output" && find usr -type f -exec shasum -a 256 {} \; | LC_ALL=C sort > artifacts.sha256)

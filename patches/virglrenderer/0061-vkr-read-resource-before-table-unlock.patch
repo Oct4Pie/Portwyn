@@ -1,0 +1,30 @@
+From: Portwyn contributors
+Subject: [LOCAL] vkr: read the resource table entry before unlocking it
+
+Base: virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e with the
+Portwyn series through 0060. The server thread can add resources while
+a ring thread looks up an existing reply buffer. The entry points into
+the table, which can move on insertion. Copy the resource pointer while
+the lock still covers the entry. Resource lifetime rules are unchanged.
+
+Main 00f0626ffb5f still reads the entry after
+unlocking. The context locking and encoder reviews distinguish the
+server thread from the ring threads.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1045
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1357
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1288
+
+Generated-by: LLM
+
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -151,6 +151,8 @@ vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
+    mtx_lock(&ctx->resource_mutex);
+    const struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
++   /* A concurrent insert can move the table entries. */
++   struct vkr_resource *res = likely(entry) ? entry->data : NULL;
+    mtx_unlock(&ctx->resource_mutex);
+ 
+-   return likely(entry) ? entry->data : NULL;
++   return res;
+ }

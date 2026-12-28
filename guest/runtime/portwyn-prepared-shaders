@@ -1,0 +1,565 @@
+#!/usr/bin/python3 -I
+"""Prepares shaders while no game runs: downloaded packages, then the games' own
+recordings after the shader compiler changed.
+
+A game's start stops the replay. Its finished shaders stay in the cache, so the
+next run goes on from there; a paused one would keep graphics memory the game
+needs. Uses half the guest CPUs, at most four low-priority threads.
+
+Polling stays cheap while a game runs: most inputs live on virtio-fs, where
+each stat/open/read is a host round trip. Parsed files are reused while their
+lstat signature is unchanged, unchanged handoffs are not rewritten, and the
+loop backs off to TICK_IDLE unless a replay could need stopping.
+"""
+from pathlib import Path
+import json
+import hashlib
+import os
+import re
+import runpy
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import datetime
+import fnmatch
+
+ROOT=Path('/mnt/mac/Shared/PortwynDependencies/prepared-shaders')
+INPUT=Path('/mnt/mac/Shared/PortwynPreparedShaders')
+SETTINGS=Path('/mnt/mac/Shared/PortwynSettings/graphics-title-routes.json')
+TOOL=Path('/opt/portwyn/steam-compat')
+HEX=re.compile(r'[0-9a-f]{64}\Z')
+BOOT_EPOCH=time.time()-time.monotonic()
+SESSIONS=Path('/mnt/mac/Shared/PortwynControl/sessions')
+DISCOVERY_HELPER='/usr/local/bin/portwyn-app-discovery'
+# A running replay must stop within TICK_ACTIVE of a game starting.
+# Nothing else here needs that latency: job starts re-check sessions fresh.
+TICK_ACTIVE=2
+TICK_IDLE=15
+# Directory/handoff caches still re-verify on this period, in case a writer
+# ever updates in place or a host-side cleanup removes a handoff.
+RECHECK_SECONDS=60
+REPLAY_SECONDS=1800
+# Its first replay may take as long; the next ones only wait for the Mac's word.
+OWN_SECONDS=3600
+# The launch prepares shaders for up to 60 s before the session record exists.
+LAUNCH_SECONDS=90
+# The Mac renews idle.json every minute.
+IDLE_SECONDS=300
+# The Mac keeps 8 GB of shaders in all.
+OWN_GAMES=5
+_CACHE=dict(discovery=None,libraries=None,manifests={},records={},sessions=None,signed=None,published={},keys=None)
+
+def signature(info):
+    """Atomic replacement changes the inode; in-place writes change mtime/size."""
+    return (info.st_dev,info.st_ino,info.st_mtime_ns,info.st_ctime_ns,info.st_size)
+
+def oom_count():
+    values=dict(line.split() for line in Path('/proc/vmstat').read_text().splitlines())
+    return int(values['oom_kill'])
+
+def read(path,maximum=65536):
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size>maximum:raise ValueError('invalid prepared shader record')
+    def pairs(items):
+        result={}
+        for key,value in items:
+            if key in result:raise ValueError('duplicate shader field')
+            result[key]=value
+        return result
+    return json.loads(path.read_bytes(),object_pairs_hook=pairs)
+
+def cached_read(path,maximum=65536):
+    """read() whose parsed value is reused while the lstat signature holds.
+
+    Returns (value, lstat). The value is shared between calls; callers must
+    treat it as read-only.
+    """
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size>maximum:raise ValueError('invalid prepared shader record')
+    records=_CACHE['records'];key=(str(path),maximum)
+    hit=records.get(key)
+    if hit is not None and hit[0]==signature(info):return hit[1],info
+    value=read(path,maximum)
+    if len(records)>=4096:records.clear()
+    # Keyed by the pre-read signature: a racing writer forces a re-read later.
+    records[key]=(signature(info),value)
+    return value,info
+
+def write(path,value):
+    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent,mode='w',delete=False) as out:
+        json.dump(value,out,separators=(',',':'));temporary=Path(out.name)
+    temporary.replace(path)
+
+def replay_complete(log,recording):
+    """Exit zero also means skipped unsupported blobs upstream; count work.
+
+    Only framing is inspected here. Vulkan parsing/execution remains in the
+    native guest replayer, with the captured device unchanged.
+    """
+    try:
+        if log.stat().st_size>16*1024*1024:return False
+        text=log.read_text(errors='replace')
+        if 'Fossilize ERROR:' in text:return False
+        helper=runpy.run_path('/usr/local/bin/portwyn-shader-cache')
+        helper['validate_recording'](recording,bound=True)
+        expected={6:set(),7:set()}
+        with recording.open('rb') as source:
+            source.read(16)
+            while header:=source.read(56):
+                tag=int(header[:24],16)
+                if tag in expected:expected[tag].add(header[:40].lower())
+                source.seek(struct.unpack_from('<I',header,40)[0],1)
+        for tag,label in ((6,'graphics'),(7,'compute')):
+            values=re.findall(r'Fossilize INFO:\s+'+label+r' pipelines:\s+([0-9]+)',text)
+            if not values or int(values[-1])!=len(expected[tag]):return False
+        return True
+    except (OSError,ValueError,struct.error):return False
+
+def steam_libraries(home):
+    """Library folders from the existing bounded discovery helper, loaded once.
+
+    Re-run discovery only when a Steam root or its libraryfolders.vdf changes,
+    or after RECHECK_SECONDS (an external library may be mounted later).
+    """
+    key=[]
+    for candidate in (home/'.local/share/Steam',home/'.steam/steam',home/'.steam/root'):
+        try:info=candidate.stat();key.append((info.st_dev,info.st_ino))
+        except OSError:key.append(None)
+        try:key.append(signature((candidate/'steamapps/libraryfolders.vdf').stat()))
+        except OSError:key.append(None)
+    key=(str(home),tuple(key));now=time.monotonic()
+    cached=_CACHE['libraries']
+    if cached is not None and cached[0]==key and now-cached[1]<RECHECK_SECONDS:return cached[2]
+    if _CACHE['discovery'] is None:_CACHE['discovery']=runpy.run_path(DISCOVERY_HELPER)
+    _,libraries=_CACHE['discovery']['steam_directories'](home)
+    _CACHE['libraries']=(key,now,libraries)
+    return libraries
+
+def manifest_build(manifest,info):
+    """(appid, buildid) of a fully installed title, re-parsed only on change."""
+    manifests=_CACHE['manifests'];key=str(manifest)
+    hit=manifests.get(key)
+    if hit is not None and hit[0]==signature(info):return hit[1]
+    text=manifest.read_text(errors='replace')
+    app=re.search(r'"appid"\s+"([1-9][0-9]{0,9})"',text,re.I)
+    build=re.search(r'"buildid"\s+"([0-9]{1,24})"',text,re.I)
+    flags=re.search(r'"StateFlags"\s+"([0-9]+)"',text,re.I)
+    value=(app[1],build[1]) if app and build and flags and int(flags[1])&4 and int(app[1])!=480 else None
+    manifests[key]=(signature(info),value)
+    return value
+
+def builds():
+    result={};seen=set()
+    for apps in steam_libraries(Path.home()):
+        # Same set and order as apps.glob('appmanifest_*.acf')[:2000].
+        try:
+            with os.scandir(apps) as entries:
+                names=[entry.name for entry in entries if fnmatch.fnmatchcase(entry.name,'appmanifest_*.acf')]
+        except OSError:names=[]
+        for name in names[:2000]:
+            manifest=apps/name
+            try:info=manifest.lstat()
+            except OSError:continue
+            if not stat.S_ISREG(info.st_mode) or info.st_size>1024*1024:continue
+            seen.add(str(manifest))
+            value=manifest_build(manifest,info)
+            if value:result[value[0]]=value[1]
+    manifests=_CACHE['manifests']
+    for key in [key for key in manifests if key not in seen]:del manifests[key]
+    stores=store_builds()
+    if not stores:return dict(schema_version=1,games=result)
+    # Steam-only stays schema 1, which older apps read.
+    titles={'steam-'+app:build for app,build in result.items()}
+    titles.update(stores)
+    return dict(schema_version=2,titles=dict(list(titles.items())[:2000]))
+
+def title_builds(current):
+    """Installed build per title ID, from either builds.json form."""
+    if current.get('schema_version')==2:return current['titles']
+    return {'steam-'+app:build for app,build in current['games'].items()}
+
+def title_keys():
+    """The shared identity module and the store adapters that list installs."""
+    if _CACHE.get('keys') is None:
+        path=TOOL/'portwyn-title-key'
+        keys=runpy.run_path(str(path)) if path.is_file() else None
+        _CACHE['keys']=(keys,[a for a in keys['adapters']() if 'installed_games' in a] if keys else [])
+    return _CACHE['keys']
+
+def store_builds():
+    """Installed builds of games other stores' launchers own, by title ID."""
+    try:keys,adapters=title_keys()
+    except (OSError,SyntaxError,KeyError):return {}
+    result={}
+    for adapter in adapters:
+        try:games=adapter['installed_games'](Path.home(),lambda store,app:keys['make'](store,app) is not None)
+        except (OSError,ValueError,KeyError,TypeError):continue
+        for game in games:
+            title=keys['make'](game['store'],game['app'])
+            if game['installed'] and keys['STORES'][game['store']].valid_build(game.get('build')):result[title]=game['build']
+    return result
+
+def legacy(title):
+    """Steam keeps its bare app ID in older keys and paths; others use the title ID."""
+    title=str(title)
+    return title[6:] if title.startswith('steam-') else title
+
+def session_active(record):
+    return record.get('started_unix_seconds',0)>=BOOT_EPOCH and not record.get('game_exited',False) and record.get('status') is None
+
+def active_game():
+    """Any current-boot session record without an exit.
+
+    Session records and present snapshots are written by atomic rename, so
+    an unchanged directory signature means no record changed; then nothing
+    is listed. Otherwise list once and read only records whose lstat changed.
+    Present snapshots (*.present.json) never carry session fields.
+    """
+    try:directory=signature(SESSIONS.stat())
+    except OSError:
+        _CACHE['sessions']=None
+        return False
+    now=time.monotonic();cached=_CACHE['sessions']
+    if cached is not None and cached['path']==SESSIONS:
+        if cached['directory']==directory and now-cached['checked']<RECHECK_SECONDS:return cached['active']
+        previous=cached['records']
+    else:previous={}
+    records={};active=False
+    try:
+        with os.scandir(SESSIONS) as entries:
+            # Same set and bound as SESSIONS.glob('*.json')[:4096].
+            names=[entry.name for entry in entries if entry.name.endswith('.json') and not entry.name.startswith('.')][:4096]
+    except OSError:names=[]
+    for name in names:
+        if name.endswith('.present.json'):continue
+        path=SESSIONS/name
+        try:info=path.lstat()
+        except OSError:continue
+        key=signature(info);hit=previous.get(name)
+        if hit is not None and hit[0]==key:verdict=hit[1]
+        else:
+            try:
+                if not stat.S_ISREG(info.st_mode) or info.st_size>65536:raise ValueError('invalid prepared shader record')
+                verdict=session_active(read(path))
+            except (OSError,ValueError,TypeError,AttributeError):verdict=False
+        records[name]=(key,verdict);active=active or verdict
+    _CACHE['sessions']=dict(path=SESSIONS,directory=directory,checked=now,active=active,records=records)
+    return active
+
+def saved_choices(title_id):
+    doc,_=cached_read(SETTINGS,4*1024*1024)
+    titles=doc.get('titles',{})
+    return doc,titles.get(legacy(title_id),titles.get(title_id if not str(title_id).isdigit() else 'steam-'+str(title_id)))
+
+def route_matches(title_id,route):
+    doc,title=saved_choices(title_id)
+    profiles=title.get('profiles',{}) if title is not None else doc.get('profiles',{})
+    apis={'dxvk-kosmickrisp':['D3D8','D3D9','D3D10','D3D11'],'vkd3d-proton-kosmickrisp':['D3D12'],'venus-kosmickrisp':['VULKAN']}.get(route,[])
+    return bool(apis) and all(profiles.get('PORTWYN_API_'+api+'_PROFILE')==route for api in apis)
+
+def job(path,current):
+    """Schema 1 names a Steam app ID; schema 2 a title ID of any store."""
+    value,_=cached_read(path)
+    common={'schema_version','package','build_id','route','profile'}
+    if value.get('schema_version')==1 and set(value)==common|{'steam_app_id'} and type(value['steam_app_id']) is int:
+        title='steam-'+str(value['steam_app_id'])
+    elif value.get('schema_version')==2 and set(value)==common|{'title_id'} and isinstance(value['title_id'],str):
+        title=value['title_id']
+    else:raise ValueError('invalid shader job')
+    if not isinstance(value['package'],str) or not isinstance(value['profile'],str) or not HEX.fullmatch(value['package']) or path.name!=value['package']+'.json' or not HEX.fullmatch(value['profile']):raise ValueError('invalid shader job identity')
+    known=title_builds(current)
+    if title not in known:
+        keys,_=title_keys()
+        if not keys or keys['shareable'](title) is not True:raise ValueError('invalid shader job app')
+    value=dict(value,title_id=title)
+    if known.get(title)!=value['build_id'] or not route_matches(title,value['route']):raise LookupError('shader job does not match this game build/route')
+    folder=INPUT/'packages'/value['package']/'recordings'/value['profile']
+    cache=runpy.run_path(str(TOOL/'portwyn-shader-cache'))
+    cache['validate_recording'](folder/'recording.foz',bound=True)
+    profile=cache['strict_recording_json'](folder/'profile.json',1024*1024)
+    receipt=cache['strict_recording_json'](folder/'complete.json')
+    if receipt.get('closed') is not True or profile.get('synthetic') is not False:raise ValueError('shader recording is not a captured enabled device')
+    return value,folder,cache
+
+def enabled():
+    try:return cached_read(INPUT/'preferences.json')[0]['download'] is True
+    except (OSError,ValueError,KeyError):return False
+
+def steam_signed_in(path,since):
+    """Only current-boot login responses, never cached account records.
+
+    Read a bounded tail locally. Only a boolean leaves the guest; log text,
+    addresses and account identifiers never enter the handoff.
+    """
+    with path.open('rb') as source:
+        source.seek(max(0,path.stat().st_size-65536));lines=source.read(65536).decode(errors='replace').splitlines()
+    result=None
+    for line in lines:
+        match=re.match(r'\[([0-9-]{10} [0-9:]{8})\]',line)
+        if not match:continue
+        try:stamp=datetime.datetime.strptime(match[1],'%Y-%m-%d %H:%M:%S').timestamp()
+        except ValueError:continue
+        if stamp<since:continue
+        if 'RecvMsgClientLogOnResponse()' in line and "'OK'" in line:result=True
+        elif 'RecvMsgClientLogOnResponse()' in line and "'" in line:result=False
+    return result
+
+def steam_signed_in_cached(path,since):
+    """steam_signed_in(), re-reading the log tail only when the log changed."""
+    key=(str(path),since,signature(path.stat()))
+    cached=_CACHE['signed']
+    if cached is not None and cached[0]==key:return cached[1]
+    result=steam_signed_in(path,since)
+    _CACHE['signed']=(key,result)
+    return result
+
+def publish(name,value):
+    """Rewrite a handoff only when it changes (or every RECHECK_SECONDS)."""
+    now=time.monotonic();published=_CACHE['published']
+    previous=published.get(name)
+    if previous is not None and previous[0]==value and now-previous[1]<RECHECK_SECONDS:return
+    write(ROOT/name,value)
+    published[name]=(value,now)
+
+def share_allowed(preferences,app):
+    """Steam only until the service delivers store-keyed (v2) packages; the
+    Mac deletes other titles' shares. Library choice, else Portwyn Settings."""
+    return (preferences.get('share_decided') is True and isinstance(app,str) and
+            re.fullmatch(r'[1-9][0-9]{0,9}',app) is not None and int(app)<=4294967295 and app!='480' and
+            preferences.get('sharing',{}).get(app,preferences.get('share_default') is True) is True)
+
+SKIPPED_SHARES=set()
+
+
+def export_recording(folder,session,app,title,build,exports,epoch):
+    marker=ROOT/'exported'/(folder.name+'.json')
+    if marker.exists():return
+    profile=read(folder/'profile.json',1024*1024);receipt=read(folder/'complete.json')
+    if profile.get('session')!=session or receipt.get('closed') is not True:return
+    engine=profile.get('application',{}).get('engine')
+    route='dxvk-kosmickrisp' if engine=='DXVK' else 'vkd3d-proton-kosmickrisp' if engine=='vkd3d' else 'venus-kosmickrisp' if engine in ('Source2','Quantic Dream Engine') else None
+    if not route or not route_matches(title,route):return
+    files=[];bodies=[]
+    for name in ('profile.json','complete.json','recording.foz'):
+        source=folder/name;info=source.lstat()
+        if not stat.S_ISREG(info.st_mode) or not 0<info.st_size<=60*1024*1024:raise ValueError('share exceeds size bound')
+        body=source.read_bytes();files.append(dict(path=name,size=len(body),sha256=hashlib.sha256(body).hexdigest()));bodies.append(body)
+    if sum(len(b) for b in bodies)>60*1024*1024:return
+    store,_,store_app=title.partition('-')
+    identity=dict(schema_version=1,steam_app_id=int(app)) if store=='steam' else dict(schema_version=2,store=store,store_app_id=store_app)
+    header=json.dumps(dict(identity,build_id=build,route=route,profile_sha256=files[0]['sha256'],files=files),sort_keys=True,separators=(',',':')).encode()
+    body=b'PWYSUPL1'+struct.pack('<I',len(header))+header+b''.join(bodies)
+    digest=hashlib.sha256(body).hexdigest();stem=epoch+'--'+digest
+    target=exports/(stem+'.upload');temporary=exports/(stem+'.partial')
+    temporary.write_bytes(body)
+    try:
+        # Consent may change while the recording is being read or written.
+        fresh=read(INPUT/'preferences.json')
+        if fresh.get('share_generation')!=epoch or not share_allowed(fresh,app):return
+        temporary.replace(target)
+        # If the policy changed across the rename, remove the now-retired artifact.
+        # The host independently refuses its generation, including during this window.
+        fresh=read(INPUT/'preferences.json')
+        if fresh.get('share_generation')!=epoch or not share_allowed(fresh,app):
+            target.unlink(missing_ok=True);return
+        write(marker,dict(schema_version=1,sha256=digest))
+    finally:temporary.unlink(missing_ok=True)
+
+
+def export_shares(current,observed):
+    """Only sessions of games that share (Library choice, else Portwyn Settings), same build.
+
+    No cache indexes, paths, logs, prefixes or Metal archives are exported.
+    The host scans every byte before upload; the curator scans them again.
+    """
+    preferences,_=cached_read(INPUT/'preferences.json')
+    epoch=preferences.get('share_generation')
+    if _CACHE.get('observing_epoch')!=epoch or 'observe_after_ns' not in _CACHE:
+        # Start fresh even on process restart. Never export launches from before a
+        # decision, even if local caches or an in-flight job survive revoke/regrant.
+        observed.clear()
+        _CACHE['observing_epoch']=epoch;_CACHE['observe_after_ns']=time.time_ns()
+    if preferences.get('share_decided') is not True or not isinstance(epoch,str) or not HEX.fullmatch(epoch):
+        observed.clear();return
+    if preferences.get('share_default') is not True and not any(share_allowed(preferences,a) for a in preferences.get('sharing',{})):
+        observed.clear();return
+    def shares(app):return share_allowed(preferences,app)
+    pending=Path.home()/'.cache'/'portwyn/shader-captures/v1'
+    for launch in list(pending.glob('capture-*'))[:128]:
+        try:
+            context,info=cached_read(launch/'launch.json')
+            app=context['app_id'];title='steam-'+app if app.isdigit() else app
+            if (shares(app) and title in title_builds(current)
+                    and info.st_mtime>=BOOT_EPOCH and info.st_mtime_ns>=_CACHE['observe_after_ns']):
+                observed.setdefault(context['session'],(app,title_builds(current)[title]))
+        except (OSError,ValueError,KeyError):continue
+    if active_game():return
+    exports=ROOT/'uploads';exports.mkdir(parents=True,exist_ok=True)
+    if len(list(exports.glob('*.upload')))>=32:return
+    for session,(app,build) in list(observed.items()):
+        title='steam-'+app if app.isdigit() else app
+        if not shares(app) or title_builds(current).get(title)!=build:continue
+        recordings=Path.home()/'.cache'/f'portwyn/shaders/v1/{title}/kosmickrisp/recordings'
+        for folder in list(recordings.glob(session+'-device-*'))[:8]:
+            try:export_recording(folder,session,app,title,build,exports,epoch)
+            except (OSError,ValueError,KeyError,TypeError,AttributeError) as error:
+                if folder.name not in SKIPPED_SHARES:
+                    SKIPPED_SHARES.add(folder.name)
+                    print(f'PORTWYN_SHADER_SHARE_SKIPPED:{folder.name}:{type(error).__name__}',flush=True)
+
+def store():
+    return Path.home()/'.cache'/'portwyn/shaders/v1'
+
+def launching():
+    """Each launch writes its route receipt before it prepares shaders; replays write none."""
+    try:return 0<=time.time()-(store()/'routes').stat().st_mtime<LAUNCH_SECONDS
+    except OSError:return False
+
+def idle_work():
+    """The Mac's shader compiler, while it allows background work: None on low
+    battery, on a hot or full Mac, or when the Mac stopped saying."""
+    try:value,_=cached_read(INPUT/'idle.json')
+    except (OSError,ValueError):return None
+    if not isinstance(value,dict) or value.get('schema_version')!=1 or type(value.get('checked')) is not int:return None
+    if not isinstance(value.get('driver'),str) or not HEX.fullmatch(value['driver']) or not isinstance(value.get('shaders'),dict):return None
+    if _CACHE.get('translators')!=value['shaders']:
+        # Recordings made from this boot on belong to these versions.
+        runpy.run_path(str(TOOL/'portwyn-shader-cache'))['note_translators'](os.environ,value['shaders'],BOOT_EPOCH)
+        _CACHE['translators']=value['shaders']
+    fresh=abs(time.time()-value['checked'])<IDLE_SECONDS
+    return value['driver'] if fresh and value.get('allowed') is True else None
+
+def prepares_shaders(title_id):
+    """The player's choice for this game, which also decides the replay before a launch."""
+    try:doc,title=saved_choices(title_id)
+    except (OSError,ValueError):return False
+    choice=doc.get('compilation_defaults',{}).get('faster_shader_preparation',False)
+    return (choice if title is None else title.get('faster_shader_preparation',choice)) is True
+
+def own_marker(title_id):
+    return store()/title_id/'kosmickrisp/prepared.json'
+
+def newer(path,other):
+    try:return path.stat().st_mtime_ns>other.stat().st_mtime_ns
+    except FileNotFoundError:return False
+
+def next_own_game(current,driver):
+    """The installed game played last with recordings this compiler hasn't prepared."""
+    installed=title_builds(current);games=[]
+    for receipt in (store()/'routes').glob('*.json'):
+        title=receipt.stem
+        if title not in installed or not (store()/title/'kosmickrisp/recordings').is_dir():continue
+        try:value,info=cached_read(receipt)
+        except (OSError,ValueError):continue
+        if value.get('lane')=='kosmickrisp':games.append((info.st_mtime,title))
+    for _,title in sorted(games,reverse=True)[:OWN_GAMES]:
+        marker=own_marker(title)
+        try:
+            # A launch's own replay leaves a note that is checked once, here. A play can leave a new recording.
+            done=cached_read(marker)[0].get('driver')==driver and not any(
+                newer(marker.with_name(name),marker) for name in ('replayed.json','recordings'))
+        except (OSError,ValueError):done=False
+        if not done and prepares_shaders(title):return title
+    return None
+
+def replay_environment():
+    threads=max(1,min(4,(os.cpu_count() or 1)//2))
+    return dict(os.environ,PORTWYN_STEAM_TOOL_ROOT=str(TOOL),PORTWYN_PREPARED_SHADER_THREADS=str(threads))
+
+def start_replay(command,environment,log):
+    return subprocess.Popen([sys.executable,'-I',*map(str,command)],env=environment,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+
+def stop_replay(process):
+    os.killpg(process.pid,signal.SIGTERM)
+    try:process.wait(timeout=10)
+    except subprocess.TimeoutExpired:os.killpg(process.pid,signal.SIGKILL);process.wait()
+
+def open_log(name):
+    path=ROOT/'logs'/(name+'.log');path.parent.mkdir(parents=True,exist_ok=True)
+    return path.open('wb')
+
+def start_package(current):
+    for path in sorted((INPUT/'jobs').glob('*.json'))[:2000]:
+        if not HEX.fullmatch(path.stem) or (ROOT/'results'/path.name).exists():continue
+        try:value,folder,cache=job(path,current)
+        except LookupError:continue
+        except (OSError,ValueError,KeyError,TypeError):
+            write(ROOT/'results'/path.name,dict(schema_version=1,status='failed'))
+            continue
+        environment=dict(replay_environment(),PORTWYN_SHADER_PRECOMPILE='off',PORTWYN_FOSSILIZE_DEVICE_PROFILE=str(folder/'profile.json'),VN_PORTWYN_PIPELINE_CREATE='sync',PORTWYN_FOSSILIZE_PREWARM='1')
+        cache['clear_device_capture'](environment)
+        log=open_log(value['package'])
+        process=start_replay([TOOL/'portwyn-steam-policy','replay',legacy(value['title_id']),cache['exact_replayer'](environment),folder/'recording.foz'],environment,log)
+        return dict(value,process=process,log=log,recording=folder/'recording.foz')
+    return None
+
+def start_own_game(current,driver):
+    title=next_own_game(current,driver)
+    if title is None:return None
+    environment=dict(replay_environment(),PORTWYN_SHADER_PRECOMPILE_BUDGET_SECONDS=str(REPLAY_SECONDS-60))
+    log=open_log('own-game')
+    process=start_replay([TOOL/'portwyn-shader-cache','prepare',legacy(title)],environment,log)
+    return dict(title_id=title,driver=driver,process=process,log=log)
+
+def still_wanted(replay,current,driver):
+    title=replay['title_id']
+    if 'driver' in replay:return replay['driver']==driver and title in title_builds(current) and prepares_shaders(title)
+    return enabled() and title_builds(current).get(title)==replay['build_id'] and route_matches(title,replay['route'])
+
+def finish(replay,verified):
+    if 'driver' in replay:write(own_marker(replay['title_id']),dict(schema_version=1,driver=replay['driver'],complete=verified))
+    else:write(ROOT/'results'/(replay['package']+'.json'),dict(schema_version=1,status='ready' if verified else 'failed'))
+
+def check_replay(replay,began,current,busy,driver):
+    """The replay while it should go on, else None. One that was stopped runs again later."""
+    process=replay['process'];status=process.poll()
+    wanted=still_wanted(replay,current,driver)
+    timed_out=time.monotonic()-began>(OWN_SECONDS if 'driver' in replay else REPLAY_SECONDS)
+    if status is None:
+        if wanted and not busy and not timed_out:return replay
+        stop_replay(process)
+    replay['log'].close()
+    if timed_out or (status is not None and wanted):
+        finish(replay,status==0 and ('driver' in replay or replay_complete(Path(replay['log'].name),replay['recording'])))
+    return None
+
+def next_interval(previous,changed,replaying):
+    """TICK_ACTIVE while a replay may need stopping, or just after a change;
+    otherwise double up to TICK_IDLE."""
+    if replaying or changed:return TICK_ACTIVE
+    return min(TICK_IDLE,previous*2)
+
+def serve():
+    replay=None;began=0
+    observed={}
+    initial_oom=oom_count()
+    interval=TICK_ACTIVE;state=None
+    while True:
+        current=None
+        try:
+            current=builds();publish('builds.json',current)
+            publish('health.json',dict(schema_version=1,out_of_memory_events=max(0,oom_count()-initial_oom)))
+            try:
+                signed=steam_signed_in_cached(Path.home()/'.local/share/Steam/logs/connection_log.txt',BOOT_EPOCH)
+                if signed is not None:publish('steam-status.json',dict(schema_version=1,signed_in=signed))
+            except OSError:pass
+            try:export_shares(current,observed)
+            except (OSError,ValueError,KeyError):pass
+            busy=active_game() or launching();driver=idle_work()
+            if replay:replay=check_replay(replay,began,current,busy,driver)
+            if not replay and not busy:
+                began=time.monotonic()
+                if enabled():replay=start_package(current)
+                if not replay and driver:replay=start_own_game(current,driver)
+        except (OSError,ValueError,KeyError,subprocess.SubprocessError) as error:
+            print('PORTWYN_PREPARED_SHADERS:operation-failed:'+type(error).__name__,file=sys.stderr,flush=True)
+        previous,state=state,(current,active_game(),enabled(),replay is not None,len(observed))
+        interval=next_interval(interval,state!=previous,replay is not None)
+        time.sleep(interval)
+
+if __name__=='__main__':serve()

@@ -1,0 +1,61 @@
+Subject: ntdll: Keep a 32-bit thread's wake-up when the emulator waits first
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0054
+Upstream: none found in Wine, Valve's Wine or FEX
+
+A 32-bit thread queues itself in the 32-bit ntdll, then sleeps. In between,
+FEX may wait for one of its own locks through the 64-bit ntdll. Both use the
+thread's one alert flag, so FEX's wait could use up the wake-up and the thread
+slept forever.
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -898,7 +898,38 @@
+ 
+     return FALSE;
+ }
++
++static NTSTATUS wait_for_alert( struct futex_entry *entry, const LARGE_INTEGER *timeout )
++{
++#ifdef _WIN64
++    LARGE_INTEGER end;
++    BOOL alerted = FALSE;
++    NTSTATUS ret;
+ 
++    /* The 32-bit ntdll shares this thread's one alert flag. The emulator can wait
++     * here after the 32-bit side has queued the thread but before it sleeps, so an
++     * alert may be for that wait. Wait for our own, then set the flag again. One
++     * alert too many is harmless. */
++    if (NtCurrentTeb()->WowTebOffset)
++    {
++        if (timeout && timeout->QuadPart < 0)
++        {
++            NtQuerySystemTime( &end );
++            end.QuadPart -= timeout->QuadPart;
++            timeout = &end;
++        }
++        while ((ret = NtWaitForAlertByThreadId( NULL, timeout )) == STATUS_ALERTED)
++        {
++            alerted = TRUE;
++            if (!ReadPointerAcquire( (void * volatile *)&entry->addr )) break;
++        }
++        if (alerted) NtAlertThreadByThreadId( ULongToHandle( entry->tid ));
++        return ret;
++    }
++#endif
++    return NtWaitForAlertByThreadId( NULL, timeout );
++}
++
+ /***********************************************************************
+  *           RtlWaitOnAddress   (NTDLL.@)
+  */
+@@ -937,7 +968,7 @@
+ 
+     spin_unlock( &queue->lock );
+ 
+-    ret = NtWaitForAlertByThreadId( NULL, timeout );
++    ret = wait_for_alert( &entry, timeout );
+ 
+     /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
+     if (ReadPointerAcquire( (void * volatile *)&entry.addr ))

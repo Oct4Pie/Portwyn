@@ -1,0 +1,12 @@
+# One macOS SDK for everything a host build compiles. Without SDKROOT, plain
+# clang takes the Command Line Tools' SDK while xcrun and xcodebuild take Xcode's.
+portwyn_macos_sdk=27.3
+if test "$(uname -s)" = Darwin && portwyn_sdk_path=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null); then
+    SDKROOT=$portwyn_sdk_path
+    export SDKROOT
+fi
+portwyn_check_macos_sdk() {
+    portwyn_sdk_found=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null) || portwyn_sdk_found=none
+    test "$portwyn_sdk_found" = "$portwyn_macos_sdk" ||
+        { echo "macOS SDK $portwyn_macos_sdk is required; Xcode has $portwyn_sdk_found" >&2; return 1; }
+}

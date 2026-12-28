@@ -1,0 +1,48 @@
+Declare PrimitiveId once in geometry shaders.
+
+Zink's generated geometry shaders have two PrimitiveId inputs. Each became an
+argument of the same name, so no OpenGL game got a pipeline.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0061.
+Upstream: no report or fix found; Mesa main still emits both.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 21645df..19d0fc1 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2519,13 +2519,17 @@ void CompilerMSL::emit_mesh_wrapper()
+ 			else
+ 				statement(", ", resource.name);
+ 		}
++		bool passed_primitive_id = false;
+ 		ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var) {
+-			if (var.storage != StorageClassInput || !is_builtin_variable(var) ||
++			if (passed_primitive_id || var.storage != StorageClassInput || !is_builtin_variable(var) ||
+ 			    !interface_variable_exists_in_entry_point(id))
+ 				return;
+ 			auto builtin = BuiltIn(get_decoration(id, DecorationBuiltIn));
+ 			if (active_input_builtins.get(builtin) && builtin == BuiltInPrimitiveId)
++			{
+ 				statement(", payload.primitiveIndex");
++				passed_primitive_id = true;
++			}
+ 		});
+ 
+ 		statement(");");
+@@ -16674,10 +16678,15 @@ void CompilerMSL::entry_point_args_builtin(string &ep_args)
+ 			if (!active_input_builtins.get(bi_type) || !interface_variable_exists_in_entry_point(var_id))
+ 				return;
+ 
++			// Zink declares PrimitiveId twice. Both names are the MSL builtin's, so one argument serves both.
++			bool declared = false;
++			for (auto &active : active_builtins)
++				declared = declared || active.second == bi_type;
++
+ 			// Remember this variable. We may need to correct its type.
+ 			active_builtins.push_back(make_pair(&var, bi_type));
+ 
+-			if (is_direct_input_builtin(bi_type))
++			if (!declared && is_direct_input_builtin(bi_type))
+ 			{
+ 				if (bi_type == BuiltInViewportIndex)
+ 					depth_clip_viewport_idx_var_name = to_expression(var_id);

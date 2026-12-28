@@ -1,0 +1,400 @@
+Subject: neptune: bound updates and maps by the resource
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0076.
+Utmapp macos-next has the same gaps.
+
+Check that an update's box and pitches fit the bytes the guest sent, and
+copy no more than the mapped subresource holds. Keep a mapped resource
+referenced, and lock the list of maps, which rings share.
+
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index 6bfc036101b2..71e593e9430b 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -724,6 +724,9 @@ npt_context_create(uint32_t ctx_id,
+       goto err_deferred_mutex;
+    list_inithead(&ctx->deferred_releases);
+ 
++   if (mtx_init(&ctx->sync_maps.mutex, mtx_plain) != thrd_success)
++      goto err_sync_maps_mutex;
++
+    ctx->object_table =
+       _mesa_hash_table_create(NULL, hash_uint64, equal_uint64);
+    if (!ctx->object_table)
+@@ -751,6 +754,8 @@ err_decoder:
+ err_encoder:
+    _mesa_hash_table_destroy(ctx->object_table, NULL);
+ err_object_table:
++   mtx_destroy(&ctx->sync_maps.mutex);
++err_sync_maps_mutex:
+    mtx_destroy(&ctx->deferred_mutex);
+ err_deferred_mutex:
+    cnd_destroy(&ctx->object_cond);
+@@ -849,6 +854,7 @@ npt_context_destroy(struct npt_context *ctx)
+       npt_log("context destroyed with %u sync map(s) still active",
+               ctx->sync_maps.count);
+    free(ctx->sync_maps.entries);
++   mtx_destroy(&ctx->sync_maps.mutex);
+ 
+    hash_table_foreach(ctx->pending_blob_table, entry) {
+       struct npt_pending_blob *pb = entry->data;
+diff --git a/src/neptune/npt_context.h b/src/neptune/npt_context.h
+index b334af70ac37..f836d9b682e6 100644
+--- a/src/neptune/npt_context.h
++++ b/src/neptune/npt_context.h
+@@ -34,9 +34,9 @@ struct npt_pending_blob {
+  * the map pool packs many resources' slots into ONE shm blob, so state
+  * cannot live on the blob — two overlapping sync maps of pool
+  * neighbours would clobber each other's mapped_data and mismatch their
+- * unmaps.  Kept in a per-context table (all map/unmap for a context
+- * run on its ring thread; no locking needed). */
++ * unmaps.  Kept in a per-context table under sync_maps.mutex. */
+ struct npt_sync_map_entry {
++   void    *resource;      /* referenced while mapped */
+    uint64_t resource_id;
+    uint32_t subresource;
+    uint32_t access_flags;  /* NPT_MAP_ACCESS_* — decides copy direction */
+@@ -129,8 +129,9 @@ struct npt_context {
+    struct hash_table *resource_table;
+ 
+    /* Active sync maps, keyed (resource_id, subresource); see
+-    * npt_sync_map_entry.  Touched only from the ring thread. */
++    * npt_sync_map_entry.  Rings share it. */
+    struct {
++      mtx_t mutex;
+       struct npt_sync_map_entry *entries;
+       uint32_t count;
+       uint32_t cap;
+diff --git a/src/neptune/npt_resource.c b/src/neptune/npt_resource.c
+index edc796f11eda..9953fdf07987 100644
+--- a/src/neptune/npt_resource.c
++++ b/src/neptune/npt_resource.c
+@@ -21,11 +21,169 @@
+ #include "neptune-protocol/npt_protocol_host_dispatch_types.h"
+ #include "neptune-protocol/npt_protocol_host_id3d12resource.h"
+ 
++/* Bytes in one row of memory; 0 for formats UpdateSubresource can't size. */
++static uint64_t
++npt_format_row_bytes(DXGI_FORMAT format, uint32_t width, uint32_t *block_height)
++{
++   const unsigned f = (unsigned)format;
++   uint32_t bytes = 0, block = 1;
++
++   if (f >= 1 && f <= 4)
++      bytes = 16;
++   else if (f >= 5 && f <= 8)
++      bytes = 12;
++   else if (f >= 9 && f <= 22)
++      bytes = 8;
++   else if ((f >= 23 && f <= 47) || f == 67 || (f >= 87 && f <= 93))
++      bytes = 4;
++   else if ((f >= 48 && f <= 59) || f == 68 || f == 69 || f == 85 || f == 86 ||
++            f == 115)
++      bytes = 2;
++   else if (f >= 60 && f <= 65)
++      bytes = 1;
++   else if ((f >= 70 && f <= 72) || (f >= 79 && f <= 81))
++      bytes = 8, block = 4;
++   else if ((f >= 73 && f <= 78) || (f >= 82 && f <= 84) || (f >= 94 && f <= 99))
++      bytes = 16, block = 4;
++
++   *block_height = block;
++   return ((uint64_t)width + block - 1) / block * bytes;
++}
++
++struct npt_d3d11_extent {
++   D3D11_RESOURCE_DIMENSION dimension;
++   DXGI_FORMAT format;
++   uint32_t width, height, depth;
++};
++
++/* False when the resource has no such subresource. */
++static bool
++npt_d3d11_subresource_extent(void *resource, uint32_t subresource,
++                             struct npt_d3d11_extent *out)
++{
++   const void *const *vtbl = (const void *const *)npt_com_vtable(resource);
++   uint32_t levels = 1, layers = 1;
++
++   memset(out, 0, sizeof(*out));
++   ((PFN_ID3D11Resource_GetType)vtbl[NPT_VTBL_ID3D11Resource_GetType])(
++      resource, &out->dimension);
++
++   switch (out->dimension) {
++   case D3D11_RESOURCE_DIMENSION_BUFFER: {
++      D3D11_BUFFER_DESC d = { 0 };
++      ((PFN_ID3D11Buffer_GetDesc)vtbl[NPT_VTBL_ID3D11Buffer_GetDesc])(resource, &d);
++      out->width = d.ByteWidth;
++      out->height = out->depth = 1;
++      return subresource == 0;
++   }
++   case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
++      D3D11_TEXTURE1D_DESC d = { 0 };
++      ((PFN_ID3D11Texture1D_GetDesc)vtbl[NPT_VTBL_ID3D11Texture1D_GetDesc])(resource, &d);
++      out->format = d.Format;
++      out->width = d.Width;
++      out->height = out->depth = 1;
++      levels = d.MipLevels;
++      layers = d.ArraySize;
++      break;
++   }
++   case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
++      D3D11_TEXTURE2D_DESC d = { 0 };
++      ((PFN_ID3D11Texture2D_GetDesc)vtbl[NPT_VTBL_ID3D11Texture2D_GetDesc])(resource, &d);
++      out->format = d.Format;
++      out->width = d.Width;
++      out->height = d.Height;
++      out->depth = 1;
++      levels = d.MipLevels;
++      layers = d.ArraySize;
++      break;
++   }
++   case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
++      D3D11_TEXTURE3D_DESC d = { 0 };
++      ((PFN_ID3D11Texture3D_GetDesc)vtbl[NPT_VTBL_ID3D11Texture3D_GetDesc])(resource, &d);
++      out->format = d.Format;
++      out->width = d.Width;
++      out->height = d.Height;
++      out->depth = d.Depth;
++      levels = d.MipLevels;
++      break;
++   }
++   default:
++      return false;
++   }
++
++   if (!levels || subresource >= (uint64_t)levels * layers)
++      return false;
++   const uint32_t mip = subresource % levels;
++   if (mip > 31)
++      return false;
++   out->width = MAX2(out->width >> mip, 1u);
++   out->height = MAX2(out->height >> mip, 1u);
++   out->depth = MAX2(out->depth >> mip, 1u);
++   return true;
++}
++
++/* Bytes D3D11 mapped for one subresource. */
++static uint64_t
++npt_d3d11_mapped_size(void *resource, uint32_t subresource,
++                      const D3D11_MAPPED_SUBRESOURCE *mapped)
++{
++   struct npt_d3d11_extent e;
++
++   if (!npt_d3d11_subresource_extent(resource, subresource, &e))
++      return 0;
++   switch (e.dimension) {
++   case D3D11_RESOURCE_DIMENSION_BUFFER:
++      return e.width;
++   case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
++      return mapped->RowPitch;
++   default:
++      return (uint64_t)mapped->DepthPitch * e.depth;
++   }
++}
++
++/* Whether UpdateSubresource stays inside byte_size bytes of payload. */
++static bool
++npt_d3d11_update_fits(void *resource, uint32_t subresource,
++                      const D3D11_BOX *box, uint32_t row_pitch,
++                      uint32_t depth_pitch, uint32_t byte_size)
++{
++   struct npt_d3d11_extent e;
++
++   if (!npt_d3d11_subresource_extent(resource, subresource, &e))
++      return false;
++   if (box) {
++      if (box->left >= box->right || box->top >= box->bottom ||
++          box->front >= box->back)
++         return false;
++      e.width = box->right - box->left;
++      e.height = box->bottom - box->top;
++      e.depth = box->back - box->front;
++   }
++   if (e.dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
++      return e.width <= byte_size;
++
++   uint32_t block;
++   const uint64_t row = npt_format_row_bytes(e.format, e.width, &block);
++   if (!row || row > byte_size)
++      return false;
++   if (e.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D)
++      return true;
++
++   const uint64_t rows = ((uint64_t)e.height + block - 1) / block;
++   const uint64_t pitch = MAX2((uint64_t)row_pitch, row);
++   /* The last row carries no padding. */
++   const uint64_t slice = (rows - 1) * pitch + row;
++   if (slice > byte_size)
++      return false;
++   return e.depth == 1 || !depth_pitch ||
++          e.depth - 1 <= (byte_size - slice) / depth_pitch;
++}
++
+ void
+ npt_resource_update(struct npt_context *ctx,
+                     uint64_t resource_id, uint32_t subresource,
+                     uint32_t row_pitch, uint32_t depth_pitch,
+-                    UNUSED uint32_t byte_size,
++                    uint32_t byte_size,
+                     bool has_box,
+                     uint32_t box_left, uint32_t box_top, uint32_t box_front,
+                     uint32_t box_right, uint32_t box_bottom, uint32_t box_back,
+@@ -86,6 +244,11 @@ npt_resource_update(struct npt_context *ctx,
+       return;
+    }
+ 
++   if (!npt_context_object_is(ctx, resource_id, NPT_OBJECT_TYPE_ID3D11RESOURCE)) {
++      npt_log("resource_update: 0x%" PRIx64 " is not a resource", resource_id);
++      return;
++   }
++
+    ID3D11Device *device = NULL;
+    PFN_ID3D11DeviceChild_GetDevice get_dev =
+       NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceChild_GetDevice,
+@@ -121,6 +284,15 @@ npt_resource_update(struct npt_context *ctx,
+       box_arg = &box;
+    }
+ 
++   if (!npt_d3d11_update_fits(resource, subresource, box_arg, row_pitch,
++                              depth_pitch, byte_size)) {
++      npt_log("resource_update: sub %u does not fit its %u-byte payload",
++              subresource, byte_size);
++      npt_com_release(imm_ctx);
++      npt_com_release(device);
++      return;
++   }
++
+    PFN_ID3D11DeviceContext_UpdateSubresource update =
+       NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_UpdateSubresource,
+                         npt_com_vtable(imm_ctx),
+@@ -333,12 +505,17 @@ npt_resource_map(struct npt_context *ctx,
+       bound = byte_size;
+    if (bound > shmem_res->size - shmem_offset)
+       bound = shmem_res->size - shmem_offset;
++   if (context_id)
++      bound = MIN2(bound, npt_d3d11_mapped_size(resource, subresource, &mapped));
++   bound = MIN2(bound, UINT32_MAX);
+    const uint32_t mapped_size = (uint32_t)bound;
++   void *stale = NULL;
+ 
+    if (access_flags & NPT_MAP_ACCESS_READ)
+       memcpy((uint8_t *)shmem_res->u.data + shmem_offset, mapped.pData,
+              mapped_size);
+ 
++   mtx_lock(&ctx->sync_maps.mutex);
+    struct npt_sync_map_entry *entry =
+       npt_sync_map_find(ctx, resource_id, subresource);
+    if (entry) {
+@@ -346,14 +523,19 @@ npt_resource_map(struct npt_context *ctx,
+        * this indicates guest state drift; replace the stale entry. */
+       npt_log("map_resource: resource 0x%" PRIx64 " sub %u already "
+               "mapped, replacing stale entry", resource_id, subresource);
++      stale = entry->resource;
+    } else {
+       entry = npt_sync_map_add(ctx);
+       if (!entry) {
++         mtx_unlock(&ctx->sync_maps.mutex);
+          npt_log("map_resource: sync map table OOM");
+          return NPT_E_OUTOFMEMORY;
+       }
+    }
++   /* Keeps mapped_data alive if the guest releases the resource first. */
++   npt_com_add_ref(resource);
+    *entry = (struct npt_sync_map_entry){
++      .resource     = resource,
+       .resource_id  = resource_id,
+       .subresource  = subresource,
+       .access_flags = access_flags,
+@@ -361,6 +543,9 @@ npt_resource_map(struct npt_context *ctx,
+       .mapped_size  = mapped_size,
+       .persistent   = !!(access_flags & NPT_MAP_ACCESS_PERSISTENT),
+    };
++   mtx_unlock(&ctx->sync_maps.mutex);
++   if (stale)
++      npt_com_release(stale);
+ 
+    *out_row_pitch = mapped.RowPitch;
+    *out_depth_pitch = mapped.DepthPitch;
+@@ -446,6 +631,7 @@ npt_resource_unmap(struct npt_context *ctx,
+          uint64_t bound = byte_size;
+          if ((uint64_t)shmem_offset + bound > shmem_res->size)
+             bound = shmem_res->size - shmem_offset;
++         bound = MIN2(bound, npt_d3d11_mapped_size(resource, subresource, &mapped));
+          memcpy(mapped.pData, slot_src, (size_t)bound);
+       }
+ 
+@@ -454,28 +640,34 @@ npt_resource_unmap(struct npt_context *ctx,
+    }
+ 
+    /* Paired with a prior MAP_RESOURCE. */
+-   struct npt_sync_map_entry *entry =
++   mtx_lock(&ctx->sync_maps.mutex);
++   struct npt_sync_map_entry *found =
+       npt_sync_map_find(ctx, resource_id, subresource);
+-   if (!entry) {
++   if (!found || found->resource != resource) {
++      mtx_unlock(&ctx->sync_maps.mutex);
+       npt_log("unmap_resource: resource 0x%" PRIx64 " sub %u not mapped",
+               resource_id, subresource);
+       return NPT_E_FAIL;
+    }
++   const struct npt_sync_map_entry map = *found;
++   if (!map.persistent)
++      npt_sync_map_remove(ctx, found);
++   mtx_unlock(&ctx->sync_maps.mutex);
+ 
+-   if (entry->persistent) {
++   if (map.persistent) {
+       npt_log("unmap_resource: resource 0x%" PRIx64 " is persistent, "
+               "ignoring unmap", resource_id);
+       return NPT_E_FAIL;
+    }
+ 
+-   if (entry->access_flags & NPT_MAP_ACCESS_WRITE) {
++   if (map.access_flags & NPT_MAP_ACCESS_WRITE) {
+       /* MIN(guest byte_size, recorded mapped_size) so we don't
+        * overrun the D3D region with stale/padded SHM bytes.  0 means
+        * "use the full mapped_size". */
+-      uint64_t bound = byte_size ? byte_size : entry->mapped_size;
+-      if (bound > entry->mapped_size)
+-         bound = entry->mapped_size;
+-      memcpy(entry->mapped_data, slot_src, (size_t)bound);
++      uint64_t bound = byte_size ? byte_size : map.mapped_size;
++      if (bound > map.mapped_size)
++         bound = map.mapped_size;
++      memcpy(map.mapped_data, slot_src, (size_t)bound);
+    }
+ 
+    if (!context_id) {
+@@ -492,11 +684,11 @@ npt_resource_unmap(struct npt_context *ctx,
+                            NPT_VTBL_ID3D12Resource_Unmap);
+       if (!unmap12) {
+          npt_log("unmap_resource: no D3D12 Unmap");
++         npt_com_release(map.resource);
+          return NPT_E_FAIL;
+       }
+       unmap12(resource, subresource, wr);
+-
+-      npt_sync_map_remove(ctx, entry);
++      npt_com_release(map.resource);
+       return NPT_S_OK;
+    }
+ 
+@@ -504,6 +696,7 @@ npt_resource_unmap(struct npt_context *ctx,
+                                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+    if (!imm_ctx) {
+       npt_log("unmap_resource: NULL immediate context");
++      npt_com_release(map.resource);
+       return NPT_E_FAIL;
+    }
+ 
+@@ -512,7 +705,6 @@ npt_resource_unmap(struct npt_context *ctx,
+                         npt_com_vtable(imm_ctx),
+                         NPT_VTBL_ID3D11DeviceContext_Unmap);
+    unmap_fn(imm_ctx, resource, subresource);
+-
+-   npt_sync_map_remove(ctx, entry);
++   npt_com_release(map.resource);
+    return NPT_S_OK;
+ }

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Heroic: Epic, GOG and Amazon games
+Exec=env -u GTK_THEME /usr/local/bin/portwyn-heroic start
+Icon=/usr/local/share/icons/hicolor/256x256/apps/heroic.png
+NoDisplay=true
+StartupWMClass=heroic

@@ -1,0 +1,58 @@
+/* Contents must fit inside the bar's 24 px exclusive zone. Colours match
+   portwyn-shell.css. */
+* {
+    border: 0;
+    border-radius: 0;
+    font-family: "Inter Variable", "Inter", sans-serif;
+    font-size: 12px;
+    font-weight: 500;
+    min-height: 0;
+    text-shadow: none;
+    box-shadow: none;
+}
+window#waybar { background: rgba(0, 0, 0, 0.88); color: #f2f2f5; }
+tooltip { background: rgba(38, 38, 38, 0.97); border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 8px; }
+tooltip label { color: #f2f2f5; font-weight: 400; padding: 2px 4px; }
+
+#custom-menu, #custom-controls, #taskbar button {
+    margin: 3px 1px;
+    padding: 0 8px;
+    border-radius: 6px;
+    background-color: transparent;
+    color: #f2f2f5;
+}
+#custom-menu:hover, #custom-controls:hover, #taskbar button:hover { background-color: rgba(255, 255, 255, 0.10); }
+#custom-menu:active, #custom-controls:active, #taskbar button:active { background-color: rgba(255, 255, 255, 0.18); }
+
+#custom-menu {
+    margin-left: 6px;
+    padding: 0 9px 0 27px;
+    background-image: -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/actions/view-app-grid-symbolic.svg"));
+    background-repeat: no-repeat;
+    background-position: 8px center;
+    background-size: 14px 14px;
+}
+#taskbar { margin-left: 4px; }
+#taskbar button { padding: 0 5px; }
+#taskbar button.active { background-color: rgba(255, 255, 255, 0.16); }
+
+#clock { color: #f2f2f5; font-weight: 700; }
+
+/* Network, sound and power in one pill, as in other Linux desktops; the
+   whole pill opens Quick Settings. */
+#custom-controls {
+    margin-right: 6px;
+    padding: 0;
+    min-width: 76px;
+    background-repeat: no-repeat;
+    background-size: 15px 15px;
+    background-position: 8px center, 31px center, 54px center;
+}
+#custom-controls.muted { background-image: -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/devices/network-wired-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/status/audio-volume-muted-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/actions/system-shutdown-symbolic.svg")); }
+#custom-controls.low { background-image: -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/devices/network-wired-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/status/audio-volume-low-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/actions/system-shutdown-symbolic.svg")); }
+#custom-controls.medium { background-image: -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/devices/network-wired-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/status/audio-volume-medium-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/actions/system-shutdown-symbolic.svg")); }
+#custom-controls.high { background-image: -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/devices/network-wired-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/status/audio-volume-high-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/actions/system-shutdown-symbolic.svg")); }
+#custom-controls.offline.muted { background-image: -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/status/network-offline-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/status/audio-volume-muted-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/actions/system-shutdown-symbolic.svg")); }
+#custom-controls.offline.low { background-image: -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/status/network-offline-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/status/audio-volume-low-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/actions/system-shutdown-symbolic.svg")); }
+#custom-controls.offline.medium { background-image: -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/status/network-offline-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/status/audio-volume-medium-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/actions/system-shutdown-symbolic.svg")); }
+#custom-controls.offline.high { background-image: -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/status/network-offline-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/status/audio-volume-high-symbolic.svg")), -gtk-recolor(url("/usr/share/icons/Adwaita/symbolic/actions/system-shutdown-symbolic.svg")); }

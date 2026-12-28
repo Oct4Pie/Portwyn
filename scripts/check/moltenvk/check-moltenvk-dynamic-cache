@@ -1,0 +1,40 @@
+#!/bin/sh
+# GPU correctness before and after a cross-process cache checkpoint.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+runtime=${PORTWYN_MOLTENVK_RUNTIME_DIR:-"$root/build/runtime/moltenvk"}
+source=${PORTWYN_MOLTENVK_SOURCE_DIR:-"$root/build/upstream/moltenvk-utm"}
+out=${1:?usage: check-moltenvk-dynamic-cache NEW_RESULT_DIRECTORY}
+mkdir -p "$out"
+test ! -e "$out/probe" || { echo 'use a new result directory' >&2; exit 2; }
+python3 - "$out/icd.json" "$runtime/libMoltenVK.dylib" <<'PY'
+import json, pathlib, sys
+pathlib.Path(sys.argv[1]).write_text(json.dumps({"file_format_version":"1.0.0",
+    "ICD":{"library_path":str(pathlib.Path(sys.argv[2]).resolve()),"api_version":"1.4.0"}}))
+PY
+glslangValidator -V "$root/tools/tests/probes/moltenvk/moltenvk_dynamic_cache.comp" -o "$out/shader.spv"
+xcrun clang -std=c11 -Wall -Wextra -Werror -arch arm64 \
+    -I"$source/External/Vulkan-Headers/include" \
+    "$root/tools/tests/probes/moltenvk/moltenvk_dynamic_cache.c" -L"$runtime" -lMoltenVK \
+    -Wl,-rpath,"$runtime" -o "$out/probe"
+test "$(lipo -archs "$out/probe")" = arm64
+probe() {
+    /usr/bin/env VK_DRIVER_FILES="$out/icd.json" DYLD_LIBRARY_PATH="$runtime" \
+        DYLD_PRINT_LIBRARIES=1 "$out/probe" "$out/shader.spv" "$@"
+}
+probe --save "$out/cache.bin" > "$out/result.log" 2> "$out/dyld.log"
+probe --checkpoint "$out/cache.bin" "$out/snapshot.bin" > "$out/checkpoint.log" 2> "$out/checkpoint-dyld.log"
+probe --load "$out/snapshot.bin" > "$out/reload.log" 2> "$out/reload-dyld.log"
+python3 - "$out" "$runtime/libMoltenVK.dylib" <<'PY'
+import pathlib, sys
+out = pathlib.Path(sys.argv[1])
+expected = str(pathlib.Path(sys.argv[2]).resolve())
+for name in ('dyld.log', 'checkpoint-dyld.log', 'reload-dyld.log'):
+    lines = [s for s in (out / name).read_text().splitlines()
+             if s.startswith('dyld[') and 'libMoltenVK.dylib' in s]
+    if not lines or not all(s.endswith(' ' + expected) for s in lines):
+        sys.exit(f'{name}: unexpected MoltenVK images {lines}')
+if (out / 'cache.bin').stat().st_size != (out / 'snapshot.bin').stat().st_size:
+    sys.exit('cache size changed during checkpoint')
+PY
+cat "$out/result.log" "$out/checkpoint.log" "$out/reload.log"

@@ -1,0 +1,265 @@
+Subject: kk: use 64-bit sizes for emulated draws
+
+Vertex count times instances times output size wrapped in 32 bits, so large
+geometry and tessellation draws got a buffer that was too small.
+
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47023 fixes part of this (open).
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0270.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -1151,7 +1151,7 @@ kk_cmd_buffer_alloc_bo(struct kk_cmd_buffer *cmd, struct kk_cmd_bo **bo_out)
+ }
+ 
+ struct kk_ptr
+-kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B, uint32_t alignment_B)
++kk_pool_alloc(struct kk_cmd_buffer *cmd, uint64_t size_B, uint32_t alignment_B)
+ {
+    struct kk_uploader *uploader = &cmd->uploader;
+ 
+@@ -1225,7 +1225,7 @@ kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B, uint32_t alignment_B)
+ }
+ 
+ struct kk_ptr
+-kk_pool_upload(struct kk_cmd_buffer *cmd, const void *data, uint32_t size,
++kk_pool_upload(struct kk_cmd_buffer *cmd, const void *data, uint64_t size,
+                uint32_t alignment)
+ {
+    struct kk_ptr T = kk_pool_alloc(cmd, size, alignment);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -542,11 +542,11 @@ kk_compile_depth_stencil_state(struct kk_device *device,
+ void kk_meta_resolve_rendering(struct kk_cmd_buffer *cmd,
+                                const VkRenderingInfo *pRenderingInfo);
+ 
+-struct kk_ptr kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size,
++struct kk_ptr kk_pool_alloc(struct kk_cmd_buffer *cmd, uint64_t size,
+                             uint32_t alignment);
+ 
+ struct kk_ptr kk_pool_upload(struct kk_cmd_buffer *cmd, const void *data,
+-                             uint32_t size, uint32_t alignment);
++                             uint64_t size, uint32_t alignment);
+ 
+ bool kk_xfb_ensure_storage(struct kk_cmd_buffer *cmd);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1564,8 +1564,8 @@ kk_upload_vertex_params(struct kk_cmd_buffer *cmd,
+ 
+    if (!indirect) {
+       uint32_t verts = data->grid.size.x, instances = data->grid.size.y;
+-      unsigned vb_size =
+-         poly_tcs_in_size(verts * instances, vs->info.vs.outputs_written);
++      uint64_t vb_size = (uint64_t)verts * instances *
++                         poly_tcs_in_size(1, vs->info.vs.outputs_written);
+ 
+       /* Allocate if there are any outputs, or use the null sink to trap
+        * reads if there aren't. Those reads are undefined but should not
+@@ -1591,6 +1591,16 @@ kk_point_depth_bias_format_supported(VkFormat format)
+           format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+ }
+ 
++/* The emulated stages count vertices, primitives and indices in 32 bits. */
++static bool
++kk_emulated_count_fits(struct kk_cmd_buffer *cmd, uint64_t a, uint64_t b)
++{
++   if (!a || b <= UINT32_MAX / a)
++      return true;
++   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   return false;
++}
++
+ static bool
+ kk_upload_polygon_point_params(struct kk_cmd_buffer *cmd,
+                                const struct kk_draw_data *draw)
+@@ -1610,6 +1620,9 @@ kk_upload_polygon_point_params(struct kk_cmd_buffer *cmd,
+       poly_geometry_params_set_draw(&params.poly, draw->prim, gsi->shape,
+                                     gsi->max_indices, draw->grid.size.x,
+                                     draw->grid.size.y);
++      if (!kk_emulated_count_fits(cmd, params.poly.input_primitives,
++                                  gsi->max_indices))
++         return false;
+    }
+    params.poly.count_buffer_stride = gsi->count_words * sizeof(uint32_t);
+ 
+@@ -1621,7 +1634,7 @@ kk_upload_polygon_point_params(struct kk_cmd_buffer *cmd,
+       params.poly.count_buffer = counts.gpu;
+    } else if (!indirect && gsi->prefix_sum && params.poly.count_buffer_stride) {
+       size_t size =
+-         params.poly.input_primitives * params.poly.count_buffer_stride;
++         (size_t)params.poly.input_primitives * params.poly.count_buffer_stride;
+       struct kk_ptr counts = kk_pool_alloc(cmd, size, 4);
+       if (unlikely(!counts.gpu))
+          return false;
+@@ -1632,7 +1645,7 @@ kk_upload_polygon_point_params(struct kk_cmd_buffer *cmd,
+    if (!indirect && gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED &&
+        params.poly.draw.index_count) {
+       struct kk_ptr indices =
+-         kk_pool_alloc(cmd, params.poly.draw.index_count * sizeof(uint32_t), 4);
++         kk_pool_alloc(cmd, (uint64_t)params.poly.draw.index_count * sizeof(uint32_t), 4);
+       if (unlikely(!indices.gpu))
+          return false;
+       params.poly.output_index_buffer = indices.gpu;
+@@ -1647,12 +1660,14 @@ kk_upload_polygon_point_params(struct kk_cmd_buffer *cmd,
+    if (!indirect) {
+       uint32_t prim_slots =
+          params.poly.grid[0] ? (1u << params.poly.primitives_log2) : 0;
++      if (!kk_emulated_count_fits(cmd, prim_slots, params.poly.grid[1]))
++         return false;
+       source_slots = prim_slots * params.poly.grid[1];
+    }
+ 
+    if (source_slots) {
+       struct kk_ptr meta = kk_pool_alloc(
+-         cmd, source_slots * sizeof(struct kk_point_polygon_backend_meta), 8);
++         cmd, (uint64_t)source_slots * sizeof(struct kk_point_polygon_backend_meta), 8);
+       if (unlikely(!meta.gpu))
+          return false;
+       memset(meta.cpu, 0,
+@@ -1766,18 +1781,18 @@ kk_upload_tess_params(struct kk_cmd_buffer *cmd, struct poly_tess_params *out,
+       unsigned in_patches = draw->grid.size.x / args.input_patch_size;
+       unsigned unrolled_patches = in_patches * draw->grid.size.y;
+ 
+-      uint32_t alloc = 0;
+-      uint32_t tcs_out_offs = alloc;
+-      alloc += unrolled_patches * args.tcs_stride_el * sizeof(uint32_t);
++      uint64_t alloc = 0;
++      uint64_t tcs_out_offs = alloc;
++      alloc += (uint64_t)unrolled_patches * args.tcs_stride_el * sizeof(uint32_t);
+ 
+-      uint32_t patch_coord_offs = alloc;
+-      alloc += unrolled_patches * sizeof(uint32_t);
++      uint64_t patch_coord_offs = alloc;
++      alloc += (uint64_t)unrolled_patches * sizeof(uint32_t);
+ 
+-      uint32_t count_offs = alloc;
+-      alloc += unrolled_patches * sizeof(uint32_t);
++      uint64_t count_offs = alloc;
++      alloc += (uint64_t)unrolled_patches * sizeof(uint32_t);
+ 
+       /* Single API draw */
+-      uint32_t draw_offs = alloc;
++      uint64_t draw_offs = alloc;
+       alloc += draw_stride_B;
+ 
+       struct kk_ptr ptr = kk_pool_alloc(cmd, alloc, 4);
+@@ -1878,9 +1893,12 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+    } else {
+       poly_geometry_params_set_draw(&params, mode, shape, max_indices,
+                                     draw->grid.size.x, draw->grid.size.y);
++      if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED &&
++          !kk_emulated_count_fits(cmd, params.input_primitives, max_indices))
++         return 0;
+ 
+-      uint32_t count_size =
+-         params.input_primitives * params.count_buffer_stride;
++      uint64_t count_size =
++         (uint64_t)params.input_primitives * params.count_buffer_stride;
+       if (gs->prefix_sum && count_size)
+          params.count_buffer = kk_pool_alloc(cmd, count_size, 4).gpu;
+ 
+@@ -1888,7 +1906,7 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+       gfx->gs.instance_count = params.draw.instance_count;
+ 
+       if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+-         uint32_t size_B = gfx->gs.index_count * sizeof(uint32_t);
++         uint64_t size_B = (uint64_t)gfx->gs.index_count * sizeof(uint32_t);
+          params.output_index_buffer = kk_pool_alloc(cmd, size_B, 4).gpu;
+          gfx->gs.index.addr = params.output_index_buffer;
+          gfx->gs.index.range = size_B;
+@@ -2402,7 +2420,7 @@ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    uint32_t out_stride = data->indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                                        : sizeof(VkDrawIndirectCommand);
+    struct kk_ptr patched =
+-      kk_pool_alloc(cmd, out_stride * data->draw_count, 4u);
++      kk_pool_alloc(cmd, (uint64_t)out_stride * data->draw_count, 4u);
+    if (unlikely(!patched.gpu))
+       return false;
+ 
+@@ -2485,7 +2503,7 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+           "stride is not aligned");
+ 
+    struct kk_ptr out_draws = kk_pool_alloc(
+-      cmd, data->draw_count * sizeof(VkDrawIndexedIndirectCommand), 4u);
++      cmd, (uint64_t)data->draw_count * sizeof(VkDrawIndexedIndirectCommand), 4u);
+    if (unlikely(!out_draws.gpu))
+       return false;
+ 
+@@ -2527,7 +2545,7 @@ kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       return false;
+ 
+    struct kk_ptr out_draws = kk_pool_alloc(
+-      cmd, data->draw_count * sizeof(VkDrawIndexedIndirectCommand), 4u);
++      cmd, (uint64_t)data->draw_count * sizeof(VkDrawIndexedIndirectCommand), 4u);
+    if (unlikely(!out_draws.gpu))
+       return false;
+ 
+@@ -2860,7 +2878,7 @@ requires_unroll_robustness(struct kk_cmd_buffer *cmd,
+    /* For direct draws, we can check now if any over-read the index buffer */
+    for (uint32_t i = 0; i < data->draw_count; i++) {
+       const VkDrawIndexedIndirectCommand *draw = &data->indexed_draws[i];
+-      if ((draw->firstIndex + draw->indexCount) * data->index_buffer_el_size_B >
++      if (((uint64_t)draw->firstIndex + draw->indexCount) * data->index_buffer_el_size_B >
+           data->index_buffer.range)
+          return true;
+    }
+@@ -3008,6 +3026,9 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
+    /* Prepare emulation data for tessellation and GS. */
+    bool tess = upload_mask & BITFIELD_BIT(MESA_SHADER_TESS_EVAL);
+    bool geom = upload_mask & BITFIELD_BIT(MESA_SHADER_GEOMETRY);
++   if ((tess || geom || polygon_point) && !kk_grid_is_indirect(draw->grid) &&
++       !kk_emulated_count_fits(cmd, draw->grid.size.x, draw->grid.size.y))
++      return false;
+    if (tess || geom || polygon_point) {
+       gfx->per_draw_data.index_size = draw->index.el_size_B;
+       gfx->per_draw_data.base_vertex_addr = upload_base_vertex(cmd, draw);
+@@ -3056,6 +3077,9 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
+          dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+       gfx->per_draw_data.rasterization_stream = dyn->rs.rasterization_stream;
+    }
++   /* Any failed allocation above left a null address behind. */
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return false;
+ 
+    struct kk_ptr shader_data_gpu =
+       kk_pool_upload(cmd, &gfx->per_draw_data, sizeof(gfx->per_draw_data), 8u);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -30,7 +30,7 @@ kk_cmd_pool_destroy_large_bos(struct kk_cmd_pool *pool)
+ }
+ 
+ VkResult
+-kk_cmd_pool_alloc_large_bo(struct kk_cmd_pool *pool, uint32_t size_B,
++kk_cmd_pool_alloc_large_bo(struct kk_cmd_pool *pool, uint64_t size_B,
+                            uint32_t alignment_B, struct kk_bo **bo_out)
+ {
+    struct kk_bo **best = NULL;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.h b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -68,7 +68,7 @@ VkResult kk_cmd_pool_alloc_bo(struct kk_cmd_pool *pool, bool big,
+ 
+ void kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos);
+ 
+-VkResult kk_cmd_pool_alloc_large_bo(struct kk_cmd_pool *pool, uint32_t size_B,
++VkResult kk_cmd_pool_alloc_large_bo(struct kk_cmd_pool *pool, uint64_t size_B,
+                                    uint32_t alignment_B, struct kk_bo **bo_out);
+ void kk_cmd_pool_free_large_bo(struct kk_cmd_pool *pool, struct kk_bo *bo);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -5044,7 +5044,7 @@ kk_msc_tess_indirect_groups(struct kk_cmd_buffer *cmd, struct kk_shader *vs, enu
+    if (!msc_emulation_layout(vs, mode, 0, 1, &layout) ||
+        !dev->msc->tess_groups_pipeline || !draws || stride % 4 || predicates > 2)
+       return 0;
+-   struct kk_ptr out = kk_pool_alloc(cmd, 12 * draws, 4);
++   struct kk_ptr out = kk_pool_alloc(cmd, UINT64_C(12) * draws, 4);
+    struct {
+       uint64_t out, in, p0, p1;
+       uint32_t stride, vertices, ops, count, overlap;

@@ -1,0 +1,58 @@
+Subject: [PATCH] kk: retry MSC after a transient worker failure
+
+Keep the current pipeline's fallback but don't persist it if compilation
+lost a worker or received an unusable response. A well-formed rejection
+still permits caching. Strict comparisons must bypass cached fallback
+shaders, including records written before this change.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0243
+Local MSC workers and deferred MSL cache. Upstream:
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/39454
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43021
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14251
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc_futures.h b/src/kosmickrisp/vulkan/kk_msc_futures.h
+--- a/src/kosmickrisp/vulkan/kk_msc_futures.h
++++ b/src/kosmickrisp/vulkan/kk_msc_futures.h
+@@ -276,15 +276,16 @@ msc_future_run(void *ptr)
+       if (result == VK_SUCCESS && !data->full_emulation) {
+          kk_pipeline_future_id = data->id;
+          uint8_t msl_key[32];
+-         const bool msl_keyed = msc_future_msl_key(data, infos, msl_key);
++         const bool msl_keyed = !kk_msc_strict() && msc_future_msl_key(data, infos, msl_key);
+          if (msl_keyed && msc_future_msl_load(data, msl_key)) {
+             for (unsigned i = 0; i < recipe->count; ++i)
+                ralloc_free(infos[i].nir);
+          } else {
++            const uint64_t failures = msc_worker_failures;
+             result = kk_compile_shaders_now(&data->dev->vk, recipe->count, infos,
+                recipe->has_state ? &recipe->state : NULL,
+                &data->dev->vk.enabled_features, &data->dev->vk.alloc, data->out);
+-            if (result == VK_SUCCESS && msl_keyed)
++            if (result == VK_SUCCESS && msl_keyed && failures == msc_worker_failures)
+                msc_future_msl_store(data, msl_key);
+          }
+          kk_pipeline_future_id = 0;
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -426,6 +426,10 @@ msc_worker_watch_run(void *data)
+    return NULL;
+ }
+ 
++/* The fallback decision and worker exchange run on the same thread.
++ * Count failures across all stages, including nested compilations. */
++static _Thread_local uint64_t msc_worker_failures;
++
+ static bool
+ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+                       const struct vk_graphics_pipeline_state *state,
+@@ -629,6 +633,8 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+ done:
+    kk_future_detach_priority();
+    if (profile) finalized = msc_worker_now();
++   if (!ok && !keep_worker)
++      msc_worker_failures++;
+    if (worker)
+       msc_worker_put(worker, !ok && !keep_worker);
+    free(response);

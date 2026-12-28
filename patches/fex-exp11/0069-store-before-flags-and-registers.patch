@@ -1,0 +1,391 @@
+Subject: Store before changing flags and registers
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0068
+Upstream: no report or fix found
+
+An instruction runs again after a store that faults. ADC, SBB, RCL and RCR to
+memory then used their own new carry, ENTER its new RBP, and FIST, FISTP and
+FISTTP to 16 bits had put the flags aside. LEAVE changed RSP before a load that
+can fault, so a handler got the wrong stack.
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index afc140f..45aebae 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -261,21 +261,26 @@ void OpDispatchBuilder::ADCOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
+     Before = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
+   }
+ 
++  const bool StoreFirst = !DestRAX && DestIsMem(Op) && !DestIsLockedMem(Op);
+   Ref Result;
+   if (!DestIsLockedMem(Op) && Op->Src[SrcIndex].IsLiteral() && Op->Src[SrcIndex].Literal() == 0 && Size >= OpSize::i32Bit) {
+-    HandleNZCV_RMW();
+     RectifyCarryInvert(true);
++    if (DestIsMem(Op)) {
++      // First the store: it can fault, and then all of this runs again.
++      StoreResultGPR(Op, _AdcZero(OpSize, Before));
++    }
++    HandleNZCV_RMW();
+     Result = _AdcZeroWithFlags(OpSize, Before);
+     SetRFLAG<FEXCore::X86State::RFLAG_AF_RAW_LOC>(Before);
+     CalculatePF(Result);
+     CFInverted = false;
+   } else {
+-    Result = CalculateFlags_ADC(Size, Before, Src);
++    Result = CalculateFlags_ADC(Size, Before, Src, StoreFirst ? Op : nullptr);
+   }
+ 
+   if (DestRAX) {
+     StoreGPRResultWithZExtSemantics(X86State::REG_RAX, Result, OpSizeFromDst(Op));
+-  } else if (!DestIsLockedMem(Op)) {
++  } else if (!DestIsMem(Op)) {
+     StoreResultGPR(Op, Result);
+   }
+ }
+@@ -302,11 +307,12 @@ void OpDispatchBuilder::SBBOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
+     Before = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
+   }
+ 
+-  Result = CalculateFlags_SBB(Size, Before, Src);
++  const bool StoreFirst = !DestRAX && DestIsMem(Op) && !DestIsLockedMem(Op);
++  Result = CalculateFlags_SBB(Size, Before, Src, StoreFirst ? Op : nullptr);
+ 
+   if (DestRAX) {
+     StoreGPRResultWithZExtSemantics(X86State::REG_RAX, Result, OpSizeFromDst(Op));
+-  } else if (!DestIsLockedMem(Op)) {
++  } else if (!DestIsMem(Op)) {
+     StoreResultGPR(Op, Result);
+   }
+ }
+@@ -487,9 +493,10 @@ void OpDispatchBuilder::LEAVEOp(OpcodeArgs) {
+   const auto GPRSize = GetGPROpSize();
+   const auto OperandSize = (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_OPERAND_SIZE) ? OpSize::i16Bit : GPRSize;
+ 
+-  // First we move RBP in to RSP and then behave effectively like a pop
+-  auto SP = _RMWHandle(LoadGPRRegister(X86State::REG_RBP));
+-  auto NewGPR = Pop(OperandSize, SP);
++  // Like moving RBP to RSP and then a pop, but RSP mustn't change before the load, which can fault.
++  auto BP = LoadGPRRegister(X86State::REG_RBP);
++  auto NewGPR = _LoadMemGPR(OperandSize, BP, OperandSize);
++  auto SP = Add(GPRSize, BP, IR::OpSizeToSize(OperandSize));
+ 
+   // Store the new stack pointer
+   StoreGPRRegister(X86State::REG_RSP, SP, GPRSize);
+@@ -2048,8 +2055,10 @@ void OpDispatchBuilder::RCROp1Bit(OpcodeArgs) {
+   auto CF = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
+   Ref Res;
+ 
+-  // Our new CF will be bit 0 of the source. Set upfront to avoid a move.
+-  SetCFDirect(Dest, 0, true);
++  // Our new CF will be bit 0 of the source. Set upfront to avoid a move, but not before a store that can fault.
++  if (!DestIsMem(Op)) {
++    SetCFDirect(Dest, 0, true);
++  }
+ 
+   uint32_t Shift = 1;
+ 
+@@ -2065,6 +2074,9 @@ void OpDispatchBuilder::RCROp1Bit(OpcodeArgs) {
+   }
+ 
+   StoreResultGPR(Op, Res);
++  if (DestIsMem(Op)) {
++    SetCFDirect(Dest, 0, true);
++  }
+ 
+   // OF is the top two MSBs XOR'd together
+   // Only when Shift == 1, it is undefined otherwise
+@@ -2080,13 +2092,18 @@ void OpDispatchBuilder::RCROp8x1Bit(OpcodeArgs) {
+   auto CF = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
+ 
+   // Our new CF will be bit (Shift - 1) of the source
+-  SetCFDirect(Dest, 0, true);
++  if (!DestIsMem(Op)) {
++    SetCFDirect(Dest, 0, true);
++  }
+ 
+   // Rotate and insert CF in the upper bit
+   Ref Res = _Bfe(OpSize::i32Bit, 7, 1, Dest);
+   Res = _Bfi(OpSize::i32Bit, 1, 7, Res, CF);
+ 
+   StoreResultGPR(Op, Res);
++  if (DestIsMem(Op)) {
++    SetCFDirect(Dest, 0, true);
++  }
+ 
+   // OF is the top two MSBs XOR'd together
+   SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(_XorShift(OpSize::i32Bit, Res, Res, ShiftType::LSR, 1), SizeBit - 2, true);
+@@ -2128,10 +2145,16 @@ void OpDispatchBuilder::RCROp(OpcodeArgs, bool UseRCX) {
+       }
+ 
+       // Our new CF will be bit (Shift - 1) of the source.
+-      SetCFDirect(Dest, Const - 1, true);
++      if (!DestIsMem(Op)) {
++        SetCFDirect(Dest, Const - 1, true);
++      }
+ 
+       // Since shift != 0 we can inject the CF
+       Res = _Orlshl(OpSize, Res, CF, Size - Const);
++      if (DestIsMem(Op)) {
++        StoreResultGPR(Op, Res);
++        SetCFDirect(Dest, Const - 1, true);
++      }
+ 
+       // OF is the top two MSBs XOR'd together
+       // Only when Shift == 1, it is undefined otherwise
+@@ -2140,7 +2163,9 @@ void OpDispatchBuilder::RCROp(OpcodeArgs, bool UseRCX) {
+         SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(Xor, Size - 2, true);
+       }
+ 
+-      StoreResultGPR(Op, Res);
++      if (!DestIsMem(Op)) {
++        StoreResultGPR(Op, Res);
++      }
+       return;
+     }
+   }
+@@ -2174,17 +2199,25 @@ void OpDispatchBuilder::RCROp(OpcodeArgs, bool UseRCX) {
+       // Our new CF will be bit (Shift - 1) of the source. this is hoisted up to
+       // avoid the need to copy the source. Again, the Lshr absorbs the masking.
+       auto NewCF = _Lshr(OpSize, Dest, Sub(OpSize, Src, 1));
+-      SetCFDirect(NewCF, 0, true);
++      if (!DestIsMem(Op)) {
++        SetCFDirect(NewCF, 0, true);
++      }
+ 
+       // Since shift != 0 we can inject the CF
+       Res = _Or(OpSize, Res, _Lshl(OpSize, CF, NegSrc));
++      if (DestIsMem(Op)) {
++        StoreResultGPR(Op, Res);
++        SetCFDirect(NewCF, 0, true);
++      }
+ 
+       // OF is the top two MSBs XOR'd together
+       // Only when Shift == 1, it is undefined otherwise
+       auto Xor = _XorShift(OpSize, Res, Res, ShiftType::LSR, 1);
+       SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(Xor, Size - 2, true);
+ 
+-      StoreResultGPR(Op, Res);
++      if (!DestIsMem(Op)) {
++        StoreResultGPR(Op, Res);
++      }
+     },
+     OpSizeFromSrc(Op) == OpSize::i32Bit ? std::make_optional(&OpDispatchBuilder::ZeroShiftResult) : std::nullopt);
+ }
+@@ -2311,6 +2344,10 @@ void OpDispatchBuilder::RCLOp1Bit(OpcodeArgs) {
+   // TODO: Use `adc Res, xzr, Dest, lsl 1` to save an instruction
+   Ref Res = _Orlshl(OpSize, CF, Dest, 1);
+ 
++  if (DestIsMem(Op)) {
++    StoreResultGPR(Op, Res);
++  }
++
+   // Our new CF will be the top bit of the source
+   SetCFDirect(Dest, Size - 1, true);
+ 
+@@ -2318,7 +2355,9 @@ void OpDispatchBuilder::RCLOp1Bit(OpcodeArgs) {
+   // Top two MSBs is CF and top bit of result
+   SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(_Xor(OpSize, Res, Dest), Size - 1, true);
+ 
+-  StoreResultGPR(Op, Res);
++  if (!DestIsMem(Op)) {
++    StoreResultGPR(Op, Res);
++  }
+ }
+ 
+ void OpDispatchBuilder::RCLOp(OpcodeArgs, bool UseRCX) {
+@@ -2357,10 +2396,16 @@ void OpDispatchBuilder::RCLOp(OpcodeArgs, bool UseRCX) {
+       }
+ 
+       // Our new CF will be bit (Shift - 1) of the source
+-      SetCFDirect(Dest, Size - Const, true);
++      if (!DestIsMem(Op)) {
++        SetCFDirect(Dest, Size - Const, true);
++      }
+ 
+       // Since Shift != 0 we can inject the CF
+       Res = _Orlshl(OpSize, Res, CF, Const - 1);
++      if (DestIsMem(Op)) {
++        StoreResultGPR(Op, Res);
++        SetCFDirect(Dest, Size - Const, true);
++      }
+ 
+       // OF is the top two MSBs XOR'd together
+       // Only when Shift == 1, it is undefined otherwise
+@@ -2369,7 +2414,9 @@ void OpDispatchBuilder::RCLOp(OpcodeArgs, bool UseRCX) {
+         SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(NewOF, Size - 1, true);
+       }
+ 
+-      StoreResultGPR(Op, Res);
++      if (!DestIsMem(Op)) {
++        StoreResultGPR(Op, Res);
++      }
+       return;
+     }
+   }
+@@ -2397,12 +2444,18 @@ void OpDispatchBuilder::RCLOp(OpcodeArgs, bool UseRCX) {
+ 
+       // Our new CF will be bit (Shift - 1) of the source
+       auto NewCF = _Lshr(OpSize, Dest, NegSrc);
+-      SetCFDirect(NewCF, 0, true);
++      if (!DestIsMem(Op)) {
++        SetCFDirect(NewCF, 0, true);
++      }
+ 
+       // Since Shift != 0 we can inject the CF. Shift absorbs the masking.
+       Ref CFShl = Sub(OpSize, Src, 1);
+       auto TmpCF = _Lshl(OpSize, CF, CFShl);
+       Res = _Or(OpSize, Res, TmpCF);
++      if (DestIsMem(Op)) {
++        StoreResultGPR(Op, Res);
++        SetCFDirect(NewCF, 0, true);
++      }
+ 
+       // OF is the top two MSBs XOR'd together
+       // Only when Shift == 1, it is undefined otherwise
+@@ -2412,7 +2465,9 @@ void OpDispatchBuilder::RCLOp(OpcodeArgs, bool UseRCX) {
+       auto NewOF = _XorShift(OpSize, Res, NewCF, ShiftType::LSL, Size - 1);
+       SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(NewOF, Size - 1, true);
+ 
+-      StoreResultGPR(Op, Res);
++      if (!DestIsMem(Op)) {
++        StoreResultGPR(Op, Res);
++      }
+     },
+     OpSizeFromSrc(Op) == OpSize::i32Bit ? std::make_optional(&OpDispatchBuilder::ZeroShiftResult) : std::nullopt);
+ }
+@@ -3097,30 +3152,28 @@ void OpDispatchBuilder::EnterOp(OpcodeArgs) {
+   const uint16_t AllocSpace = Value & 0xFFFF;
+   const uint8_t Level = (Value >> 16) & 0x1F;
+ 
+-  const auto PushValue = [&](IR::OpSize Size, Ref Src) -> Ref {
+-    auto OldSP = LoadGPRRegister(X86State::REG_RSP);
+-    auto NewSP = _Push(GPRSize, Size, Src, OldSP);
+-
+-    // Store the new stack pointer
+-    StoreGPRRegister(X86State::REG_RSP, NewSP);
+-    return NewSP;
++  // RSP and RBP mustn't change before the last store, which can fault.
++  const auto OldBP = LoadGPRRegister(X86State::REG_RBP);
++  const auto OldSP = LoadGPRRegister(X86State::REG_RSP);
++  const int64_t PushSize = IR::OpSizeToSize(OperandSize);
++  int64_t Offset = 0;
++  const auto PushValue = [&](Ref Src) {
++    Offset -= PushSize;
++    _StoreMemGPR(OperandSize, Src, OldSP, Constant(Offset), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+   };
+ 
+-  auto OldBP = LoadGPRRegister(X86State::REG_RBP);
+-  auto NewSP = PushValue(OperandSize, OldBP);
+-  auto temp_RBP = NewSP;
+-
++  PushValue(OldBP);
+   if (Level > 0) {
+     for (uint8_t i = 1; i < Level; ++i) {
+-      auto MemLoc = Sub(GPRSize, OldBP, i * IR::OpSizeToSize(OperandSize));
+-      auto Mem = _LoadMemGPR(OperandSize, MemLoc, OperandSize);
+-      NewSP = PushValue(OperandSize, Mem);
++      auto MemLoc = Sub(GPRSize, OldBP, i * PushSize);
++      PushValue(_LoadMemGPR(OperandSize, MemLoc, OperandSize));
+     }
+-    NewSP = PushValue(OperandSize, temp_RBP);
++    PushValue(Sub(GPRSize, OldSP, PushSize));
+   }
+-  NewSP = Sub(GPRSize, NewSP, AllocSpace);
+-  StoreGPRRegister(X86State::REG_RSP, NewSP);
+-  StoreGPRRegister(X86State::REG_RBP, temp_RBP);
++
++  const auto NewBP = Sub(GPRSize, OldSP, PushSize);
++  StoreGPRRegister(X86State::REG_RSP, Sub(GPRSize, OldSP, AllocSpace - Offset));
++  StoreGPRRegister(X86State::REG_RBP, NewBP);
+ }
+ 
+ void OpDispatchBuilder::SGDTOp(OpcodeArgs) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 1a227ae..a0a17d7 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -194,8 +194,9 @@ public:
+     }
+   }
+ 
+-  // What the fault handling needs to know when a store faults.
++  // The flags have to be in NZCV when a store faults.
+   void PrepareStore() {
++    CalculateDeferredFlags();
+     NoteCarryForm();
+   }
+ 
+@@ -2637,8 +2638,9 @@ private:
+   Ref IncrementByCarry(OpSize OpSize, Ref Src);
+ 
+   void CalculateOF(IR::OpSize SrcSize, Ref Res, Ref Src1, Ref Src2, bool Sub);
+-  Ref CalculateFlags_ADC(IR::OpSize SrcSize, Ref Src1, Ref Src2);
+-  Ref CalculateFlags_SBB(IR::OpSize SrcSize, Ref Src1, Ref Src2);
++  // With StoreTo the result goes to the memory of that instruction before the flags change, so that it can run again after a fault.
++  Ref CalculateFlags_ADC(IR::OpSize SrcSize, Ref Src1, Ref Src2, X86Tables::DecodedOp StoreTo = nullptr);
++  Ref CalculateFlags_SBB(IR::OpSize SrcSize, Ref Src1, Ref Src2, X86Tables::DecodedOp StoreTo = nullptr);
+   Ref CalculateFlags_SUB(IR::OpSize SrcSize, Ref Src1, Ref Src2, bool UpdateCF = true);
+   Ref CalculateFlags_ADD(IR::OpSize SrcSize, Ref Src1, Ref Src2, bool UpdateCF = true);
+   void CalculateFlags_MUL(IR::OpSize SrcSize, Ref Res, Ref High);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
+index 858e7a4..5a42084 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
+@@ -266,7 +266,7 @@ Ref OpDispatchBuilder::IncrementByCarry(OpSize OpSize, Ref Src) {
+   return _NZCVSelectIncrement(OpSize, CFInverted ? CondClass::UGE : CondClass::ULT, Src, Src);
+ }
+ 
+-Ref OpDispatchBuilder::CalculateFlags_ADC(IR::OpSize SrcSize, Ref Src1, Ref Src2) {
++Ref OpDispatchBuilder::CalculateFlags_ADC(IR::OpSize SrcSize, Ref Src1, Ref Src2, X86Tables::DecodedOp StoreTo) {
+   auto OpSize = SrcSize == OpSize::i64Bit ? OpSize::i64Bit : OpSize::i32Bit;
+   Ref Res;
+ 
+@@ -274,6 +274,9 @@ Ref OpDispatchBuilder::CalculateFlags_ADC(IR::OpSize SrcSize, Ref Src1, Ref Src2
+ 
+   if (SrcSize >= OpSize::i32Bit) {
+     RectifyCarryInvert(false);
++    if (StoreTo) {
++      StoreResultGPR(StoreTo, _Adc(OpSize, Src1, Src2));
++    }
+     HandleNZCV_RMW();
+     Res = _AdcWithFlags(OpSize, Src1, Src2);
+     CFInverted = false;
+@@ -288,6 +291,9 @@ Ref OpDispatchBuilder::CalculateFlags_ADC(IR::OpSize SrcSize, Ref Src1, Ref Src2
+     // Need to zero-extend for the comparison.
+     Res = Add(OpSize, Src1, Src2PlusCF);
+     Res = _Bfe(OpSize, IR::OpSizeAsBits(SrcSize), 0, Res);
++    if (StoreTo) {
++      StoreResultGPR(StoreTo, Res);
++    }
+ 
+     // TODO: We can fold that second Bfe in (cmp uxth).
+     auto SelectCFInv = Select01(OpSize, CondClass::UGE, Res, Src2PlusCF);
+@@ -301,7 +307,7 @@ Ref OpDispatchBuilder::CalculateFlags_ADC(IR::OpSize SrcSize, Ref Src1, Ref Src2
+   return Res;
+ }
+ 
+-Ref OpDispatchBuilder::CalculateFlags_SBB(IR::OpSize SrcSize, Ref Src1, Ref Src2) {
++Ref OpDispatchBuilder::CalculateFlags_SBB(IR::OpSize SrcSize, Ref Src1, Ref Src2, X86Tables::DecodedOp StoreTo) {
+   auto OpSize = SrcSize == OpSize::i64Bit ? OpSize::i64Bit : OpSize::i32Bit;
+ 
+   CalculateAF(Src1, Src2);
+@@ -311,6 +317,9 @@ Ref OpDispatchBuilder::CalculateFlags_SBB(IR::OpSize SrcSize, Ref Src1, Ref Src2
+     // Arm's subtraction has inverted CF from x86, so rectify the input and
+     // invert the output.
+     RectifyCarryInvert(true);
++    if (StoreTo) {
++      StoreResultGPR(StoreTo, _Sbb(OpSize, Src1, Src2));
++    }
+     HandleNZCV_RMW();
+     Res = _SbbWithFlags(OpSize, Src1, Src2);
+     CFInverted = true;
+@@ -323,6 +332,9 @@ Ref OpDispatchBuilder::CalculateFlags_SBB(IR::OpSize SrcSize, Ref Src1, Ref Src2
+ 
+     Res = Sub(OpSize, Src1, Src2PlusCF);
+     Res = _Bfe(OpSize, IR::OpSizeAsBits(SrcSize), 0, Res);
++    if (StoreTo) {
++      StoreResultGPR(StoreTo, Res);
++    }
+ 
+     auto SelectCFInv = Select01(OpSize, CondClass::UGE, Src1, Src2PlusCF);
+ 

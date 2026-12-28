@@ -1,0 +1,166 @@
+Subject: kk: bound index reads of converted geometry and tessellation
+
+The converted object stage reads indices by address, so Metal's bounds check
+doesn't apply. A draw past the bound range used whatever followed in memory.
+
+With robustBufferAccess2, pipelineRobustness or an empty index buffer:
+- a direct draw that reads too far is unrolled, and those indices are 0;
+- an indirect draw is clamped to the whole primitives inside the range, by the
+  vertex draw that already works out the mesh threadgroups. Primitives across
+  the end are dropped, where the unroll would read 0 for the missing indices.
+
+Mesa main has no converter path.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0321.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -4214,6 +4214,31 @@ kk_unroll_msc_input(struct kk_cmd_buffer *cmd, struct kk_draw_command *data, boo
+    return true;
+ }
+ 
++/* The converted object stage reads indices by address, without a bounds check. */
++static bool
++kk_msc_bounds_indices(struct kk_cmd_buffer *cmd, const struct kk_draw_command *data)
++{
++   const struct vk_features *features = &kk_cmd_buffer_device(cmd)->vk.enabled_features;
++   return data->indexed &&
++          (features->robustBufferAccess2 || features->pipelineRobustness ||
++           !data->index_buffer.addr || !data->index_buffer.range);
++}
++
++static bool
++kk_msc_reads_past_indices(struct kk_cmd_buffer *cmd, const struct kk_draw_command *data)
++{
++   if (data->indirect || !kk_msc_bounds_indices(cmd, data))
++      return false;
++   const uint64_t count = data->index_buffer.addr ?
++      data->index_buffer.range / data->index_buffer_el_size_B : 0;
++   for (uint32_t i = 0; i < data->draw_count; i++) {
++      const VkDrawIndexedIndirectCommand *draw = &data->indexed_draws[i];
++      if (draw->indexCount && (uint64_t)draw->firstIndex + draw->indexCount > count)
++         return true;
++   }
++   return false;
++}
++
+ static void
+ kk_draw_msc_tess(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
+@@ -4224,7 +4249,7 @@ kk_draw_msc_tess(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    /* The converted object stage reads 16 and 32-bit indices, and has no fans or
+     * triangle strips with adjacency. */
+    const bool byte_indices = data->indexed && data->index_buffer_el_size_B == 1;
+-   const bool unroll = byte_indices ||
++   const bool unroll = byte_indices || kk_msc_reads_past_indices(cmd, data) ||
+       (!vs->msc.tess.tessellated &&
+        ((strip && data->indexed && data->restart) || data->prim == MESA_PRIM_TRIANGLE_FAN ||
+         data->prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY));
+@@ -4245,13 +4270,18 @@ kk_draw_msc_tess(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+        !kk_prepare_heap(cmd))
+       return;
+    uint64_t groups = 0;
++   /* Clamping an indirect draw drops the primitives that read past the end. */
++   const bool clamp = data->indirect && kk_msc_bounds_indices(cmd, data);
+    if (cmd->state.gfx.need_to_start_render_pass)
+       kk_flush_gfx_state(cmd);
+    if (data->indirect) {
+       const uint32_t ops = data->predicate_op[0] | (data->predicate_count > 1 ? data->predicate_op[1] << 8 : 0);
+       groups = kk_msc_tess_indirect_groups(cmd, vs, data->prim, data->indirect_command.addr,
+                                            data->indirect_command.stride, data->draw_count,
+-                                           data->predicate_count, data->predicate_addr, ops);
++                                           data->predicate_count, data->predicate_addr, ops,
++                                           !clamp ? UINT32_MAX : !data->index_buffer.addr ? 0 :
++                                              MIN2(data->index_buffer.range / data->index_buffer_el_size_B,
++                                                   UINT32_MAX - 1));
+       if (!groups) {
+          static uint32_t reported;
+          if (p_atomic_inc_return(&reported) <= 16)
+@@ -4269,6 +4299,9 @@ kk_draw_msc_tess(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+          kk_flush_gfx_state(cmd);
+       const bool indexed = draw.index.el_size_B != 0;
+       uint64_t args = draw.grid.addr;
++      const uint64_t group = groups ? groups + (uint64_t)KK_MSC_TESS_INDIRECT_STRIDE * i : 0;
++      if (clamp)
++         args = group + KK_MSC_TESS_INDIRECT_DRAW;
+       if (!data->indirect) {
+          uint32_t values[5] = {draw.grid.size.x, draw.grid.size.y,
+             indexed ? 0 : draw.vertex_offset,
+@@ -4280,7 +4313,7 @@ kk_draw_msc_tess(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       kk_msc_bind_draw(cmd, vs, args, indexed, draw.index.el_size_B, i);
+       uint64_t index = indexed ? kk_sanitize_index_range(cmd, draw.index.gpu).addr : 0;
+       kk_msc_draw_tess(cmd, vs, data->prim, index, draw.index.el_size_B, draw.grid.size.x,
+-                       draw.grid.size.y, groups ? groups + 12ull * i : 0);
++                       draw.grid.size.y, group);
+    }
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -172,5 +172,9 @@ uint64_t kk_msc_tess_indirect_groups(struct kk_cmd_buffer *cmd, struct kk_shader
+                                      enum mesa_prim mode,
+                                      uint64_t indirect, uint32_t stride, uint32_t draws,
+                                      uint32_t predicates, const uint64_t predicate_addr[2],
+-                                     uint32_t predicate_ops);
++                                     uint32_t predicate_ops, uint32_t max_indices);
++/* Per draw, kk_msc_tess_indirect_groups() writes the mesh threadgroups and, if
++ * max_indices isn't UINT32_MAX, the draw with its index count clamped. */
++#define KK_MSC_TESS_INDIRECT_STRIDE 48u
++#define KK_MSC_TESS_INDIRECT_DRAW 16u
+ #endif
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -5364,14 +5364,19 @@ msc_init_tess_groups(const void *data)
+    const char *source =
+       "#include <metal_stdlib>\nusing namespace metal;\n"
+       "struct Args { device uint *out; const device uint *in; const device uint *p0; "
+-      "const device uint *p1; uint stride; uint vertices; uint ops; uint count; uint overlap; };\n"
++      "const device uint *p1; uint stride; uint vertices; uint ops; uint count; uint overlap; "
++      "uint indices; uint per; };\n"
+       "vertex void tess_groups(constant Args &p [[buffer(0)]], uint i [[vertex_id]]) { "
+       "const device uint *d = p.in + ulong(i) * p.stride; bool on = true; "
+       "for (uint k = 0; k < p.count; k++) { uint v = k ? *p.p1 : *p.p0; "
+       "uint op = (p.ops >> (k * 8)) & 0xffu; "
+       "on = on && (op == 0u ? v > i : op == 1u ? v == 0u : v != 0u); } "
+-      "p.out[i * 3] = on && d[0] > p.overlap ? (d[0] - p.overlap + p.vertices - 1) / p.vertices : 0u; "
+-      "p.out[i * 3 + 1] = d[1]; p.out[i * 3 + 2] = 1; }\n";
++      "device uint *o = p.out + ulong(i) * 12; uint n = d[0]; "
++      "if (p.indices != ~0u) { uint left = d[2] < p.indices ? p.indices - d[2] : 0u; "
++      "if (n > left) n = left - left % p.per; "
++      "o[4] = n; for (uint k = 1; k < 5; k++) o[4 + k] = d[k]; } "
++      "o[0] = on && n > p.overlap ? (n - p.overlap + p.vertices - 1) / p.vertices : 0u; "
++      "o[1] = d[1]; o[2] = 1; }\n";
+    mtl_library *lib = mtl_new_library(
+       dev->mtl_compiler_handle, source, kk_device_physical(dev)->info.msl_version,
+       MTL_MATH_MODE_SAFE, MTL_MATH_FLOATING_POINT_FUNCTIONS_PRECISE);
+@@ -5455,7 +5460,7 @@ uint64_t
+ kk_msc_tess_indirect_groups(struct kk_cmd_buffer *cmd, struct kk_shader *vs, enum mesa_prim mode,
+                             uint64_t indirect, uint32_t stride, uint32_t draws,
+                             uint32_t predicates, const uint64_t predicate_addr[2],
+-                            uint32_t predicate_ops)
++                            uint32_t predicate_ops, uint32_t max_indices)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    util_call_once_data(&dev->msc->tess_groups_once, msc_init_tess_groups, dev);
+@@ -5464,13 +5469,15 @@ kk_msc_tess_indirect_groups(struct kk_cmd_buffer *cmd, struct kk_shader *vs, enu
+    if (!vs || !msc_emulation_layout(vs, mode, 0, 1, &layout) ||
+        !dev->msc->tess_groups_pipeline || !draws || stride % 4 || predicates > 2)
+       return 0;
+-   struct kk_ptr out = kk_pool_alloc(cmd, UINT64_C(12) * draws, 4);
++   struct kk_ptr out = kk_pool_alloc(cmd, (uint64_t)KK_MSC_TESS_INDIRECT_STRIDE * draws, 16);
+    struct {
+       uint64_t out, in, p0, p1;
+-      uint32_t stride, vertices, ops, count, overlap;
++      uint32_t stride, vertices, ops, count, overlap, indices, per;
+    } args = {out.gpu, indirect, predicates > 0 ? predicate_addr[0] : 0,
+              predicates > 1 ? predicate_addr[1] : 0, stride / 4, layout.stride,
+-             predicate_ops, predicates, layout.overlap};
++             predicate_ops, predicates, layout.overlap, max_indices,
++             /* A strip can end at any index, a list at a whole primitive. */
++             layout.overlap && !vs->msc.tess.tessellated ? 1 : layout.info.input_points};
+    struct kk_ptr params = kk_pool_upload(cmd, &args, sizeof(args), 8);
+    if (!out.gpu || !params.gpu) return 0;
+    mtl_render_encoder *enc = cs_get_render(cmd);

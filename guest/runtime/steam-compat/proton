@@ -1,0 +1,5 @@
+#!/bin/sh
+root=$(dirname "$(readlink -f "$0")")
+runner="$root/portwyn-py"
+test -f "$runner" || runner=
+exec /usr/bin/python3 -I ${runner:+"$runner"} "$root/portwyn-steam-policy" run "$@"

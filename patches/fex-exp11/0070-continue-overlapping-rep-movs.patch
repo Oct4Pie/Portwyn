@@ -1,0 +1,119 @@
+Subject: Continue an overlapping REP MOVS after a fault
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0069
+Upstream: no report or fix found
+
+The copy started again from the beginning, which moves data twice if source and
+target overlap. Such a copy now keeps RCX, RSI and RDI up to date.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 7a55f34..9137a37 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -2150,6 +2150,7 @@ DEF_OP(MemCpy) {
+ 
+   ARMEmitter::ForwardLabel BackwardImpl {};
+   ARMEmitter::ForwardLabel Done {};
++  ARMEmitter::ForwardLabel OverlapDone {};
+ 
+   mov(TMP1, Length.X());
+   mov(TMP2, MemRegDest.X());
+@@ -2293,6 +2294,71 @@ DEF_OP(MemCpy) {
+     // Early exit if zero count.
+     (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
+ 
++    // The instruction starts again after a fault. If the areas overlap that isn't the same as going on, so keep RCX, RSI and RDI up to date.
++    ARMEmitter::ForwardLabel Separate {};
++    ARMEmitter::ForwardLabel Positive {};
++    sub(ARMEmitter::Size::i64Bit, TMP4, TMP2, TMP3);
++    (void)tbz(TMP4, 63, &Positive);
++    neg(ARMEmitter::Size::i64Bit, TMP4, TMP4);
++    (void)Bind(&Positive);
++    sub(TMP4, TMP4, TMP1, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(Size));
++    (void)tbz(TMP4, 63, &Separate);
++    {
++      const auto GuestSize = CTX->Config.Is64BitMode ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
++      const auto Advance = [&](uint32_t Bytes) {
++        for (auto Index : {X86State::REG_RDI, X86State::REG_RSI}) {
++          const auto Reg = StaticRegisters[Index];
++          if (IsBackwards) {
++            sub(GuestSize, Reg, Reg, Bytes);
++          } else {
++            add(GuestSize, Reg, Reg, Bytes);
++          }
++        }
++        const auto Counter = StaticRegisters[X86State::REG_RCX];
++        sub(GuestSize, Counter, Counter, Bytes / Size);
++      };
++
++      ARMEmitter::ForwardLabel Single {};
++      ARMEmitter::BackwardLabel SingleLoop {};
++      if (!IsAtomic) {
++        ARMEmitter::ForwardLabel BlocksDone {};
++        ARMEmitter::BackwardLabel Blocks {};
++        add(TMP4, TMP4, TMP1, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(Size));
++        sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, 32);
++        (void)tbnz(TMP4, 63, &Single);
++        if (IsBackwards) {
++          sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32 - Size);
++          sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 32 - Size);
++        }
++        sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
++        (void)tbnz(TMP1, 63, &BlocksDone);
++        (void)Bind(&Blocks);
++        MemCpy(32, 32 * Direction);
++        Advance(32);
++        sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
++        (void)tbz(TMP1, 63, &Blocks);
++        (void)Bind(&BlocksDone);
++        add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
++        if (IsBackwards) {
++          add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32 - Size);
++          add(ARMEmitter::Size::i64Bit, TMP3, TMP3, 32 - Size);
++        }
++        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &OverlapDone);
++      }
++      (void)Bind(&Single);
++      (void)Bind(&SingleLoop);
++      if (IsAtomic) {
++        MemCpyTSO(Size, SizeDirection);
++      } else {
++        MemCpy(Size, SizeDirection);
++      }
++      Advance(Size);
++      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
++      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &SingleLoop);
++      (void)b(&OverlapDone);
++    }
++    (void)Bind(&Separate);
++
+     if (!IsAtomic) {
+       if (CTX->HostFeatures.SupportsMOPS) {
+         // In the event we have an overlap (gross), we need to fall back
+@@ -2412,18 +2478,23 @@ DEF_OP(MemCpy) {
+   if (DirectionIsInline) {
+     LOGMAN_THROW_A_FMT(DirectionConstant == 1 || DirectionConstant == -1, "unexpected direction");
+     EmitMemcpy(DirectionConstant);
++    (void)b(&Done);
+   } else {
+     // Emit forward direction memcpy then backward direction memcpy.
+     for (int32_t Direction : {1, -1}) {
+       EmitMemcpy(Direction);
++      (void)b(&Done);
+       if (Direction == 1) {
+-        (void)b(&Done);
+         (void)Bind(&BackwardImpl);
+       }
+     }
+-    (void)Bind(&Done);
+-    // Destination already set to the final pointer.
+   }
++
++  (void)Bind(&OverlapDone);
++  mov(Dst0.X(), TMP2);
++  mov(Dst1.X(), TMP3);
++  // Destination already set to the final pointer.
++  (void)Bind(&Done);
+ }
+ 
+ DEF_OP(CacheLineClear) {

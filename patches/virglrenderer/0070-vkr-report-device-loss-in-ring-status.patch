@@ -1,0 +1,170 @@
+Subject: vkr: report a lost device in the ring status word
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0069.
+Upstream has no such status, so nothing to adopt.
+
+A guest that defers pipeline errors had to ask after every submit and wait,
+and the answer waits for the whole ring. Set a private bit in the ring's
+shared status word when a device is lost, before the ring head or the fence
+moves. Another bit tells the guest that this renderer reports losses.
+Mesa patch 0040 reads them. An older guest ignores both.
+
+Destroying a context also freed its rings while queue threads could still
+use them. Take the ring lock.
+
+diff --git a/src/venus/vkr_command_buffer.c b/src/venus/vkr_command_buffer.c
+index bee045eb6666..ae8fd89e8f85 100644
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -163,6 +163,7 @@ vkr_dispatch_vkEndCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
+    if ((args->ret == VK_ERROR_DEVICE_LOST || failed_async) &&
+        !atomic_exchange(&cmd->device->pipeline_failed, true)) {
+       struct vkr_context *ctx = dispatch->data;
++      vkr_context_report_device_lost(ctx);
+       char line[256];
+       int size = snprintf(line, sizeof(line),
+          "PORTWYN_GRAPHICS_CONTEXT_LOST:{\"context\":%u,\"message\":\"Graphics preparation failed. Try reopening the game.\"}\n",
+@@ -189,7 +190,8 @@ vkr_dispatch_vkCmdBindPipeline(struct vn_dispatch_context *dispatch,
+               ctx->ctx_id);
+       /* Keep the stream decodable. Never execute later draws with a stale
+        * pipeline. End/submit/fence polling report logical-device loss. */
+-      atomic_store(&cmd->device->pipeline_failed, true);
++      if (!atomic_exchange(&cmd->device->pipeline_failed, true))
++         vkr_context_report_device_lost(ctx);
+       return;
+    }
+ 
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 1ae0c139fe46..54462298fd17 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -434,6 +434,15 @@ vkr_context_import_resource(struct vkr_context *ctx,
+    return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
+ }
+ 
++void
++vkr_context_report_device_lost(struct vkr_context *ctx)
++{
++   mtx_lock(&ctx->ring_mutex);
++   list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head)
++      vkr_ring_set_status_bits(ring, VKR_RING_STATUS_PORTWYN_DEVICE_LOST);
++   mtx_unlock(&ctx->ring_mutex);
++}
++
+ void
+ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
+ {
+@@ -664,10 +673,12 @@ vkr_context_destroy(struct vkr_context *ctx)
+     * cannot get blocked by the vkDeviceWaitIdle upon device destruction.
+     */
+    list_for_each_entry_safe (struct vkr_ring, ring, &ctx->rings, head) {
++      /* A ring or queue thread may be reporting a lost device. */
+       vkr_ring_stop(ring);
++      mtx_lock(&ctx->ring_mutex);
+       vkr_ring_destroy(ring);
++      mtx_unlock(&ctx->ring_mutex);
+    }
+-   mtx_destroy(&ctx->ring_mutex);
+ 
+    vkr_context_wait_ring_fini(ctx);
+ 
+@@ -680,6 +691,7 @@ vkr_context_destroy(struct vkr_context *ctx)
+ 
+       vkr_instance_destroy(ctx, ctx->instance, false);
+    }
++   mtx_destroy(&ctx->ring_mutex);
+ 
+    _mesa_hash_table_destroy(ctx->resource_table, vkr_context_free_resource);
+    mtx_destroy(&ctx->resource_mutex);
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 239d1950edd8..0ac8747bdf13 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -268,6 +268,10 @@ vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
+ void
+ vkr_context_on_ring_fatal(struct vkr_context *ctx);
+ 
++/* Tell the guest to ask which device is lost. Call with no queue lock held. */
++void
++vkr_context_report_device_lost(struct vkr_context *ctx);
++
+ bool
+ vkr_context_wait_ring_seqno(struct vkr_context *ctx,
+                             struct vkr_ring *ring,
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index 6ed5ae4651d3..bd90827c7847 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -118,6 +118,7 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
+ 
+    if (result == VK_ERROR_DEVICE_LOST) {
+       sync->device_lost = true;
++      vkr_context_report_device_lost(queue->context);
+       vkr_log("sync submit hit device lost for fence_id %" PRIu64, fence_id);
+    } else if (result != VK_SUCCESS) {
+       vkr_device_free_queue_sync(dev, sync);
+@@ -223,6 +224,9 @@ vkr_queue_thread(void *arg)
+          result = vkr_diagnostic_device_lost(ctx, dev, "poll") ? VK_ERROR_DEVICE_LOST
+                   : vk->WaitForFences(dev->base.handle.device, 1, &sync->fence, true,
+                                     ns_per_sec * 3);
++         /* Before the fence retires, so a guest waiting on it sees the bit. */
++         if (result == VK_ERROR_DEVICE_LOST)
++            vkr_context_report_device_lost(ctx);
+       }
+ 
+       mtx_lock(&queue->sync_thread.mutex);
+@@ -447,6 +451,8 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+    lft_emit(LFT_DISPATCH_END,0,0,dec->portwyn_ring_id,dec->portwyn_ring_pos,
+       queue->base.id,args->ret,queue->context->ctx_id);
+    mtx_unlock(&queue->vk_mutex);
++   if (args->ret == VK_ERROR_DEVICE_LOST)
++      vkr_context_report_device_lost(queue->context);
+ }
+ 
+ static void
+@@ -468,6 +474,8 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
+          ? VK_ERROR_DEVICE_LOST
+          : vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence);
+    mtx_unlock(&queue->vk_mutex);
++   if (args->ret == VK_ERROR_DEVICE_LOST)
++      vkr_context_report_device_lost(queue->context);
+ }
+ 
+ static void
+@@ -504,6 +512,8 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+    lft_emit(LFT_DISPATCH_END,0,0,dec->portwyn_ring_id,dec->portwyn_ring_pos,
+       queue->base.id,args->ret,queue->context->ctx_id);
+    mtx_unlock(&queue->vk_mutex);
++   if (args->ret == VK_ERROR_DEVICE_LOST)
++      vkr_context_report_device_lost(queue->context);
+ }
+ 
+ static void
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index 395ff162de8d..574dc5b0f64b 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -64,6 +64,7 @@ vkr_ring_init_control(struct vkr_ring *ring, const struct vkr_ring_layout *layou
+    /* we will manage head and status, and we expect them to be 0 initially */
+    if (*ctrl->head || *ctrl->status)
+       return false;
++   vkr_ring_set_status_bits(ring, VKR_RING_STATUS_PORTWYN_REPORTS_LOSS);
+ 
+    return true;
+ }
+diff --git a/src/venus/vkr_ring.h b/src/venus/vkr_ring.h
+index cd70c1499fb0..f44176d42f0e 100644
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -136,6 +136,11 @@ vkr_ring_load_head(const struct vkr_ring *ring)
+    return atomic_load_explicit(ring->control.head, memory_order_acquire);
+ }
+ 
++/* Portwyn bits in the ring status word; keep in step with vn_ring.h. The
++ * first is set for every ring, so the guest knows the second is used. */
++#define VKR_RING_STATUS_PORTWYN_REPORTS_LOSS (1u << 30)
++#define VKR_RING_STATUS_PORTWYN_DEVICE_LOST (1u << 31)
++
+ static inline void
+ vkr_ring_set_status_bits(struct vkr_ring *ring, uint32_t mask)
+ {

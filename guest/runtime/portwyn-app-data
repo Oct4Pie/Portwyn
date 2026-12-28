@@ -1,0 +1,296 @@
+#!/usr/bin/python3 -I
+"""Size and delete the Windows folder of one program.
+
+    portwyn-app-data measure   {"folders": [path, ...]} on stdin
+    portwyn-app-data delete    {"folder": path, "used": time from measure} on stdin
+    portwyn-app-data finish    empty what an interrupted delete left
+
+Only a real folder directly inside ~/.local/share/portwyn/proton-prefixes is
+accepted: Steam and Heroic keep theirs elsewhere. A folder is moved aside in one
+step before anything in it is deleted, so a stop halfway never leaves a program
+with half its files; the next desktop start finishes. Links are never followed.
+"""
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import time
+
+DATA = ('.local', 'share', 'portwyn')
+PREFIXES, ASIDE = 'proton-prefixes', 'deleting'
+FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+OWNERS = (b'WINEPREFIX=', b'STEAM_COMPAT_DATA_PATH=')
+
+
+class Refused(Exception):
+    pass
+
+
+def open_data(home):
+    """~/.local/share/portwyn, reached without following a link."""
+    current = os.open(home, FOLDER)
+    for name in DATA:
+        try:
+            below = os.open(name, FOLDER, dir_fd=current)
+        finally:
+            os.close(current)
+        current = below
+    return current
+
+
+def folder_name(home, path):
+    """The name of a program's folder; anything else is refused."""
+    parent, name = os.path.split(path)
+    if parent != str(Path(home).joinpath(*DATA, PREFIXES)) or name in ('', '.', '..') or '\0' in name:
+        raise Refused('not a program folder')
+    return name
+
+
+def open_program(home, prefixes, path):
+    try:
+        folder = os.open(folder_name(home, path), FOLDER, dir_fd=prefixes)
+    except (NotADirectoryError, OSError) as error:
+        raise Refused(f'not a folder: {error.strerror}') from error
+    try:
+        if os.fstat(folder).st_uid != os.getuid():
+            raise Refused('owned by someone else')
+        if not stat.S_ISDIR(os.stat('pfx', dir_fd=folder, follow_symlinks=False).st_mode):
+            raise Refused('no Windows files')
+    except (OSError, Refused) as error:
+        os.close(folder)
+        raise error if isinstance(error, Refused) else Refused('no Windows files') from error
+    return folder
+
+
+def folder_bytes(folder, counted):
+    total = 0
+    for name in os.listdir(folder):
+        try:
+            entry = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            if stat.S_ISDIR(entry.st_mode):
+                below = os.open(name, FOLDER, dir_fd=folder)
+                try:
+                    total += folder_bytes(below, counted)
+                finally:
+                    os.close(below)
+            elif entry.st_nlink > 1:
+                if (entry.st_dev, entry.st_ino) in counted:
+                    continue
+                counted.add((entry.st_dev, entry.st_ino))
+            total += entry.st_blocks * 512
+        except OSError:
+            continue  # Changed or closed to us; the size is for display.
+    return total
+
+
+def measure(home, paths):
+    result = {}
+    try:
+        data = open_data(home)
+        try:
+            prefixes = os.open(PREFIXES, FOLDER, dir_fd=data)
+        finally:
+            os.close(data)
+    except OSError:
+        return result
+    try:
+        for path in paths:
+            try:
+                folder = open_program(home, prefixes, path)
+            except Refused:
+                continue
+            try:
+                result[path] = dict(bytes=folder_bytes(folder, set()), used=last_used(folder))
+            finally:
+                os.close(folder)
+    finally:
+        os.close(prefixes)
+    return result
+
+
+def in_use(paths, proc=Path('/proc')):
+    """Whether a process of this user was started for, or has open, a folder."""
+    names = [os.fsencode(path) for path in paths]
+
+    def inside(value):
+        return any(value == name or value.startswith(name + b'/') for name in names)
+
+    for process in proc.iterdir():
+        if not process.name.isdecimal() or int(process.name) == os.getpid():
+            continue
+        try:
+            if process.stat().st_uid != os.getuid():
+                continue
+            for variable in (process/'environ').read_bytes().split(b'\0'):
+                if variable.startswith(OWNERS):
+                    value = variable.partition(b'=')[2]
+                    if inside(os.path.normpath(value)) or inside(os.path.realpath(value)):
+                        return True
+        except OSError:
+            pass
+        for link in [process/'cwd', process/'exe']:
+            try:
+                if inside(os.fsencode(os.readlink(link))):
+                    return True
+            except OSError:
+                pass
+        try:
+            files = os.listdir(process/'fd')
+        except OSError:
+            continue
+        for number in files:
+            try:
+                if inside(os.fsencode(os.readlink(process/'fd'/number))):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def launch_lock(folder):
+    """The lock every launch in this folder shares; None while one holds it."""
+    lock = os.open('portwyn-dependencies.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                   0o644, dir_fd=folder)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock)
+        return None
+    return lock
+
+
+def delete_tree(parent, name):
+    entry = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if not stat.S_ISDIR(entry.st_mode):
+        os.unlink(name, dir_fd=parent)
+        return
+    folder = os.open(name, FOLDER, dir_fd=parent)
+    try:
+        if entry.st_mode & 0o700 != 0o700:
+            os.fchmod(folder, 0o700)
+        for below in os.listdir(folder):
+            delete_tree(folder, below)
+    finally:
+        os.close(folder)
+    os.rmdir(name, dir_fd=parent)
+
+
+def open_aside(data):
+    try:
+        os.mkdir(ASIDE, 0o700, dir_fd=data)
+    except FileExistsError:
+        pass
+    aside = os.open(ASIDE, FOLDER, dir_fd=data)
+    fcntl.flock(aside, fcntl.LOCK_EX)
+    return aside
+
+
+def empty(aside):
+    complete = True
+    for name in os.listdir(aside):
+        try:
+            delete_tree(aside, name)
+        except (OSError, RecursionError) as error:
+            print(f'PORTWYN_APP_DATA_LEFT:{type(error).__name__}', file=sys.stderr)
+            complete = False
+    return complete
+
+
+def finish(home):
+    try:
+        data = open_data(home)
+    except OSError:
+        return True
+    try:
+        if ASIDE not in os.listdir(data):
+            return True
+        aside = open_aside(data)
+        try:
+            return empty(aside)
+        finally:
+            os.close(aside)
+    finally:
+        os.close(data)
+
+
+def forget_programs(home, path):
+    """Library records of programs that were in the folder."""
+    apps = Path(home).joinpath(*DATA, 'apps')
+    for record in [*apps.glob('observed/exe-*.json'), *apps.glob('added/exe-*.json')]:
+        try:
+            if record.is_symlink() or record.stat().st_size > 16384:
+                continue
+            program = json.loads(record.read_bytes()).get('program')
+            if isinstance(program, str) and program.startswith(path + '/'):
+                record.unlink()
+        except (OSError, ValueError, AttributeError):
+            continue
+
+
+def last_used(folder):
+    """Wine replaces its registry files in pfx at the end of a run."""
+    return max(int(os.stat('pfx', dir_fd=folder, follow_symlinks=False).st_mtime), 0)
+
+
+def delete(home, path, used, proc=Path('/proc')):
+    """deleted, partly, busy, changed or refused."""
+    try:
+        name = folder_name(home, path)
+        data = open_data(home)
+    except (Refused, OSError):
+        return 'refused'
+    prefixes = aside = lock = None
+    try:
+        prefixes = os.open(PREFIXES, FOLDER, dir_fd=data)
+        folder = open_program(home, prefixes, path)
+        try:
+            lock = launch_lock(folder)
+            if lock is None or in_use([path], proc):
+                return 'busy'
+            if last_used(folder) != used:
+                return 'changed'
+        finally:
+            os.close(folder)
+        aside = open_aside(data)
+        moved = f'{time.time_ns()}'
+        os.rename(name, moved, src_dir_fd=prefixes, dst_dir_fd=aside)
+        # A program that started since the check gets its folder back.
+        aside_path = str(Path(home).joinpath(*DATA, ASIDE, moved))
+        if in_use([path, aside_path], proc):
+            try:
+                os.rename(moved, name, src_dir_fd=aside, dst_dir_fd=prefixes)
+            except OSError:
+                pass  # It made a new one. The next start deletes the old one.
+            return 'busy'
+        os.fsync(prefixes)
+        forget_programs(home, path)
+        return 'deleted' if empty(aside) else 'partly'
+    except (Refused, OSError) as error:
+        print(f'PORTWYN_APP_DATA_REFUSED:{error}', file=sys.stderr)
+        return 'refused'
+    finally:
+        for folder in (prefixes, aside, data, lock):
+            if folder is not None:
+                os.close(folder)
+
+
+def main(argv):
+    home = os.path.realpath(Path.home())
+    if argv == ['finish']:
+        return 0 if finish(home) else 1
+    if argv not in (['measure'], ['delete']):
+        print('Use the Library to delete an app’s Windows files.', file=sys.stderr)
+        return 2
+    request = json.loads(sys.stdin.buffer.read(1 << 20))
+    if argv == ['measure']:
+        os.nice(10)
+        print(json.dumps(measure(home, request['folders'])))
+    else:
+        print(json.dumps(dict(status=delete(home, request['folder'], request['used']))))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))

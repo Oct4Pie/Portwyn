@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Build the real proxy and server socket code with their Meson compile flags."""
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+build = Path(os.environ.get("PORTWYN_VENUS_HOST_SOURCE_DIR", root / "build/upstream/virglrenderer")) / "build-portwyn"
+entries = json.loads((build / "compile_commands.json").read_text())
+
+
+def flags_for(suffix):
+    entry = next(e for e in entries if e["file"].endswith(suffix))
+    args = shlex.split(entry["command"])
+    flags = []
+    i = 1
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-o", "-c", "-MQ", "-MF"):
+            i += 2
+            continue
+        if arg not in ("-MD", "-DNDEBUG"):
+            flags.append(arg)
+        i += 1
+    return entry, args[0], flags
+
+
+with tempfile.TemporaryDirectory(prefix="portwyn-proxy-test-") as tmp:
+    # Liveness, then malformed stream records (0040) against the proxy and
+    # server receive paths, each with its own target's compile flags.
+    for suffix, fixture, extra in (
+        ("/proxy_socket.c", "proxy_socket_liveness.c", []),
+        ("/proxy_socket.c", "virgl_socket_framing.c", ["-DFRAMING_TARGET_PROXY"]),
+        ("/render_socket.c", "virgl_socket_framing.c", ["-DFRAMING_TARGET_SERVER"]),
+    ):
+        entry, compiler, flags = flags_for(suffix)
+        binary = str(Path(tmp) / (Path(fixture).stem + suffix.replace("/", "-")))
+        subprocess.run([compiler, *flags, *extra, entry["file"],
+                        str(root / "tools/tests/probes/transport" / fixture),
+                        "-o", binary], cwd=entry["directory"], check=True)
+        subprocess.run([binary], check=True, timeout=20)
+
+    # A fence that cannot be submitted, against the built renderer.
+    entry, compiler, flags = flags_for("/proxy_context.c")
+    commands = subprocess.run(["ninja", "-C", str(build), "-t", "commands",
+                               "src/libvirglrenderer.1.dylib"],
+                              check=True, capture_output=True, text=True).stdout
+    link = shlex.split(next(line for line in reversed(commands.splitlines())
+                            if " -shared " in line))
+    inputs = [arg for arg in link[1:] if arg.endswith((".o", ".a", ".dylib"))
+              and not arg.startswith("-") and "libvirglrenderer.1.dylib" not in Path(arg).name]
+    rpaths = [arg for arg in link if arg.startswith("-Wl,-rpath,")]
+    binary = str(Path(tmp) / "venus_device_lost")
+    subprocess.run([compiler, *flags, "-UNDEBUG",
+                    str(root / "tools/tests/probes/transport/venus_device_lost.c"),
+                    *inputs, "-framework", "Metal", "-framework", "Foundation", "-lm",
+                    *rpaths, "-o", binary], cwd=entry["directory"], check=True)
+    subprocess.run([binary], check=True, timeout=20)

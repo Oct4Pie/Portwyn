@@ -1,0 +1,60 @@
+Build DXVK 3.1.1 natively on macOS for check-moltenvk-routes.
+
+Local to the check; the shipped DXVK is a Windows build.
+
+--- a/src/util/util_bit.h
++++ b/src/util/util_bit.h
+@@ -109,2 +109,5 @@
+ 
++  #ifdef __APPLE__
++  inline uint32_t tzcnt(unsigned long n) { return n ? __builtin_ctzl(n) : 64; }
++  #endif
+   inline uint32_t tzcnt(uint64_t n) {
+--- a/src/util/util_math.h
++++ b/src/util/util_math.h
+@@ -3,2 +3,3 @@
+ #include <cmath>
++#include <cstddef>
+ 
+--- a/src/util/util_win32_compat.h
++++ b/src/util/util_win32_compat.h
+@@ -2,3 +2,3 @@
+ 
+-#if defined(__unix__)
++#if defined(__unix__) || defined(__APPLE__)
+ 
+--- a/src/d3d10/meson.build
++++ b/src/d3d10/meson.build
+@@ -12,3 +12,3 @@
+ else
+-  d3d10_core_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'd3d10core.sym') ]
++  d3d10_core_ld_args      += []
+   d3d10_core_link_depends += files('d3d10core.sym')
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -76,3 +76,3 @@
+ else
+-  d3d11_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'd3d11.sym') ]
++  d3d11_ld_args      += []
+   d3d11_link_depends += files('d3d11.sym')
+--- a/src/d3d8/meson.build
++++ b/src/d3d8/meson.build
+@@ -21,3 +21,3 @@
+   lib_d3d9 = d3d9_dep
+-  d3d8_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'd3d8.sym') ]
++  d3d8_ld_args      += []
+   d3d8_link_depends += files('d3d8.sym')
+--- a/src/d3d9/meson.build
++++ b/src/d3d9/meson.build
+@@ -58,3 +58,3 @@
+ if platform != 'windows'
+-  d3d9_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'd3d9.sym') ]
++  d3d9_ld_args      += []
+   d3d9_link_depends += files('d3d9.sym')
+--- a/src/dxgi/meson.build
++++ b/src/dxgi/meson.build
+@@ -22,3 +22,3 @@
+ else
+-  dxgi_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'dxgi.sym') ]
++  dxgi_ld_args      += []
+   dxgi_link_depends += files('dxgi.sym')

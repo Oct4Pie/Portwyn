@@ -1,0 +1,213 @@
+/* Guest shell panels (Quick Settings, Apps, dialogs). The bar and dock
+   carry the same values in labwc-waybar.css and portwyn-dock.config. */
+@define-color panel #262626;
+@define-color tile rgba(255, 255, 255, 0.06);
+@define-color tile_hover rgba(255, 255, 255, 0.10);
+@define-color hairline rgba(255, 255, 255, 0.10);
+@define-color text #f2f2f5;
+@define-color secondary rgba(235, 235, 245, 0.60);
+@define-color accent #0a84ff;
+@define-color hover rgba(255, 255, 255, 0.08);
+@define-color pressed rgba(255, 255, 255, 0.16);
+@define-color destructive #ff453a;
+
+.portwyn-overlay { background: transparent; }
+/* Full-screen Apps gallery: dimmed desktop, no panel chrome. */
+.portwyn-overlay.launcher { background: rgba(8, 8, 12, 0.94); }
+.portwyn-panel.launcher { background: transparent; border: none; box-shadow: none; }
+.portwyn-panel.launcher flowboxchild { padding: 14px 6px 10px; border-radius: 16px; }
+.portwyn-panel.launcher flowboxchild label { font-size: 13px; }
+.portwyn-panel.launcher entry.search { background: rgba(255, 255, 255, 0.12); border-radius: 100px; padding: 8px 16px; }
+.portwyn-panel, .portwyn-dialog {
+    background: @panel;
+    color: @text;
+    border: 1px solid @hairline;
+    border-radius: 14px;
+}
+.portwyn-panel *, .portwyn-dialog * {
+    font-family: "Inter Variable", "Inter", sans-serif;
+    font-size: 13px;
+    font-weight: 400;
+    color: @text;
+    -gtk-icon-style: symbolic;
+    text-shadow: none;
+}
+.portwyn-panel .title, .portwyn-dialog .title { font-weight: 600; }
+.portwyn-panel .heading { font-size: 12px; font-weight: 600; color: @secondary; }
+.portwyn-panel .secondary, .portwyn-dialog .secondary { color: @secondary; }
+.portwyn-panel .caption { font-size: 12px; color: @secondary; }
+.portwyn-panel .value { font-size: 12px; color: @secondary; font-feature-settings: "tnum"; }
+.portwyn-panel image.gallery-art { -gtk-icon-style: regular; }
+.portwyn-panel separator { background: @hairline; min-height: 1px; }
+
+/* Control Center style modules */
+.portwyn-panel .module { background: @tile; border-radius: 10px; padding: 10px 12px; }
+.portwyn-panel button.module-button { padding: 0; border: none; border-radius: 10px; background: none; box-shadow: none; }
+.portwyn-panel button.module-button:hover .module { background: @tile_hover; }
+.portwyn-panel .chip {
+    background: rgba(255, 255, 255, 0.12);
+    border-radius: 100px;
+    min-width: 28px;
+    min-height: 28px;
+}
+.portwyn-panel .chip.on { background: @accent; }
+.portwyn-panel .chip image { color: #ffffff; }
+
+.portwyn-panel button, .portwyn-dialog button, .portwyn-panel entry, .portwyn-panel flowboxchild {
+    border: 0;
+    border-radius: 8px;
+    box-shadow: none;
+    outline: none;
+    background: none;
+}
+.portwyn-panel button, .portwyn-dialog button { padding: 5px 10px; }
+.portwyn-panel button.icon { min-width: 28px; min-height: 28px; padding: 0; border-radius: 100px; }
+.portwyn-panel button:hover, .portwyn-dialog button:hover { background: @hover; }
+.portwyn-panel button:active, .portwyn-dialog button:active,
+.portwyn-panel button:checked { background: @pressed; }
+.portwyn-panel button:focus, .portwyn-dialog button:focus { box-shadow: inset 0 0 0 2px alpha(@accent, 0.8); }
+.portwyn-panel button:disabled, .portwyn-panel scale:disabled { opacity: 0.45; }
+.portwyn-panel .destructive-action, .portwyn-dialog .destructive-action,
+.portwyn-panel .destructive-action label, .portwyn-dialog .destructive-action label {
+    color: @destructive;
+}
+.portwyn-dialog button.suggested-action { background: @accent; }
+.portwyn-dialog button.suggested-action label { color: #ffffff; font-weight: 600; }
+
+/* Sliders: thick track, accent fill, white knob */
+.portwyn-panel scale { padding: 0; margin: 0 2px; }
+.portwyn-panel scale trough, .portwyn-panel scale highlight {
+    border: 0;
+    border-radius: 100px;
+    min-height: 6px;
+}
+.portwyn-panel scale trough { background: rgba(255, 255, 255, 0.14); }
+.portwyn-panel scale highlight { background: @accent; }
+.portwyn-panel scale slider {
+    background: #ffffff;
+    border: 0;
+    border-radius: 100px;
+    min-width: 16px;
+    min-height: 16px;
+    margin: -5px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+.portwyn-panel scale:focus slider { box-shadow: 0 0 0 2px @accent; }
+
+/* Apps */
+.portwyn-panel entry.search {
+    background: rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 8px 12px;
+    min-height: 20px;
+    font-size: 14px;
+    caret-color: @text;
+}
+.portwyn-panel entry.search image { color: @secondary; }
+.portwyn-panel entry.search:focus { box-shadow: inset 0 0 0 2px alpha(@accent, 0.7); }
+.portwyn-panel button.pill {
+    border-radius: 100px;
+    padding: 4px 12px;
+}
+.portwyn-panel button.pill label { font-size: 12px; font-weight: 500; color: @secondary; }
+.portwyn-panel button.pill:hover { background: @hover; }
+.portwyn-panel button.pill:checked { background: @pressed; }
+.portwyn-panel button.pill:checked label { color: @text; }
+.portwyn-panel flowbox, .portwyn-panel viewport, .portwyn-panel scrolledwindow { background: transparent; }
+.portwyn-panel flowboxchild { padding: 10px 4px 8px; border-radius: 12px; }
+.portwyn-panel flowboxchild:hover { background: @hover; }
+.portwyn-panel flowboxchild:active { background: @pressed; }
+.portwyn-panel flowboxchild:focus { box-shadow: inset 0 0 0 2px alpha(@accent, 0.8); }
+.portwyn-panel flowboxchild label { font-size: 12px; }
+.portwyn-panel .empty { font-size: 14px; color: @secondary; }
+
+/* Settings app */
+/* Sizes in pt follow the Text size setting; layout sizes stay in px. */
+@define-color settings_window #1e1e20;
+@define-color settings_sidebar #252527;
+@define-color settings_card rgba(255, 255, 255, 0.05);
+@define-color settings_border rgba(255, 255, 255, 0.08);
+.portwyn-settings { background-color: @settings_window; color: @text; }
+.portwyn-settings * { -gtk-icon-style: symbolic; text-shadow: none; }
+.portwyn-settings label { color: @text; }
+.portwyn-settings .sidebar { background-color: @settings_sidebar; border-right: 1px solid @hairline; }
+.portwyn-settings .sidebar list { background: transparent; padding: 8px 0; }
+.portwyn-settings .sidebar row {
+    margin: 1px 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    outline: none;
+}
+.portwyn-settings .sidebar row:hover { background-color: @hover; }
+.portwyn-settings .sidebar row:selected { background-color: rgba(255, 255, 255, 0.12); }
+.portwyn-settings .sidebar row:selected label,
+.portwyn-settings .sidebar row:selected image { color: #ffffff; }
+.portwyn-settings .page { margin: 24px; }
+.portwyn-settings scrolledwindow, .portwyn-settings viewport { background: transparent; border: none; }
+.portwyn-settings .page-title { font-size: 15pt; font-weight: 600; margin: 0 0 2px 4px; }
+.portwyn-settings .group-title { font-weight: 600; color: @secondary; margin-left: 4px; }
+.portwyn-settings .caption { font-size: 9pt; color: @secondary; }
+.portwyn-settings .group-caption { margin: 0 4px; }
+.portwyn-settings .value { color: @secondary; }
+.portwyn-settings list.card {
+    background-color: @settings_card;
+    border: 1px solid @settings_border;
+    border-radius: 12px;
+}
+.portwyn-settings list.card > row {
+    min-height: 24px;
+    padding: 12px 16px;
+    background: transparent;
+    border-radius: 12px;
+    outline: none;
+}
+.portwyn-settings list.card > row:hover { background: transparent; }
+.portwyn-settings list.card separator { background-color: @settings_border; min-height: 1px; }
+.portwyn-settings row:disabled label { color: alpha(@text, 0.45); }
+.portwyn-settings row:disabled .caption { color: @secondary; }
+
+.portwyn-settings button {
+    border-radius: 8px;
+    padding: 5px 12px;
+    box-shadow: none;
+}
+.portwyn-settings button.destructive-action { background: alpha(@destructive, 0.16); border: none; }
+.portwyn-settings button.destructive-action label { color: @destructive; }
+.portwyn-settings button.icon { min-width: 28px; min-height: 28px; padding: 0; border-radius: 100px; }
+.portwyn-settings button.wallpaper {
+    min-width: 0;
+    min-height: 0;
+    padding: 2px;
+    border: 2px solid transparent;
+    border-radius: 9px;
+    background: none;
+}
+.portwyn-settings button.wallpaper:hover { border-color: @tile_hover; }
+.portwyn-settings button.wallpaper.selected { border-color: @accent; }
+.portwyn-settings flowboxchild { padding: 0; background: none; outline: none; }
+
+.portwyn-settings scale { padding: 0; margin: 0 2px; }
+.portwyn-settings scale trough, .portwyn-settings scale highlight {
+    border: 0;
+    border-radius: 100px;
+    min-height: 6px;
+}
+.portwyn-settings scale trough { background-color: rgba(255, 255, 255, 0.14); }
+.portwyn-settings scale highlight { background-color: @accent; }
+.portwyn-settings scale slider {
+    background: #ffffff;
+    border: 0;
+    border-radius: 100px;
+    min-width: 16px;
+    min-height: 16px;
+    margin: -5px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+.portwyn-settings scale:focus slider { box-shadow: 0 0 0 2px @accent; }
+.portwyn-settings scale:disabled { opacity: 0.45; }
+
+.portwyn-settings levelbar trough { border: 0; border-radius: 100px; padding: 0; background-color: rgba(255, 255, 255, 0.14); }
+.portwyn-settings levelbar block { min-height: 8px; border: 0; border-radius: 100px; }
+.portwyn-settings levelbar block.usage-normal { background-color: @accent; }
+.portwyn-settings levelbar block.usage-full { background-color: #ff9f0a; }
+.portwyn-settings levelbar block.empty { background: transparent; }

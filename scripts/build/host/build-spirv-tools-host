@@ -1,0 +1,67 @@
+#!/bin/sh
+# Build the SPIR-V Tools that KosmicKrisp links and the app bundles, for the
+# app's oldest supported macOS. Homebrew's bottle targets the build Mac's
+# macOS. Same release as Homebrew's spirv-tools 1.4.363.0. build-kosmickrisp-host
+# builds against this prefix and also uses its spirv-as.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
+version=1.4.363.0
+tools_sha=e6c83a215538fbfd265ccf398d3877985055df1273dbed73912bd05307664688
+headers_sha=5b3a0d099f5c7649e29c0938476c462e71d66ad89a0bde42fa1ba3eb476956c9
+minimum_macos=26.0
+tools_archive="$project_dir/build/upstream/SPIRV-Tools-vulkan-sdk-$version.tar.gz"
+headers_archive="$project_dir/build/upstream/SPIRV-Headers-vulkan-sdk-$version.tar.gz"
+work="$project_dir/build/build/spirv-tools-host"
+output="$project_dir/build/runtime/spirv-tools-host"
+jobs=${PORTWYN_BUILD_JOBS:-4}
+test "$(uname -s):$(uname -m)" = Darwin:arm64 || { echo 'build-spirv-tools-host requires an ARM64 Mac' >&2; exit 2; }
+command -v cmake >/dev/null 2>&1 && command -v ninja >/dev/null 2>&1 || { echo 'build-spirv-tools-host requires cmake and ninja' >&2; exit 2; }
+mkdir -p "$project_dir/build/upstream" "$work"
+fetch() {
+    test -f "$1" && return
+    curl --fail --location --retry 4 --retry-all-errors --output "$1.download" "$2"
+    mv "$1.download" "$1"
+}
+fetch "$tools_archive" "https://github.com/KhronosGroup/SPIRV-Tools/archive/refs/tags/vulkan-sdk-$version.tar.gz"
+fetch "$headers_archive" "https://github.com/KhronosGroup/SPIRV-Headers/archive/refs/tags/vulkan-sdk-$version.tar.gz"
+test "$(shasum -a 256 "$tools_archive" | awk '{print $1}')" = "$tools_sha" || { echo 'SPIR-V Tools source checksum mismatch' >&2; exit 1; }
+test "$(shasum -a 256 "$headers_archive" | awk '{print $1}')" = "$headers_sha" || { echo 'SPIR-V Headers source checksum mismatch' >&2; exit 1; }
+# These generated directories never contain user files.
+rm -rf "$work/source" "$work/headers" "$work/build" "$output"
+mkdir "$work/source" "$work/headers"
+tar -xf "$tools_archive" -C "$work/source" --strip-components=1
+tar -xf "$headers_archive" -C "$work/headers" --strip-components=1
+export MACOSX_DEPLOYMENT_TARGET="$minimum_macos"
+# An absolute install name lets build-kosmickrisp-host find the library the
+# driver linked; it relocates the copy it ships to @rpath.
+cmake -G Ninja -S "$work/source" -B "$work/build" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$minimum_macos" \
+    "-DCMAKE_CXX_FLAGS=-Werror=unguarded-availability-new -ffile-prefix-map=$work/source=/build/source -ffile-prefix-map=$work/headers=/build/headers" \
+    -DCMAKE_INSTALL_PREFIX="$output" -DCMAKE_INSTALL_NAME_DIR="$output/lib" \
+    -DBUILD_SHARED_LIBS=ON -DSPIRV_TOOLS_BUILD_STATIC=OFF -DSPIRV_SKIP_TESTS=ON \
+    -DSPIRV_WERROR=OFF -DSPIRV-Headers_SOURCE_DIR="$work/headers" \
+    -DPython3_EXECUTABLE="$(command -v python3)"
+cmake --build "$work/build" --parallel "$jobs"
+cmake --install "$work/build" >/dev/null
+cp "$work/source/LICENSE" "$output/LICENSE"
+library="$output/lib/libSPIRV-Tools.dylib"
+for binary in "$library" "$output/bin/spirv-as"; do
+    minos=$(otool -l "$binary" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}')
+    test "$minos" = "$minimum_macos" || { echo "$binary targets macOS $minos, not $minimum_macos" >&2; exit 1; }
+done
+if otool -L "$library" | awk 'NR>2{print $1}' | grep -v -E '^/usr/lib/|^/System/' | grep -q .; then
+    echo 'libSPIRV-Tools links a non-system library' >&2
+    exit 1
+fi
+python3 - "$output" "$version" "$tools_sha" "$headers_sha" "$project_dir" "$minimum_macos" <<'PY'
+import hashlib,json,sys
+from pathlib import Path
+out,version,tools,headers,root,minimum=Path(sys.argv[1]),sys.argv[2],sys.argv[3],sys.argv[4],Path(sys.argv[5]),sys.argv[6]
+sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+(out/'build.lock').write_text(json.dumps({'version':version,'source_sha256':tools,
+    'headers_source_sha256':headers,'minimum_macos':minimum,
+    'builder_sha256':sha(root/'scripts/build/host/build-spirv-tools-host'),
+    'library_sha256':sha(out/'lib/libSPIRV-Tools.dylib')},sort_keys=True)+'\n')
+PY
+echo "built $library for macOS $minimum_macos"

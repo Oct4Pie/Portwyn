@@ -1,0 +1,116 @@
+#!/bin/sh
+# Rebuild the media modules against pinned Proton, separately.
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+baseline="$project_dir/build/build/proton-arm64"
+proton_lock="$project_dir/build/runtime/proton-arm64/build.lock"
+source_dir="$project_dir/build/upstream/proton/wine"
+build_dir="$project_dir/build/build/proton-media-wine"
+output_dir="$project_dir/build/runtime/proton-media-wine"
+revision=dc26e61847081a1b5cb0733dc30feba6ee575482
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+case "${PORTWYN_PROTON_PROFILE:-stable}" in
+    stable) ;;
+    exp11-candidate)
+        # Pair the media modules with the exp11 candidate's own Wine build.
+        # Upstream already has 0021; the loop below skips a present patch.
+        baseline="$project_dir/build/build/proton-exp11-candidate"
+        proton_lock="$project_dir/build/runtime/proton-exp11-candidate/build.lock"
+        source_dir="$project_dir/build/upstream/proton-exp11-candidate/wine"
+        build_dir="$project_dir/build/build/proton-media-wine-exp11-candidate"
+        output_dir="$project_dir/build/runtime/proton-media-wine-exp11-candidate"
+        revision=4c5e47d409a8012da3c678f09650acef4a7a27a1
+        sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:3a8199ffdd54c51f47e1b0d059e6fe583745214043f1f8c2e2e18377e72a3776
+        ;;
+    *) printf '%s\n' "unsupported Proton profile for media Wine: $PORTWYN_PROTON_PROFILE" >&2; exit 2 ;;
+esac
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
+media_patches=
+for number in 0015 0016 0017 0019 0020 0021 0024 0025 0026; do
+    media_patches="$media_patches $(find "$project_dir/patches/proton" -name "$number-*.patch")"
+done
+if test "${PORTWYN_PREPARE_ONLY:-0}" != 0; then
+    # Runs as build-proton-guest's PORTWYN_PREPARED_CHECK, with its Wine patches applied.
+    # shellcheck disable=SC2086
+    python3 "$project_dir/tools/build/check_patch_series.py" --skip-present "$source_dir" $media_patches
+    echo 'inputs ready'; exit 0
+fi
+grep -Fqx "wine_revision=$revision" "$proton_lock" || {
+    printf '%s\n' 'media Wine needs a finished Proton build at the pinned revision' >&2; exit 1
+}
+mkdir -p "$build_dir" "$output_dir"
+# The copies are only good for the Wine source and patches they came from.
+# shellcheck disable=SC2086
+wine_source_key=$({
+    grep -E '^(proton_revision|sdk_image|source_date_epoch|wine.*_(revision|sha256))=' "$proton_lock"
+    python3 "$project_dir/tools/lib/patch_identity.py" $media_patches | awk '{print $1}'
+} | shasum -a 256 | awk '{print $1}')
+if test "$(cat "$build_dir/.portwyn-source-key" 2>/dev/null)" != "$wine_source_key"; then
+    # Generated, project-local copies with exact targets.
+    rm -rf "$build_dir/obj-wine-aarch64"
+    cp -cpR "$baseline/obj-wine-aarch64" "$build_dir/obj-wine-aarch64"
+    printf '%s\n' "$wine_source_key" > "$build_dir/.portwyn-source-key"
+fi
+# Later patches change lines of earlier ones, so a patched copy can't be patched again.
+rm -rf "$build_dir/src-wine"
+cp -cpR "$baseline/src-wine" "$build_dir/src-wine"
+for patch in $media_patches; do
+    if ! GIT_CEILING_DIRECTORIES="$build_dir" git -C "$build_dir/src-wine" apply --reverse --check "$patch" 2>/dev/null; then
+        GIT_CEILING_DIRECTORIES="$build_dir" git -C "$build_dir/src-wine" apply "$patch"
+    fi
+done
+# Outside the media patches, both trees must hold the same source.
+# shellcheck disable=SC2086
+python3 - "$baseline/src-wine" "$build_dir/src-wine" $media_patches <<'PY'
+from pathlib import Path
+import re, subprocess, sys
+base, copy, *patches = sys.argv[1:]
+allowed = {m for p in patches for m in re.findall(r"^\+\+\+ b/(\S+)", Path(p).read_text(), re.M)}
+listing = subprocess.run(["diff", "-rq", base, copy], capture_output=True, text=True)
+if listing.returncode > 1:
+    raise SystemExit(listing.stderr)
+wrong = []
+for line in listing.stdout.splitlines():
+    match = re.fullmatch(r"Files .+ and (.+) differ", line)
+    name = str(Path(match[1]).relative_to(copy)) if match else line
+    if name not in allowed:
+        wrong.append(name)
+if wrong:
+    raise SystemExit("media Wine source differs from Proton's: " + ", ".join(wrong[:10]))
+PY
+docker run --rm --platform linux/arm64 --network none --memory 4g --cpus 2 \
+    -v "$baseline:/build/proton:ro" \
+    -v "$build_dir/obj-wine-aarch64:/build/proton/obj-wine-aarch64" \
+    -v "$build_dir/src-wine:/build/proton/src-wine:ro" \
+    -v "$output_dir:/out" "$sdk" sh -ec '
+    cd /build/proton/obj-wine-aarch64
+    make -j2 dlls/winegstreamer/aarch64-windows/winegstreamer.dll \
+      dlls/winegstreamer/i386-windows/winegstreamer.dll \
+      dlls/winegstreamer/winegstreamer.so dlls/winedmo/winedmo.so \
+      dlls/wmvdecod/aarch64-windows/wmvdecod.dll dlls/wmvdecod/i386-windows/wmvdecod.dll \
+      dlls/msauddecmft/aarch64-windows/msauddecmft.dll dlls/msauddecmft/i386-windows/msauddecmft.dll
+    for arch in aarch64 i386; do
+        mkdir -p /out/$arch-windows
+        cp dlls/winegstreamer/$arch-windows/winegstreamer.dll /out/$arch-windows/
+        cp dlls/wmvdecod/$arch-windows/wmvdecod.dll /out/$arch-windows/
+        cp dlls/msauddecmft/$arch-windows/msauddecmft.dll /out/$arch-windows/
+    done
+    mkdir -p /out/aarch64-unix
+    cp dlls/winegstreamer/winegstreamer.so dlls/winedmo/winedmo.so /out/aarch64-unix/
+    ' > "$output_dir/build.log" 2>&1 || { tail -60 "$output_dir/build.log" >&2; exit 1; }
+mkdir -p "$output_dir/source"
+rm -f "$output_dir/aarch64-unix/ntdll.so" "$output_dir/source/0022-wine-block-quit-during-pthread-teardown.patch"
+git -C "$source_dir" archive --format=tar --prefix=wine/ "$revision" | gzip -n > "$output_dir/source/wine.tar.gz"
+cp "$project_dir/patches/proton/0015-upstream-wma-input-current-type.patch" \
+    "$project_dir/patches/proton/0016-upstream-wma-output-current-type.patch" "$0" "$output_dir/source/"
+cp "$project_dir/patches/proton/0017-media-format-coverage.patch" "$output_dir/source/"
+cp "$project_dir/patches/proton/0019-pull-source-buffer-offsets.patch" "$output_dir/source/"
+cp "$project_dir/patches/proton/0020-winedmo-release-filters-before-context.patch" "$output_dir/source/"
+cp "$project_dir/patches/proton/0021-upstream-winedmo-wow64-destroy-params.patch" "$output_dir/source/"
+cp "$project_dir/patches/proton/0024-winegstreamer-backports.patch" "$output_dir/source/"
+cp "$project_dir/patches/proton/0025-winegstreamer-and-winedmo-fixes.patch" "$output_dir/source/"
+cp "$project_dir/patches/proton/0026-winedmo-late-streams-and-large-boxes.patch" "$output_dir/source/"
+printf 'wine_revision=%s\nsdk=%s\nwine_source_key=%s\nbuilder_sha256=%s\n' "$revision" "$sdk" "$wine_source_key" \
+    "$(shasum -a 256 "$0" | awk '{print $1}')" > "$output_dir/build.lock"
+(cd "$output_dir" && find aarch64-windows i386-windows aarch64-unix source -type f \
+    -exec shasum -a 256 {} \; > artifacts.sha256)

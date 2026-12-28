@@ -1,0 +1,298 @@
+#!/bin/sh
+# Direct-DRM Wayland desktop; component failures must never request poweroff.
+set -eu
+
+export HOME=${HOME:-/home/portwyn}
+export USER=portwyn
+export PATH=/usr/local/bin:/usr/bin:/bin
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/1000}
+export XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
+export XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Portwyn
+export XDG_SESSION_DESKTOP=portwyn
+export DESKTOP_SESSION=portwyn
+export GTK_THEME=Yaru-blue-dark
+# Qt apps (Files) take their palette, icons and font from the GTK theme.
+export QT_QPA_PLATFORMTHEME=gtk3
+export LIBSEAT_BACKEND=seatd
+export WLR_BACKENDS=drm,libinput
+export LANG=C.UTF-8
+unset DISPLAY WAYLAND_DISPLAY
+
+if test -z "${DBUS_SESSION_BUS_ADDRESS:-}" && test "${PORTWYN_DESKTOP_DBUS:-0}" != 1; then
+    export PORTWYN_DESKTOP_DBUS=1
+    while :; do
+        dbus-run-session -- "$0" && status=0 || status=$?
+        if test -e "$XDG_RUNTIME_DIR/portwyn-desktop.shutdown" || test -e /run/portwyn/control.shutdown; then
+            exit 0
+        fi
+        echo "PORTWYN_DESKTOP_RESTARTING:session-bus:status=$status" >&2
+        sleep 5
+    done
+fi
+
+. /usr/local/lib/portwyn/graphics-profile-env
+# Skipping draws until their shaders are ready suits games, which redraw
+# every frame. The desktop, browser and Steam redraw only damaged regions,
+# so a skipped draw stays missing until hovered. proton-run sets each game's
+# own mode explicitly; everything started from the desktop draws normally.
+export PORTWYN_COLD_DRAW_MODE=off
+# A full disk must not keep the desktop closed: files are deleted from there.
+mkdir -p "$XDG_CACHE_HOME/portwyn/log" "$HOME/Desktop" "$HOME/Downloads" || :
+. /usr/local/lib/portwyn/audio-session
+# The compositor starts meanwhile; labwc-autostart waits before any client.
+export PORTWYN_AUDIO_SESSION_PID=$audio_session_pid
+labwc_pid=
+bus_watch_pid=
+sampler_pid=
+cleanup_session() {
+    rm -f "$XDG_RUNTIME_DIR/portwyn-desktop.ready"
+    for pid in "$bus_watch_pid" "$labwc_pid" "$sampler_pid"; do
+        test -z "$pid" || kill "$pid" 2>/dev/null || true
+        test -z "$pid" || wait "$pid" 2>/dev/null || true
+    done
+    stop_audio_session
+}
+trap cleanup_session EXIT
+trap 'exit 0' HUP INT TERM
+log="$XDG_CACHE_HOME/portwyn/log/labwc.log"
+# One session per file; keep the previous one for a crash report.
+test ! -f "$log" || mv -f "$log" "$log.previous" || :
+true >> "$log" || log=/dev/null
+shutdown_request="$XDG_RUNTIME_DIR/portwyn-desktop.shutdown"
+rm -f "$shutdown_request" "$XDG_RUNTIME_DIR/portwyn-desktop.ready" \
+    "$XDG_RUNTIME_DIR/portwyn-desktop.restart-limit"
+
+PORTWYN_DESKTOP_SCALE=1
+PORTWYN_APP_WINDOWS=off
+# Keep fullscreen buffers on the compositor path: direct X11 flips can stall.
+# portwyn.labwc_direct_scanout=1 on the kernel command line turns them on.
+direct_scanout=0
+# wlroots debug output is written synchronously by the compositor thread and
+# can reach tens of MB a session; errors are logged without it.
+labwc_debug=0
+test -z "${PORTWYN_FRAME_TRACE:-}" || labwc_debug=1
+for argument in $(cat /proc/cmdline); do
+    case "$argument" in
+        portwyn.labwc_direct_scanout=0) direct_scanout=0 ;;
+        portwyn.labwc_direct_scanout=1) direct_scanout=1 ;;
+        portwyn.labwc_debug=1) labwc_debug=1 ;;
+        portwyn.stock_labwc=1) PORTWYN_STOCK_LABWC=1 ;;
+        portwyn.desktop_scale=2) PORTWYN_DESKTOP_SCALE=2 ;;
+        portwyn.app_windows=off|portwyn.app_windows=drag-out|portwyn.app_windows=always)
+            PORTWYN_APP_WINDOWS=${argument#*=} ;;
+        portwyn.labwc_renderer=gles2|portwyn.labwc_renderer=virgl)
+            export WLR_RENDERER=gles2 ;;
+        portwyn.labwc_renderer=vulkan) export WLR_RENDERER=vulkan ;;
+        portwyn.desktop_probe=1)
+            export VK_LOADER_DEBUG=driver
+            export VN_DEBUG=init,result,wsi
+            export LD_DEBUG=libs
+            ;;
+        portwyn.desktop_image_trace=1)
+            export VK_INSTANCE_LAYERS=VK_LAYER_PORTWYN_desktop_image
+            export VK_LAYER_PATH=/opt/portwyn/desktop-probe
+            ;;
+    esac
+done
+if test "$direct_scanout" = 1; then
+    export WLR_SCENE_DISABLE_DIRECT_SCANOUT=0
+else
+    export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
+fi
+# The cursor plane reaches the Mac as its own pointer, which moves without
+# waiting for a guest frame.
+unset WLR_NO_HARDWARE_CURSORS
+echo "PORTWYN_DESKTOP_DIRECT_SCANOUT:$direct_scanout:WLR_SCENE_DISABLE_DIRECT_SCANOUT=$WLR_SCENE_DISABLE_DIRECT_SCANOUT"
+printf 'PORTWYN_DESKTOP_DIRECT_SCANOUT:%s:WLR_SCENE_DISABLE_DIRECT_SCANOUT=%s\n' \
+    "$direct_scanout" "$WLR_SCENE_DISABLE_DIRECT_SCANOUT" >> "$log" || :
+export PORTWYN_DESKTOP_SCALE PORTWYN_APP_WINDOWS
+export PORTWYN_DISPLAY_TELEMETRY="$XDG_RUNTIME_DIR/portwyn-app-frames.json"
+rm -f "$PORTWYN_DISPLAY_TELEMETRY"
+if grep -qw portwyn.desktop_probe=1 /proc/cmdline; then
+    python3 /opt/portwyn/desktop-probe/cpu.py > "$log.cpu-sampler" 2>&1 &
+    sampler_pid=$!
+fi
+# Native Wayland clients receive output scale from labwc. Forcing toolkit
+# scale as well would make controls 4x on a 2x output.
+unset GDK_SCALE QT_SCALE_FACTOR
+# At 2x, Xwayland sees the output in pixels (patched wlroots) so X11 clients
+# and Windows games get the panel's resolution. X11 clients then size text
+# and cursors from the resources labwc-autostart sets; Wine prefixes get
+# LogPixels from portwyn-game-diagnostics, which applies the same rule.
+unset PORTWYN_XWAYLAND_NATIVE_SCALE STEAM_FORCE_DESKTOPUI_SCALING
+PORTWYN_X11_SCALE=1
+if test "$PORTWYN_DESKTOP_SCALE" = 2 && ! grep -qw portwyn.xwayland_native=0 /proc/cmdline; then
+    export PORTWYN_XWAYLAND_NATIVE_SCALE=2
+    PORTWYN_X11_SCALE=2
+fi
+export PORTWYN_X11_SCALE
+# X11 clients (Steam's UI, Wine games) look their cursor up by theme name
+# through Xwayland. The system default already inherits Adwaita through
+# Debian's x-cursor-theme alternative; name it here too for clients whose
+# own runtime doesn't follow that symlink chain.
+export XCURSOR_THEME=Adwaita
+# XCURSOR_SIZE is logical for labwc and Wayland clients but X pixels for
+# libXcursor, which prefers it to Xcursor.size. When the two differ leave it
+# unset: Wayland clients default to 24 and X11 clients read Xcursor.size.
+if test "$PORTWYN_X11_SCALE" = 1; then
+    export XCURSOR_SIZE=24
+else
+    unset XCURSOR_SIZE
+fi
+
+# portwyn-steam-policy compares a game's environment with this, so that its log
+# names only what a player set.
+PORTWYN_SESSION_GRAPHICS=$(env -u PORTWYN_SESSION_GRAPHICS | grep -E \
+    '^(DXMT|DXVK|FEX|GALLIUM|LD|LIBGL|MANGOHUD|MESA|NPT|PORTWYN|PROTON|STRANGLE|VK|VKD3D|VN|WINE)[A-Z0-9_]*=' | tr '\n' '\t')
+export PORTWYN_SESSION_GRAPHICS
+
+cd "$HOME"
+# App windows need the capture compositor's per-window copy protocols. It
+# runs in every mode so Always on Mac can start without a restart.
+labwc_command=labwc
+capture_root=/opt/portwyn/labwc-capture-unqualified
+if test "${PORTWYN_STOCK_LABWC:-0}" != 1 && test -x "$capture_root/bin/labwc"; then
+    # labwc finds its own libraries through its RUNPATH, so apps it starts
+    # keep the system ones.
+    labwc_command=$capture_root/bin/labwc
+    echo PORTWYN_DESKTOP_COMPOSITOR:capture
+else
+    echo PORTWYN_DESKTOP_COMPOSITOR:default
+fi
+
+restart_count=0
+labwc_restart_limit=10
+session_uid=$(id -u)
+steam_was_running="$XDG_RUNTIME_DIR/portwyn-desktop.steam-running"
+rm -f "$steam_was_running"
+
+# Remember Steam for compositor recovery without starting pgrep every second.
+# Recheck the name and effective UID even on a cache hit (exit or PID reuse).
+is_session_steam() {
+    {
+        IFS= read -r line && test "$line" = "Name:	steam" || return 1
+        while read -r field _real effective _rest; do
+            if test "$field" = Uid:; then
+                test "$effective" = "$session_uid"
+                return
+            fi
+        done
+    } 2>/dev/null < "$1/status"
+    return 1
+}
+
+steam_running() {
+    if test -n "$steam_proc" && is_session_steam "$steam_proc"; then
+        return 0
+    fi
+    for proc in /proc/[0-9]*; do
+        IFS= read -r name 2>/dev/null < "$proc/comm" && test "$name" = steam || continue
+        if is_session_steam "$proc"; then
+            steam_proc=$proc
+            return 0
+        fi
+    done
+    steam_proc=
+    return 1
+}
+
+while :; do
+    started=$(date +%s)
+    bus_failed="$XDG_RUNTIME_DIR/portwyn-desktop.bus-failed"
+    rm -f "$bus_failed"
+    # Saved Settings choices go into a per-user copy of the system config;
+    # without one the system config still starts the desktop.
+    labwc_config=/etc/xdg/labwc
+    if derived_config=$(timeout 10 /usr/local/bin/portwyn-settings --apply 2>> "$log") &&
+       test -n "$derived_config" && test -f "$derived_config/rc.xml"; then
+        labwc_config=$derived_config
+    fi
+    $labwc_command $(test "$labwc_debug" = 0 || echo -d) -C "$labwc_config" >> "$log" 2>&1 &
+    labwc_pid=$!
+    (
+        trap - EXIT HUP INT TERM
+        bus_failures=0
+        bus_tick=0
+        steam_proc=
+        while sleep 1; do
+            # Xwayland belongs to labwc, so its clients lose their connection
+            # on compositor restart. Remember whether Steam needs reopening.
+            if steam_running; then
+                test -e "$steam_was_running" || : > "$steam_was_running"
+                # Kept until Linux stops: labwc-autostart opens Steam once.
+                test -e "$XDG_RUNTIME_DIR/portwyn-desktop.steam-seen" ||
+                    : > "$XDG_RUNTIME_DIR/portwyn-desktop.steam-seen"
+            elif test -e "$steam_was_running"; then
+                rm -f "$steam_was_running"
+            fi
+            bus_tick=$((bus_tick + 1))
+            test "$bus_tick" -ge 5 || continue
+            bus_tick=0
+            # A dead bus refuses at once. A slow answer is Linux short of memory:
+            # wait well over a minute before ending the game for it.
+            bus_status=0
+            timeout -k 1 2 dbus-send --session --print-reply --reply-timeout=5000 \
+                --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+                org.freedesktop.DBus.GetId >/dev/null 2>&1 || bus_status=$?
+            case "$bus_status" in
+                0) bus_failures=0 ;;
+                12[4-7]|137) bus_failures=$((bus_failures + 1)) ;;
+                *) bus_failures=$((bus_failures + 4)) ;;
+            esac
+            test "$bus_failures" -ge 12 || continue
+            touch "$bus_failed"
+            kill "$labwc_pid" 2>/dev/null || true
+            exit 0
+        done
+    ) &
+    bus_watch_pid=$!
+    if wait "$labwc_pid"; then
+        status=0
+    else
+        status=$?
+    fi
+    labwc_pid=
+    kill "$bus_watch_pid" 2>/dev/null || true
+    wait "$bus_watch_pid" 2>/dev/null || true
+    bus_watch_pid=
+    if test -e "$steam_was_running"; then
+        touch "$XDG_RUNTIME_DIR/portwyn-desktop.restore-steam"
+    fi
+    rm -f "$steam_was_running"
+    rm -f "$XDG_RUNTIME_DIR/portwyn-desktop.ready"
+    if test -e "$shutdown_request" || test -e /run/portwyn/control.shutdown; then
+        echo PORTWYN_DESKTOP_SHUTDOWN_REQUESTED
+        exit 0
+    fi
+    # dbus-run-session does not promise to end its program when its bus dies.
+    # Return to the outer supervisor so it creates a fresh bus as well.
+    if test -e "$bus_failed"; then exit 1; fi
+    if grep -qw portwyn.desktop_probe=1 /proc/cmdline; then
+        echo "PORTWYN_DESKTOP_FAILED:labwc-probe-exit:status=$status" >&2
+        exit 1
+    fi
+    if test $(($(date +%s) - started)) -ge 60; then restart_count=0; fi
+    restart_count=$((restart_count + 1))
+    # A compositor that keeps dying within a minute of starting will not
+    # recover by itself. Stop after a bounded number of attempts and say so,
+    # but keep Linux and this session running: exiting would only make the
+    # outer supervisors start the same failing desktop again.
+    if test "$restart_count" -gt "$labwc_restart_limit"; then
+        touch "$XDG_RUNTIME_DIR/portwyn-desktop.restart-limit" || :
+        echo "PORTWYN_DESKTOP_FAILED:labwc-restart-limit:attempts=$labwc_restart_limit:status=$status" >&2
+        until test -e "$shutdown_request" || test -e /run/portwyn/control.shutdown; do
+            sleep 5 || :
+        done
+        echo PORTWYN_DESKTOP_SHUTDOWN_REQUESTED
+        exit 0
+    fi
+    delay=$((restart_count * 2))
+    test "$delay" -le 30 || delay=30
+    test "$restart_count" -le 15 || restart_count=15
+    echo "PORTWYN_DESKTOP_RESTARTING:labwc:status=$status:delay=$delay" >&2
+    echo "PORTWYN_DESKTOP_WM_RESTART:labwc:attempt=$restart_count:status=$status" >&2
+    sleep "$delay"
+done

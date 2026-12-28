@@ -1,0 +1,26 @@
+Subject: server: Decrement the queue paint count when clearing PAINT_INTERNAL
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0057
+Upstream: the server part of Wine !12987 by TheStudious (open, no review of the
+code yet)
+https://gitlab.winehq.org/wine/wine/-/merge_requests/12987
+
+After RedrawWindow( RDW_INTERNALPAINT ), QS_PAINT stayed set for good. Waits
+that include it returned at once and the program's message loop kept a core busy.
+
+diff --git a/server/window.c b/server/window.c
+--- a/server/window.c
++++ b/server/window.c
+@@ -1178,7 +1178,11 @@
+         if (!ptr) win = NULL;
+     }
+     if (!win) return 0;
+-    win->paint_flags &= ~PAINT_INTERNAL;
++    if (win->paint_flags & PAINT_INTERNAL)
++    {
++        win->paint_flags &= ~PAINT_INTERNAL;
++        inc_window_paint_count( win, -1 );
++    }
+     return win->handle;
+ }
+ 

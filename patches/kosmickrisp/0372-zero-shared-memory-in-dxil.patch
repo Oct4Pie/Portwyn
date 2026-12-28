@@ -1,0 +1,32 @@
+Subject: microsoft/compiler: zero-initialize shared memory
+
+The initializer of shared variables was ignored, so shaders built with
+shaderZeroInitializeWorkgroupMemory read what the last ones had left there. Lower
+it as the Metal text does: write zeros at the start and wait for all threads.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0371.
+Upstream: main ignores it too, no request found.
+Assisted-by: LLM
+
+diff --git a/src/microsoft/spirv_to_dxil/dxil_spirv_nir.c b/src/microsoft/spirv_to_dxil/dxil_spirv_nir.c
+--- a/src/microsoft/spirv_to_dxil/dxil_spirv_nir.c
++++ b/src/microsoft/spirv_to_dxil/dxil_spirv_nir.c
+@@ -1023,11 +1023,17 @@ dxil_spirv_nir_passes(nir_shader *nir,
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+               nir_address_format_32bit_index_offset_pack64);
+ 
+-   if (nir->info.shared_memory_explicit_layout) {
++   /* The variables themselves cannot carry an initializer in DXIL. */
++   if (nir->info.shared_memory_explicit_layout ||
++       nir->info.zero_initialize_shared_memory) {
+       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
+                  shared_var_info);
+       NIR_PASS(_, nir, dxil_nir_split_unaligned_loads_stores, nir_var_mem_shared);
+       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
++      if (nir->info.zero_initialize_shared_memory && nir->info.shared_size > 0) {
++         nir->info.shared_size = align(nir->info.shared_size, 16);
++         NIR_PASS(_, nir, nir_zero_initialize_shared_memory, nir->info.shared_size, 16);
++      }
+       NIR_PASS(_, nir, dxil_nir_scratch_and_shared_to_dxil);
+    } else {
+       NIR_PASS(_, nir, nir_split_struct_vars, nir_var_mem_shared);

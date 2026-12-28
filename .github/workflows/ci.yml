@@ -1,0 +1,124 @@
+name: Source checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      advisories-only:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: source-checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONPATH: tools:.
+  CARGO_BUILD_JOBS: "2"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust-and-native:
+    if: ${{ !inputs.advisories-only }}
+    # Apple-silicon host APIs compile here; no guest/runtime or driver is built.
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install host link prerequisites
+        run: brew install pkgconf libslirp
+      - name: Load the repository Rust toolchain
+        run: rustup show active-toolchain
+      - name: Prepare CPU-only probe trust
+        run: |
+          python3 - <<'PY'
+          import base64
+          import os
+          from pathlib import Path
+
+          # RFC 8032 section 7.1 test-1 public key; never a release trust input.
+          key = Path(os.environ["RUNNER_TEMP"]) / "portwyn-cpu-test-public-key.b64"
+          key.write_text(base64.b64encode(bytes.fromhex(
+              "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+          )).decode("ascii") + "\n", encoding="ascii")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              output.write(f"PORTWYN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH={key}\n")
+              output.write("PORTWYN_RUNTIME_MANIFEST_KEY_ID=source-checks-only\n")
+          PY
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Clippy
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --all-targets --locked --features portwyn-app/developer-tools -- -D warnings
+      - name: Workspace CPU tests
+        # These need a physical, otherwise idle Apple GPU; hosted VMs have a
+        # paravirtual one without utilization statistics.
+        run: >-
+          cargo test --workspace --locked --no-fail-fast --
+          --skip embedded_presentation::tests::embedded_gpu_read_wait_requires_signal_and_survives_owner_drop
+          --skip telemetry_gpu::tests::apple_gpu_reports_a_busy_share
+      - name: Compile native view checks
+        run: cargo build --locked -p portwyn-app --bin Portwyn --features developer-tools
+      - name: Native views with inert temporary resources
+        run: python3 tools/validation/check_native_views.py --binary target/debug/Portwyn
+
+  guest-policy:
+    if: ${{ !inputs.advisories-only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: CPU boundary regressions
+        run: |
+          python3 -m unittest \
+            tools.tests.graphics.test_graphics_catalogue \
+            tools.tests.test_graphics_profile_env \
+            tools.tests.guest.test_title_routes \
+            tools.tests.guest.test_composed_routes \
+            tools.tests.guest.test_graphics_prefix \
+            tools.tests.guest.test_pe_api_hints \
+            tools.tests.guest.test_steam_compat_routing \
+            tools.tests.guest.test_steam_session_shutdown \
+            tools.tests.guest.test_labwc_session \
+            tools.tests.guest.test_session_resilience \
+            tools.tests.guest.test_standalone_prefix \
+            tools.tests.guest.test_developer_access \
+            tools.tests.guest.test_steam_quit \
+            tools.tests.guest.test_library_launch \
+            tools.tests.guest.test_window_control \
+            tools.tests.guest.test_guest_controls \
+            tools.tests.guest.test_desktop_catalog_controls \
+            tools.tests.guest.test_zink_desktop_routes \
+            tools.tests.build.test_build_checkout \
+            tools.tests.build.test_build_env \
+            tools.tests.validation.test_check_native_views \
+            tools.tests.release.test_github_builds \
+            tools.tests.release.test_github_release_notes \
+            tools.tests.release.test_source_pins \
+            tools.tests.lib.test_cache_versions \
+            tools.tests.lib.test_patch_manifest \
+            tools.tests.build.test_release_builds \
+            tools.tests.build.test_repo_layout
+
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Cargo advisory scanner
+        run: cargo install cargo-audit --version 0.22.2 --locked
+      - name: Scan the committed lockfile
+        run: cargo audit --deny warnings

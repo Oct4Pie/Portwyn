@@ -1,0 +1,94 @@
+Subject: [PATCH] kk: skip clean MSC dynamic state on consecutive draws
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0240
+
+Skip the dynamic state walk only after an ordinary MSC draw and with
+no pending shader, query or dynamic state changes. Keep render-pass
+checks, descriptor updates and vertex synchronization. A vertex buffer
+change still advances the generation and updates the vertex root.
+
+Checked Mesa 2d229ee4a467 on 2026-12-15. Local MSC binding path.
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14251
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/40763
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/38938
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/41119
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45831
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1941,10 +1941,19 @@
+       __atomic_store_n(&cached_mode, mode, __ATOMIC_RELAXED);
+    }
+    return mode;
++}
++
++static inline void
++kk_dirty_vertex_root(struct kk_cmd_buffer *cmd)
++{
++   cmd->state.gfx.vertex_root_dirty = true;
++   if (!cmd->state.shaders[MESA_SHADER_VERTEX]->uses_msc ||
++       !kk_msc_defer_vertex_root_enabled())
++      kk_flush_vertex_root(cmd);
+ }
+ 
+ static void
+-kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
++kk_flush_dynamic_state(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+@@ -1952,8 +1961,6 @@
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+    struct kk_descriptor_state *desc = &gfx->descriptors;
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+-   mtl_render_encoder *enc = cs_get_render(cmd);
+-   kk_vertex_release_draw(cmd, enc);
+    struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+    const bool polygon_point = vs && vs->info.vs.polygon_point;
+    const bool ordinary_msc = vs && vs->uses_msc && !polygon_point &&
+@@ -2134,11 +2141,8 @@
+    }
+ 
+    if (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
+-       IS_DIRTY(VI_BINDING_STRIDES) || gfx->dirty & KK_DIRTY_VB) {
+-      gfx->vertex_root_dirty = true;
+-      if (!vs->uses_msc || !kk_msc_defer_vertex_root_enabled())
+-         kk_flush_vertex_root(cmd);
+-   }
++       IS_DIRTY(VI_BINDING_STRIDES) || gfx->dirty & KK_DIRTY_VB)
++      kk_dirty_vertex_root(cmd);
+ 
+    if (gfx->dirty & KK_DIRTY_OCCLUSION) {
+       mtl_set_visibility_result_mode(enc, gfx->occlusion.mode,
+@@ -2166,9 +2170,19 @@
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+    if (cmd->state.gfx.dirty & KK_DIRTY_VB)
+       cmd->msc_vb_gen++;
++   mtl_render_encoder *enc = cs_get_render(cmd);
++   kk_vertex_release_draw(cmd, enc);
++   const bool state_dirty = cmd->state.dirty_shaders ||
++      (gfx->dirty & ~KK_DIRTY_VB) || vk_dynamic_graphics_state_any_dirty(dyn);
++   if (!state_dirty && cmd->msc_raster_state_valid) {
++      if (gfx->dirty & KK_DIRTY_VB)
++         kk_dirty_vertex_root(cmd);
++      gfx->dirty = 0u;
++      return;
++   }
++
+    if (!kk_msc_bind_inputs_mode()) {
+-      if (cmd->state.dirty_shaders || (cmd->state.gfx.dirty & ~KK_DIRTY_VB) ||
+-          vk_dynamic_graphics_state_any_dirty(dyn))
++      if (state_dirty)
+          kk_msc_bind_invalidate(cmd);
+    } else if (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
+               IS_DIRTY(VI_BINDING_STRIDES) || IS_DIRTY(VP_VIEWPORT_COUNT) ||
+@@ -2181,7 +2195,7 @@
+ 
+    if (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) || IS_DIRTY(VI_BINDING_STRIDES))
+       cmd->msc_vertex_layout_gen++;
+-   kk_flush_dynamic_state(cmd);
++   kk_flush_dynamic_state(cmd, enc);
+ 
+    cmd->state.dirty_shaders = 0u;
+    cmd->state.gfx.dirty = 0u;

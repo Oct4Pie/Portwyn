@@ -1,0 +1,70 @@
+Subject: kk: keep occlusion counts when a render pass is split
+
+A render pass that starts with a visibility buffer sets the slot of its query to
+zero unless the pass asks to accumulate. A query lost what it had counted
+whenever the driver ended the pass and opened another: for tessellation,
+geometry and transform feedback, index unrolling or work that has to run
+between draws.
+
+Every pass now accumulates. Slots are cleared by the query reset, which Vulkan
+requires before each use. The mode and offset are set again only when they
+change within an encoder.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0296.
+
+diff --git a/src/kosmickrisp/bridge/mtl_render_state.m b/src/kosmickrisp/bridge/mtl_render_state.m
+--- a/src/kosmickrisp/bridge/mtl_render_state.m
++++ b/src/kosmickrisp/bridge/mtl_render_state.m
+@@ -267,6 +267,8 @@ mtl_render_pass_descriptor_set_visibility_buffer(mtl_render_pass_descriptor *des
+       MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+       id<MTLBuffer> buffer = (id<MTLBuffer>)visibility_buffer;
+       desc.visibilityResultBuffer = buffer;
++      /* A query can span passes. Query resets zero the results. */
++      desc.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    }
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -572,6 +572,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
+    cmd->has_encoders = true;
++   state->occlusion.encoder_mode = MTL_VISIBILITY_RESULT_MODE_DISABLED;
+    /* The next draw can rewrite the descriptor before this encoder ends. */
+    state->render.encoder_dummy_mask = state->render.dummy_mask;
+    kk_es_add(KK_ES_RENDER_ENCODERS);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -209,6 +209,9 @@ struct kk_graphics_state {
+       uint32_t chunk;
+       /* Chunk the render pass descriptor writes visibility results to */
+       uint32_t pass_chunk;
++      /* What the current encoder was given last */
++      enum mtl_visibility_result_mode encoder_mode;
++      uint32_t encoder_index;
+    } occlusion;
+ 
+    /* Index buffer */
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2215,9 +2215,15 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc)
+        IS_DIRTY(VI_BINDING_STRIDES) || gfx->dirty & KK_DIRTY_VB)
+       kk_dirty_vertex_root(cmd);
+ 
+-   if (gfx->dirty & KK_DIRTY_OCCLUSION) {
++   /* Metal allows an offset once per pass, so don't repeat it. */
++   if ((gfx->dirty & KK_DIRTY_OCCLUSION) &&
++       (gfx->occlusion.mode != gfx->occlusion.encoder_mode ||
++        (gfx->occlusion.mode != MTL_VISIBILITY_RESULT_MODE_DISABLED &&
++         gfx->occlusion.index != gfx->occlusion.encoder_index))) {
+       mtl_set_visibility_result_mode(enc, gfx->occlusion.mode,
+                                      gfx->occlusion.index * sizeof(uint64_t));
++      gfx->occlusion.encoder_mode = gfx->occlusion.mode;
++      gfx->occlusion.encoder_index = gfx->occlusion.index;
+    }
+    cmd->msc_raster_state_valid = ordinary_msc;
+ }

@@ -1,0 +1,1106 @@
+Subject: [PATCH] zink: fixes from Mesa 26.2.5 to 26.2.8
+
+Commits of the 26.2 branch, oldest MR first:
+
+6e8d72d9 zink: check the primitive type after zink_batch_rp() (!45215)
+27f15bec zink: clear the generated tcs nir pointer after it is freed (!45215)
+aa332e16 zink: take ralloc_lock around screen-parented rallocs (!45215)
+6b4efe72 zink: stop parenting the screen's semaphore arrays to the screen (!45215)
+fadbfada zink: update the pipeline when the draw mode needs a different one (!45704)
+1b94babe zink: update the last vertex stage variant when its key changes (!45704)
+861465c6 zink: only try DISJOINT for multi-planar formats in find_good_mod (!45704)
+2bf03ed9 zink: create msrtss transients with only the attached level (!45704)
+f6ff9f2f zink: reload msrtss transients after transfer writes to the image (!45704)
+637e266e zink: share bindless handles between contexts (!45704)
+48a1d7de zink: track bindless image access per context (!45704)
+71f1aec6 zink: drop bindless residency on context destroy (!45704)
+24e6a176 zink: fix bindless image buffer descriptors (!45704)
+b533e68a zink: index bindless buffer arrays without the handle offset (!45704)
+3d488ff6 zink: unlock the copy context when timestamp query creation fails (!45704)
+7dfab802 zink: don't update unordered state in get_cmdbuf() in the presence of current usage (!45704)
+522e23d5 zink: cast last operands of SpvOpGroupNonUniformShuffle* ops to unsigned (!46186)
+d0b02198 zink: don't charge a batch the whole slab for a suballocated resource (!46186)
+ec72ec1f zink: implement snorm/unorm pack and unpack ops in ntv (!46186)
+7cf3fa87 zink: only attempt to resolve when nr_samples > 1 (!46724)
+
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/<number>
+
+Base: Mesa 26.2.3 31e9a6b2e95e and 26.2.4 7b5c29eef7a7, after 0053.
+fadbfada keeps the vertex_state_changed test of 0005. f6ff9f2f marks the
+transient at the end of zink_resource_image_transfer_dst_barrier(), so that
+0006 applies after it.
+Upstream: all in 26.2.8. Drop it when the guest moves there.
+
+diff --git a/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c b/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
+index 8394f040d..865d6d681 100644
+--- a/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
++++ b/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
+@@ -2002,6 +2002,13 @@ emit_alu(struct ntv_context *ctx, nir_alu_instr *alu)
+       atype = nir_type_float; \
+       break;
+ 
++#define BUILTIN_UNOPU(nir_op, spirv_op) \
++   case nir_op: \
++      assert(nir_op_infos[alu->op].num_inputs == 1); \
++      result = emit_builtin_unop(ctx, spirv_op, get_def_type(ctx, &alu->def, nir_type_uint), src[0]); \
++      atype = nir_type_uint; \
++      break;
++
+    BUILTIN_UNOP(nir_op_iabs, GLSLstd450SAbs)
+    BUILTIN_UNOP(nir_op_fabs, GLSLstd450FAbs)
+    BUILTIN_UNOP(nir_op_fsqrt, GLSLstd450Sqrt)
+@@ -2021,13 +2028,18 @@ emit_alu(struct ntv_context *ctx, nir_alu_instr *alu)
+    BUILTIN_UNOP(nir_op_find_lsb, GLSLstd450FindILsb)
+    BUILTIN_UNOP(nir_op_ifind_msb, GLSLstd450FindSMsb)
+ 
+-   case nir_op_pack_half_2x16:
+-      assert(nir_op_infos[alu->op].num_inputs == 1);
+-      result = emit_builtin_unop(ctx, GLSLstd450PackHalf2x16, get_def_type(ctx, &alu->def, nir_type_uint), src[0]);
+-      break;
+-
++   BUILTIN_UNOPU(nir_op_pack_half_2x16, GLSLstd450PackHalf2x16)
++   BUILTIN_UNOPU(nir_op_pack_snorm_2x16, GLSLstd450PackSnorm2x16)
++   BUILTIN_UNOPU(nir_op_pack_unorm_2x16, GLSLstd450PackUnorm2x16)
++   BUILTIN_UNOPU(nir_op_pack_snorm_4x8, GLSLstd450PackSnorm4x8)
++   BUILTIN_UNOPU(nir_op_pack_unorm_4x8, GLSLstd450PackUnorm4x8)
++   BUILTIN_UNOPF(nir_op_unpack_snorm_2x16, GLSLstd450UnpackSnorm2x16)
++   BUILTIN_UNOPF(nir_op_unpack_unorm_2x16, GLSLstd450UnpackUnorm2x16)
++   BUILTIN_UNOPF(nir_op_unpack_snorm_4x8, GLSLstd450UnpackSnorm4x8)
++   BUILTIN_UNOPF(nir_op_unpack_unorm_4x8, GLSLstd450UnpackUnorm4x8)
+    BUILTIN_UNOPF(nir_op_unpack_half_2x16, GLSLstd450UnpackHalf2x16)
+ #undef BUILTIN_UNOP
++#undef BUILTIN_UNOPU
+ #undef BUILTIN_UNOPF
+ 
+    case nir_op_frcp:
+@@ -3642,9 +3654,14 @@ emit_shuffle(struct ntv_context *ctx, nir_intrinsic_instr *intr)
+               nir_intrinsic_infos[intr->intrinsic].name);
+       UNREACHABLE("unhandled intrinsic");
+    }
+-   nir_alu_type atype, unused;
++   nir_alu_type atype, btype;
+    SpvId src0 = get_src(ctx, &intr->src[0], &atype);
+-   SpvId src1 = get_src(ctx, &intr->src[1], &unused);
++   SpvId src1 = get_src(ctx, &intr->src[1], &btype);
++
++   if (btype != nir_type_uint) {
++      SpvId uint_type = get_uvec_type(ctx, intr->src[1].ssa->bit_size, 1);
++      src1 = emit_bitcast(ctx, uint_type, src1);
++   }
+ 
+    SpvId result = spirv_builder_emit_binop_subgroup(&ctx->builder, op, get_def_type(ctx, intr->src[0].ssa, atype), src0, src1);
+    store_def(ctx, intr->def.index, result, atype);
+diff --git a/src/gallium/drivers/zink/zink_batch.c b/src/gallium/drivers/zink/zink_batch.c
+index 1eb17efff..9058fddb6 100644
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -167,13 +167,9 @@ static void
+ reset_batch_state_ctx(struct zink_context *ctx, struct zink_batch_state *bs)
+ {
+    /* this is where bindless texture/buffer ids get recycled */
+-   for (unsigned i = 0; i < 2; i++) {
+-      while (util_dynarray_contains(&bs->bindless_releases[i], uint32_t)) {
+-         uint32_t handle = util_dynarray_pop(&bs->bindless_releases[i], uint32_t);
+-         bool is_buffer = ZINK_BINDLESS_IS_BUFFER(handle);
+-         struct util_idalloc *ids = i ? &ctx->di.bindless[is_buffer].img_slots : &ctx->di.bindless[is_buffer].tex_slots;
+-         util_idalloc_free(ids, is_buffer ? handle - ZINK_MAX_BINDLESS_HANDLES : handle);
+-      }
++   while (util_dynarray_contains(&bs->bindless_unrefs, struct zink_bindless_descriptor *)) {
++      struct zink_bindless_descriptor *bd = util_dynarray_pop(&bs->bindless_unrefs, struct zink_bindless_descriptor *);
++      zink_bindless_descriptor_unref(zink_screen(ctx->base.screen), bd);
+    }
+ 
+    /* queries must only be destroyed once they are inactive */
+@@ -258,8 +254,7 @@ zink_batch_state_destroy(struct zink_screen *screen, struct zink_batch_state *bs
+    util_dynarray_fini(&bs->swapchain_obj);
+    util_dynarray_fini(&bs->swapchain_obj_unsync);
+    util_dynarray_fini(&bs->zombie_samplers);
+-   util_dynarray_fini(&bs->bindless_releases[0]);
+-   util_dynarray_fini(&bs->bindless_releases[1]);
++   util_dynarray_fini(&bs->bindless_unrefs);
+    util_dynarray_fini(&bs->acquires);
+    util_dynarray_fini(&bs->signal_semaphores);
+    util_dynarray_fini(&bs->user_signal_semaphores);
+@@ -381,8 +376,7 @@ create_batch_state(struct zink_context *ctx)
+    bs->freed_sparse_backing_bos = UTIL_DYNARRAY_INIT;
+    bs->acquires = UTIL_DYNARRAY_INIT;
+    bs->acquire_flags = UTIL_DYNARRAY_INIT;
+-   bs->bindless_releases[0] = UTIL_DYNARRAY_INIT;
+-   bs->bindless_releases[1] = UTIL_DYNARRAY_INIT;
++   bs->bindless_unrefs = UTIL_DYNARRAY_INIT;
+    bs->swapchain_obj = UTIL_DYNARRAY_INIT;
+    bs->swapchain_obj_unsync = UTIL_DYNARRAY_INIT;
+    bs->fence.mfences = UTIL_DYNARRAY_INIT;
+@@ -1081,7 +1075,7 @@ batch_reference_resource_move_internal(struct zink_batch_state *bs, struct zink_
+    bs->buffer_indices_hashlist[hash] = idx & 0x7fff;
+    bs->last_added_obj = res->obj;
+    if (!(res->base.b.flags & PIPE_RESOURCE_FLAG_SPARSE)) {
+-      bs->resource_size += res->obj->size;
++      bs->resource_size += bo->base.size;
+    } else {
+       /* Sparse backing pages are not directly referenced by the batch as
+        * there can be a lot of them.
+diff --git a/src/gallium/drivers/zink/zink_compiler.c b/src/gallium/drivers/zink/zink_compiler.c
+index 0b0e3fe75..9ba616750 100644
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -4564,6 +4564,14 @@ create_bindless_image(nir_shader *nir, enum glsl_sampler_dim dim, unsigned descr
+    return var;
+ }
+ 
++/* buffer handles are offset by ZINK_MAX_BINDLESS_HANDLES for internal tracking */
++static nir_def *
++bindless_array_index(nir_builder *b, nir_def *handle, bool is_buffer)
++{
++   nir_def *idx = nir_u2uN(b, handle, 32);
++   return is_buffer ? nir_iadd_imm(b, idx, -ZINK_MAX_BINDLESS_HANDLES) : idx;
++}
++
+ /* rewrite bindless instructions as array deref instructions */
+ static bool
+ lower_bindless_instr(nir_builder *b, nir_instr *in, void *data)
+@@ -4587,7 +4595,7 @@ lower_bindless_instr(nir_builder *b, nir_instr *in, void *data)
+       b->cursor = nir_before_instr(in);
+       nir_deref_instr *deref = nir_build_deref_var(b, var);
+       if (glsl_type_is_array(var->type))
+-         deref = nir_build_deref_array(b, deref, nir_u2uN(b, tex->src[idx].src.ssa, 32));
++         deref = nir_build_deref_array(b, deref, bindless_array_index(b, tex->src[idx].src.ssa, tex->sampler_dim == GLSL_SAMPLER_DIM_BUF));
+       nir_src_rewrite(&tex->src[idx].src, &deref->def);
+ 
+       /* bindless sampling uses the variable type directly, which means the tex instr has to exactly
+@@ -4641,7 +4649,7 @@ lower_bindless_instr(nir_builder *b, nir_instr *in, void *data)
+    b->cursor = nir_before_instr(in);
+    nir_deref_instr *deref = nir_build_deref_var(b, var);
+    if (glsl_type_is_array(var->type))
+-      deref = nir_build_deref_array(b, deref, nir_u2uN(b, instr->src[0].ssa, 32));
++      deref = nir_build_deref_array(b, deref, bindless_array_index(b, instr->src[0].ssa, dim == GLSL_SAMPLER_DIM_BUF));
+    nir_src_rewrite(&instr->src[0], &deref->def);
+    return true;
+ }
+diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
+index f01417f83..72597dd39 100644
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -97,6 +97,11 @@ check_resource_for_batch_ref(struct zink_context *ctx, struct zink_resource *res
+       zink_batch_reference_resource(ctx, res);
+ }
+ 
++static void
++texture_handle_residency(struct zink_context *ctx, struct zink_bindless_descriptor *bd, bool resident);
++static void
++image_handle_residency(struct zink_context *ctx, struct zink_bindless_descriptor *bd, unsigned paccess, bool resident);
++
+ static void
+ zink_context_destroy(struct pipe_context *pctx)
+ {
+@@ -106,6 +111,20 @@ zink_context_destroy(struct pipe_context *pctx)
+    struct pipe_framebuffer_state fb = {0};
+    pctx->set_framebuffer_state(pctx, &fb);
+ 
++   /* handles outlive the context in its share group, so only drop its residency;
++    * the frontend may have deleted them already, so this can't look them up
++    */
++   for (unsigned i = 0; i < 2; i++) {
++      struct util_dynarray *resident = &ctx->di.bindless[i].resident;
++      while (util_dynarray_contains(resident, struct zink_bindless_resident)) {
++         struct zink_bindless_descriptor *bd = util_dynarray_top_ptr(resident, struct zink_bindless_resident)->bd;
++         if (i)
++            image_handle_residency(ctx, bd, 0, false);
++         else
++            texture_handle_residency(ctx, bd, false);
++      }
++   }
++
+ #if HAVE_RENDERDOC_INTEGRATION
+    if (screen->base.num_contexts == 1 && screen->renderdoc_capturing) {
+       ctx->bs->has_work = true;
+@@ -221,8 +240,6 @@ zink_context_destroy(struct pipe_context *pctx)
+    simple_mtx_unlock(&screen->free_batch_states_lock);
+ 
+    for (unsigned i = 0; i < 2; i++) {
+-      util_idalloc_fini(&ctx->di.bindless[i].tex_slots);
+-      util_idalloc_fini(&ctx->di.bindless[i].img_slots);
+       if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB)
+          free(ctx->di.bindless[i].db.buffer_infos);
+       else
+@@ -921,6 +938,14 @@ zink_bind_sampler_states_nonseamless(struct pipe_context *pctx,
+    update_nonseamless_shader_key(ctx, shader);
+ }
+ 
++static void
++free_sampler_state(struct zink_screen *screen, struct zink_sampler_state *sampler)
++{
++   if (sampler->custom_border_color)
++      p_atomic_dec(&screen->cur_custom_border_color_samplers);
++   FREE(sampler);
++}
++
+ static void
+ zink_delete_sampler_state(struct pipe_context *pctx,
+                           void *sampler_state)
+@@ -933,9 +958,7 @@ zink_delete_sampler_state(struct pipe_context *pctx,
+       if (sampler->sampler_clamped)
+          util_dynarray_append(&bs->zombie_samplers, sampler->sampler_clamped);
+    }
+-   if (sampler->custom_border_color)
+-      p_atomic_dec(&zink_screen(pctx->screen)->cur_custom_border_color_samplers);
+-   FREE(sampler);
++   free_sampler_state(zink_screen(pctx->screen), sampler);
+ }
+ 
+ static VkImageAspectFlags
+@@ -2548,6 +2571,57 @@ zink_set_sampler_views(struct pipe_context *pctx,
+    }
+ }
+ 
++static uint64_t
++add_bindless_descriptor(struct zink_screen *screen, struct zink_bindless_descriptor *bd, bool is_image)
++{
++   bool is_buffer = bd->ds.is_buffer;
++   bd->refcount = 1;
++   bd->is_image = is_image;
++   simple_mtx_lock(&screen->bindless_handles.lock);
++   uint64_t handle = util_idalloc_alloc(&screen->bindless_handles.table[is_image][is_buffer].slots);
++   if (is_buffer)
++      handle += ZINK_MAX_BINDLESS_HANDLES;
++   bd->handle = handle;
++   _mesa_hash_table_insert(&screen->bindless_handles.table[is_image][is_buffer].handles, (void*)(uintptr_t)handle, bd);
++   simple_mtx_unlock(&screen->bindless_handles.lock);
++   return handle;
++}
++
++static struct zink_bindless_descriptor *
++find_bindless_descriptor(struct zink_screen *screen, uint64_t handle, bool is_image, bool remove)
++{
++   struct hash_table *ht = &screen->bindless_handles.table[is_image][ZINK_BINDLESS_IS_BUFFER(handle)].handles;
++   simple_mtx_lock(&screen->bindless_handles.lock);
++   struct hash_entry *he = _mesa_hash_table_search(ht, (void*)(uintptr_t)handle);
++   assert(he);
++   struct zink_bindless_descriptor *bd = he->data;
++   if (remove)
++      _mesa_hash_table_remove(ht, he);
++   simple_mtx_unlock(&screen->bindless_handles.lock);
++   return bd;
++}
++
++/* refs drop after the batch which used them, so the last one finds it idle */
++void
++zink_bindless_descriptor_unref(struct zink_screen *screen, struct zink_bindless_descriptor *bd)
++{
++   if (!p_atomic_dec_zero(&bd->refcount))
++      return;
++
++   simple_mtx_lock(&screen->bindless_handles.lock);
++   util_idalloc_free(&screen->bindless_handles.table[bd->is_image][bd->ds.is_buffer].slots, ZINK_BINDLESS_SLOT(bd->handle));
++   simple_mtx_unlock(&screen->bindless_handles.lock);
++
++   if (bd->sampler) {
++      VKSCR(DestroySampler)(screen->dev, bd->sampler->sampler, NULL);
++      if (bd->sampler->sampler_clamped)
++         VKSCR(DestroySampler)(screen->dev, bd->sampler->sampler_clamped, NULL);
++      free_sampler_state(screen, bd->sampler);
++   }
++   pipe_resource_reference(&bd->pres, NULL);
++   free(bd);
++}
++
+ static uint64_t
+ zink_create_texture_handle(struct pipe_context *pctx, struct pipe_sampler_view *view, const struct pipe_sampler_state *state)
+ {
+@@ -2578,30 +2652,31 @@ zink_create_texture_handle(struct pipe_context *pctx, struct pipe_sampler_view *
+       bd->first_layer = view->u.tex.first_layer;
+       bd->last_layer = view->u.tex.last_layer;
+    }
+-   uint64_t handle = util_idalloc_alloc(&ctx->di.bindless[bd->ds.is_buffer].tex_slots);
+-   if (bd->ds.is_buffer)
+-      handle += ZINK_MAX_BINDLESS_HANDLES;
+-   bd->handle = handle;
+-   _mesa_hash_table_insert(&ctx->di.bindless[bd->ds.is_buffer].tex_handles, (void*)(uintptr_t)handle, bd);
+-   return handle;
++   return add_bindless_descriptor(zink_screen(pctx->screen), bd, false);
+ }
+ 
+ static void
+ zink_delete_texture_handle(struct pipe_context *pctx, uint64_t handle)
+ {
+    struct zink_context *ctx = zink_context(pctx);
+-   bool is_buffer = ZINK_BINDLESS_IS_BUFFER(handle);
+-   struct hash_entry *he = _mesa_hash_table_search(&ctx->di.bindless[is_buffer].tex_handles, (void*)(uintptr_t)handle);
+-   assert(he);
+-   struct zink_bindless_descriptor *bd = he->data;
+-   struct zink_descriptor_surface *ds = &bd->ds;
+-   _mesa_hash_table_remove(&ctx->di.bindless[is_buffer].tex_handles, he);
+-   uint32_t h = handle;
+-   util_dynarray_append(&ctx->bs->bindless_releases[0], h);
++   struct zink_bindless_descriptor *bd = find_bindless_descriptor(zink_screen(pctx->screen), handle, false, true);
++   util_dynarray_append(&ctx->bs->bindless_unrefs, bd);
++}
+ 
+-   pipe_resource_reference(&bd->pres, NULL);
+-   pctx->delete_sampler_state(pctx, bd->sampler);
+-   free(ds);
++/* returns the access this context made the handle resident with */
++static unsigned
++remove_bindless_resident(struct zink_context *ctx, struct zink_bindless_descriptor *bd)
++{
++   struct util_dynarray *resident = &ctx->di.bindless[bd->is_image].resident;
++   /* scan from the back, since the destroy drain removes the last entry */
++   util_dynarray_foreach_reverse(resident, struct zink_bindless_resident, r) {
++      if (r->bd == bd) {
++         unsigned access = r->access;
++         *r = util_dynarray_pop(resident, struct zink_bindless_resident);
++         return access;
++      }
++   }
++   UNREACHABLE("bindless handle not resident");
+ }
+ 
+ static void
+@@ -2651,19 +2726,15 @@ unbind_bindless_descriptor(struct zink_context *ctx, struct zink_resource *res)
+ }
+ 
+ static void
+-zink_make_texture_handle_resident(struct pipe_context *pctx, uint64_t handle, bool resident)
++texture_handle_residency(struct zink_context *ctx, struct zink_bindless_descriptor *bd, bool resident)
+ {
+-   struct zink_context *ctx = zink_context(pctx);
+    bool general_layout = zink_screen(ctx->base.screen)->driver_workarounds.general_layout;
+-   bool is_buffer = ZINK_BINDLESS_IS_BUFFER(handle);
+-   struct hash_entry *he = _mesa_hash_table_search(&ctx->di.bindless[is_buffer].tex_handles, (void*)(uintptr_t)handle);
+-   assert(he);
+-   struct zink_bindless_descriptor *bd = he->data;
++   uint32_t handle = ZINK_BINDLESS_SLOT(bd->handle);
++   bool is_buffer = ZINK_BINDLESS_IS_BUFFER(bd->handle);
+    struct zink_descriptor_surface *ds = &bd->ds;
+    struct zink_resource *res = zink_resource(bd->pres);
+-   if (is_buffer)
+-      handle -= ZINK_MAX_BINDLESS_HANDLES;
+    if (resident) {
++      p_atomic_inc(&bd->refcount);
+       update_res_bind_count(ctx, res, false, false);
+       update_res_bind_count(ctx, res, true, false);
+       res->bindless[0]++;
+@@ -2702,20 +2773,28 @@ zink_make_texture_handle_resident(struct pipe_context *pctx, uint64_t handle, bo
+       res->gfx_barrier |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+       res->barrier_access[0] |= VK_ACCESS_SHADER_READ_BIT;
+       res->barrier_access[1] |= VK_ACCESS_SHADER_READ_BIT;
+-      util_dynarray_append(&ctx->di.bindless[0].resident, bd);
+-      uint32_t h = is_buffer ? handle + ZINK_MAX_BINDLESS_HANDLES : handle;
+-      util_dynarray_append(&ctx->di.bindless[0].updates, h);
++      struct zink_bindless_resident r = {bd, 0};
++      util_dynarray_append(&ctx->di.bindless[0].resident, r);
++      util_dynarray_append(&ctx->di.bindless[0].updates, bd->handle);
+    } else {
+       zero_bindless_descriptor(ctx, handle, is_buffer, false);
+-      util_dynarray_delete_unordered(&ctx->di.bindless[0].resident, struct zink_bindless_descriptor *, bd);
++      remove_bindless_resident(ctx, bd);
+       res->bindless[0]--;
+       unbind_bindless_descriptor(ctx, res);
+       update_res_bind_count(ctx, res, false, true);
+       update_res_bind_count(ctx, res, true, true);
++      util_dynarray_append(&ctx->bs->bindless_unrefs, bd);
+    }
+    ctx->di.bindless_dirty[0] = true;
+ }
+ 
++static void
++zink_make_texture_handle_resident(struct pipe_context *pctx, uint64_t handle, bool resident)
++{
++   struct zink_bindless_descriptor *bd = find_bindless_descriptor(zink_screen(pctx->screen), handle, false, false);
++   texture_handle_residency(zink_context(pctx), bd, resident);
++}
++
+ static uint64_t
+ zink_create_image_handle(struct pipe_context *pctx, const struct pipe_image_view *view)
+ {
+@@ -2733,54 +2812,34 @@ zink_create_image_handle(struct pipe_context *pctx, const struct pipe_image_view
+ 
+    bd->ds.is_buffer = res->base.b.target == PIPE_BUFFER;
+    pipe_resource_reference(&bd->pres, view->resource);
+-   if (res->base.b.target == PIPE_BUFFER)
+-      if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB) {
+-         bd->ds.db.format = view->format;
+-         bd->ds.db.offset = view->u.buf.offset;
+-         bd->ds.db.size = view->u.buf.size;
+-      } else {
+-         bd->ds.bufferview = create_image_bufferview(ctx, view);
+-      }
+-   else {
++   if (res->base.b.target == PIPE_BUFFER) {
++      bd->ds.db.format = view->format;
++      bd->ds.db.offset = view->u.buf.offset;
++      bd->ds.db.size = view->u.buf.size;
++   } else {
+       struct zink_resource *import2d = NULL;
+       bd->ds.surface = create_image_surface(ctx, view, false, &import2d);
+       assert(!import2d);
+    }
+-   uint64_t handle = util_idalloc_alloc(&ctx->di.bindless[bd->ds.is_buffer].img_slots);
+-   if (bd->ds.is_buffer)
+-      handle += ZINK_MAX_BINDLESS_HANDLES;
+-   bd->handle = handle;
+-   _mesa_hash_table_insert(&ctx->di.bindless[bd->ds.is_buffer].img_handles, (void*)(uintptr_t)handle, bd);
+-   return handle;
++   return add_bindless_descriptor(zink_screen(pctx->screen), bd, true);
+ }
+ 
+ static void
+ zink_delete_image_handle(struct pipe_context *pctx, uint64_t handle)
+ {
+    struct zink_context *ctx = zink_context(pctx);
+-   bool is_buffer = ZINK_BINDLESS_IS_BUFFER(handle);
+-   struct hash_entry *he = _mesa_hash_table_search(&ctx->di.bindless[is_buffer].img_handles, (void*)(uintptr_t)handle);
+-   assert(he);
+-   struct zink_bindless_descriptor *bd = he->data;
+-   struct zink_descriptor_surface *ds = &bd->ds;
+-   _mesa_hash_table_remove(&ctx->di.bindless[is_buffer].img_handles, he);
+-   uint32_t h = handle;
+-   util_dynarray_append(&ctx->bs->bindless_releases[1], h);
+-
+-   pipe_resource_reference(&bd->pres, NULL);
+-   free(ds);
++   struct zink_bindless_descriptor *bd = find_bindless_descriptor(zink_screen(pctx->screen), handle, true, true);
++   util_dynarray_append(&ctx->bs->bindless_unrefs, bd);
+ }
+ 
+ static void
+-zink_make_image_handle_resident(struct pipe_context *pctx, uint64_t handle, unsigned paccess, bool resident)
++image_handle_residency(struct zink_context *ctx, struct zink_bindless_descriptor *bd, unsigned paccess, bool resident)
+ {
+-   struct zink_context *ctx = zink_context(pctx);
+-   bool is_buffer = ZINK_BINDLESS_IS_BUFFER(handle);
+-   struct hash_entry *he = _mesa_hash_table_search(&ctx->di.bindless[is_buffer].img_handles, (void*)(uintptr_t)handle);
+-   assert(he);
+-   struct zink_bindless_descriptor *bd = he->data;
++   uint32_t handle = ZINK_BINDLESS_SLOT(bd->handle);
++   bool is_buffer = ZINK_BINDLESS_IS_BUFFER(bd->handle);
+    struct zink_descriptor_surface *ds = &bd->ds;
+-   bd->access = paccess;
++   if (!resident)
++      paccess = remove_bindless_resident(ctx, bd);
+    struct zink_resource *res = zink_resource(bd->pres);
+    VkAccessFlags access = 0;
+    if (paccess & PIPE_IMAGE_ACCESS_WRITE) {
+@@ -2796,9 +2855,8 @@ zink_make_image_handle_resident(struct pipe_context *pctx, uint64_t handle, unsi
+    if (paccess & PIPE_IMAGE_ACCESS_READ) {
+       access |= VK_ACCESS_SHADER_READ_BIT;
+    }
+-   if (is_buffer)
+-      handle -= ZINK_MAX_BINDLESS_HANDLES;
+    if (resident) {
++      p_atomic_inc(&bd->refcount);
+       update_res_bind_count(ctx, res, false, false);
+       update_res_bind_count(ctx, res, true, false);
+       res->image_bind_count[0]++;
+@@ -2806,13 +2864,15 @@ zink_make_image_handle_resident(struct pipe_context *pctx, uint64_t handle, unsi
+       res->bindless[1]++;
+       if (is_buffer) {
+          if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB) {
+-            ctx->di.bindless[0].db.buffer_infos[handle].address = res->obj->bda + ds->db.offset;
+-            ctx->di.bindless[0].db.buffer_infos[handle].range = ds->db.size;
+-            ctx->di.bindless[0].db.buffer_infos[handle].format = zink_get_format(zink_screen(ctx->base.screen), ds->db.format);
++            ctx->di.bindless[1].db.buffer_infos[handle].address = res->obj->bda + ds->db.offset;
++            ctx->di.bindless[1].db.buffer_infos[handle].range = ds->db.size;
++            ctx->di.bindless[1].db.buffer_infos[handle].format = zink_get_format(zink_screen(ctx->base.screen), ds->db.format);
+          } else {
+             struct zink_buffer_view *bv = get_buffer_view(ctx, res, ds->db.format, ds->db.offset, ds->db.size);
+             ctx->di.bindless[1].t.buffer_infos[handle] = bv->buffer_view;
+          }
++         if (paccess & PIPE_IMAGE_ACCESS_WRITE)
++            util_range_add(&res->base.b, &res->valid_buffer_range, ds->db.offset, ds->db.offset + ds->db.size);
+          zink_screen(ctx->base.screen)->buffer_barrier(ctx, res, access, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+          zink_batch_resource_usage_set(ctx->bs, res, zink_resource_access_is_write(access), true);
+          zink_resource_disable_unordered(res, zink_resource_access_is_write(access));
+@@ -2829,20 +2889,27 @@ zink_make_image_handle_resident(struct pipe_context *pctx, uint64_t handle, unsi
+       res->gfx_barrier |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+       res->barrier_access[0] |= access;
+       res->barrier_access[1] |= access;
+-      util_dynarray_append(&ctx->di.bindless[1].resident, bd);
+-      uint32_t h = is_buffer ? handle + ZINK_MAX_BINDLESS_HANDLES : handle;
+-      util_dynarray_append(&ctx->di.bindless[1].updates, h);
++      struct zink_bindless_resident r = {bd, paccess};
++      util_dynarray_append(&ctx->di.bindless[1].resident, r);
++      util_dynarray_append(&ctx->di.bindless[1].updates, bd->handle);
+    } else {
+       zero_bindless_descriptor(ctx, handle, is_buffer, true);
+-      util_dynarray_delete_unordered(&ctx->di.bindless[1].resident, struct zink_bindless_descriptor *, bd);
+       res->bindless[1]--;
+       unbind_bindless_descriptor(ctx, res);
+       unbind_shader_image_counts(ctx, res, false, false);
+       unbind_shader_image_counts(ctx, res, true, false);
++      util_dynarray_append(&ctx->bs->bindless_unrefs, bd);
+    }
+    ctx->di.bindless_dirty[1] = true;
+ }
+ 
++static void
++zink_make_image_handle_resident(struct pipe_context *pctx, uint64_t handle, unsigned paccess, bool resident)
++{
++   struct zink_bindless_descriptor *bd = find_bindless_descriptor(zink_screen(pctx->screen), handle, true, false);
++   image_handle_residency(zink_context(pctx), bd, paccess, resident);
++}
++
+ static void
+ zink_set_global_binding(struct pipe_context *pctx,
+                         unsigned first, unsigned count,
+@@ -3354,7 +3421,7 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
+             /* swapchain acquire can change this surface */
+             iv = zink_create_fb_surface(&ctx->base, &templ)->image_view;
+          }
+-         if (ctx->fb_state.cbufs[i].nr_samples && !has_msrtss) {
++         if (ctx->fb_state.cbufs[i].nr_samples > 1 && !has_msrtss) {
+             ctx->dynamic_fb.attachments[i].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+             ctx->dynamic_fb.attachments[i].resolveImageView = iv;
+             ctx->dynamic_fb.attachments[i].resolveImageLayout = res->layout;
+@@ -3404,7 +3471,7 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
+       struct zink_resource *res = zink_resource(ctx->fb_state.zsbuf.texture);
+       prep_fb_attachment(ctx, res, ctx->fb_state.nr_cbufs);
+       VkImageView iv = zink_create_fb_surface(&ctx->base, &ctx->fb_state.zsbuf)->image_view;
+-      if (ctx->fb_state.zsbuf.nr_samples && !has_msrtss) {
++      if (ctx->fb_state.zsbuf.nr_samples > 1 && !has_msrtss) {
+          ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].resolveImageView = iv;
+          ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].resolveImageLayout = res->layout;
+          ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS+1].resolveImageView = iv;
+@@ -3981,11 +4048,11 @@ zink_update_descriptor_refs(struct zink_context *ctx, bool compute)
+    if (ctx->di.bindless_refs_dirty) {
+       ctx->di.bindless_refs_dirty = false;
+       for (unsigned i = 0; i < 2; i++) {
+-         util_dynarray_foreach(&ctx->di.bindless[i].resident, struct zink_bindless_descriptor*, bd) {
+-            struct zink_resource *res = zink_resource((*bd)->pres);
+-            zink_batch_resource_usage_set(ctx->bs, res, (*bd)->access & PIPE_IMAGE_ACCESS_WRITE, res->obj->is_buffer);
++         util_dynarray_foreach(&ctx->di.bindless[i].resident, struct zink_bindless_resident, r) {
++            struct zink_resource *res = zink_resource(r->bd->pres);
++            zink_batch_resource_usage_set(ctx->bs, res, r->access & PIPE_IMAGE_ACCESS_WRITE, res->obj->is_buffer);
+             if (!ctx->unordered_blitting)
+-               zink_resource_disable_unordered(res, (*bd)->access & PIPE_IMAGE_ACCESS_WRITE || !res->obj->is_buffer);
++               zink_resource_disable_unordered(res, r->access & PIPE_IMAGE_ACCESS_WRITE || !res->obj->is_buffer);
+          }
+       }
+    }
+@@ -6063,14 +6130,6 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
+       ctx->base.delete_image_handle = zink_delete_image_handle;
+       ctx->base.make_image_handle_resident = zink_make_image_handle_resident;
+       for (unsigned i = 0; i < 2; i++) {
+-         _mesa_hash_table_init(&ctx->di.bindless[i].img_handles, ctx, _mesa_hash_pointer, _mesa_key_pointer_equal);
+-         _mesa_hash_table_init(&ctx->di.bindless[i].tex_handles, ctx, _mesa_hash_pointer, _mesa_key_pointer_equal);
+-
+-         /* allocate 1024 slots and reserve slot 0 */
+-         util_idalloc_init(&ctx->di.bindless[i].tex_slots, ZINK_MAX_BINDLESS_HANDLES);
+-         util_idalloc_alloc(&ctx->di.bindless[i].tex_slots);
+-         util_idalloc_init(&ctx->di.bindless[i].img_slots, ZINK_MAX_BINDLESS_HANDLES);
+-         util_idalloc_alloc(&ctx->di.bindless[i].img_slots);
+          if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB) {
+             ctx->di.bindless[i].db.buffer_infos = malloc(sizeof(VkDescriptorAddressInfoEXT) * ZINK_MAX_BINDLESS_HANDLES);
+             if (!ctx->di.bindless[i].db.buffer_infos) {
+diff --git a/src/gallium/drivers/zink/zink_context.h b/src/gallium/drivers/zink/zink_context.h
+index 4945d2ccd..18e231b72 100644
+--- a/src/gallium/drivers/zink/zink_context.h
++++ b/src/gallium/drivers/zink/zink_context.h
+@@ -297,6 +297,9 @@ zink_component_mapping(enum pipe_swizzle swizzle)
+ void
+ zink_update_shadow_samplerviews(struct zink_context *ctx, unsigned mask);
+ 
++void
++zink_bindless_descriptor_unref(struct zink_screen *screen, struct zink_bindless_descriptor *bd);
++
+ enum pipe_swizzle
+ zink_clamp_void_swizzle(const struct util_format_description *desc, enum pipe_swizzle swizzle);
+ 
+diff --git a/src/gallium/drivers/zink/zink_descriptors.c b/src/gallium/drivers/zink/zink_descriptors.c
+index 0414ac8ba..1b0f20f1d 100644
+--- a/src/gallium/drivers/zink/zink_descriptors.c
++++ b/src/gallium/drivers/zink/zink_descriptors.c
+@@ -113,14 +113,16 @@ create_layout(struct zink_screen *screen, enum zink_descriptor_type type,
+       return NULL;
+ 
+    size_t bindings_size = num_bindings * sizeof(VkDescriptorSetLayoutBinding);
++   simple_mtx_lock(&screen->ralloc_lock);
+    struct zink_descriptor_layout_key *k = ralloc_size(screen, sizeof(struct zink_descriptor_layout_key) + bindings_size);
++   struct zink_descriptor_layout *layout = rzalloc(screen, struct zink_descriptor_layout);
++   simple_mtx_unlock(&screen->ralloc_lock);
+    k->num_bindings = num_bindings;
+    if (num_bindings) {
+       k->bindings = (void *)(k + 1);
+       memcpy(k->bindings, bindings, bindings_size);
+    }
+ 
+-   struct zink_descriptor_layout *layout = rzalloc(screen, struct zink_descriptor_layout);
+    layout->layout = dsl;
+    *layout_key = k;
+    return layout;
+@@ -140,9 +142,9 @@ descriptor_util_layout_get(struct zink_screen *screen, enum zink_descriptor_type
+    /* push descriptor layouts are unique and can't be reused */
+    if (type != ZINK_DESCRIPTOR_TYPE_UNIFORMS) {
+       hash = hash_descriptor_layout(&key);
+-      simple_mtx_lock(&screen->desc_set_layouts_lock);
++      simple_mtx_lock(&screen->ralloc_lock);
+       struct hash_entry *he = _mesa_hash_table_search_pre_hashed(&screen->desc_set_layouts[type], hash, &key);
+-      simple_mtx_unlock(&screen->desc_set_layouts_lock);
++      simple_mtx_unlock(&screen->ralloc_lock);
+       if (he) {
+          *layout_key = (void*)he->key;
+          return he->data;
+@@ -151,18 +153,18 @@ descriptor_util_layout_get(struct zink_screen *screen, enum zink_descriptor_type
+ 
+    struct zink_descriptor_layout *layout = create_layout(screen, type, bindings, num_bindings, layout_key);
+    if (layout && type != ZINK_DESCRIPTOR_TYPE_UNIFORMS) {
+-      simple_mtx_lock(&screen->desc_set_layouts_lock);
++      simple_mtx_lock(&screen->ralloc_lock);
+       struct hash_entry *he = _mesa_hash_table_search_pre_hashed(&screen->desc_set_layouts[type], hash, &key);
+       if (he) {
+          VKSCR(DestroyDescriptorSetLayout)(screen->dev, layout->layout, NULL);
+          ralloc_free(layout);
+          *layout_key = (void*)he->key;
+-         simple_mtx_unlock(&screen->desc_set_layouts_lock);
++         simple_mtx_unlock(&screen->ralloc_lock);
+          return he->data;
+       } else {
+          _mesa_hash_table_insert_pre_hashed(&screen->desc_set_layouts[type], hash, *layout_key, layout);
+       }
+-      simple_mtx_unlock(&screen->desc_set_layouts_lock);
++      simple_mtx_unlock(&screen->ralloc_lock);
+    }
+    return layout;
+ }
+@@ -213,13 +215,17 @@ descriptor_util_pool_key_get(struct zink_screen *screen, enum zink_descriptor_ty
+       }
+    }
+ 
++   simple_mtx_lock(&screen->ralloc_lock);
+    struct zink_descriptor_pool_key *pool_key = rzalloc(screen, struct zink_descriptor_pool_key);
++   simple_mtx_unlock(&screen->ralloc_lock);
+    pool_key->layout = layout_key;
+    pool_key->num_type_sizes = num_type_sizes;
+    assert(pool_key->num_type_sizes);
+    memcpy(pool_key->sizes, sizes, num_type_sizes * sizeof(VkDescriptorPoolSize));
+    if (type != ZINK_DESCRIPTOR_TYPE_UNIFORMS) {
++      simple_mtx_lock(&screen->ralloc_lock);
+       _mesa_set_add_pre_hashed(&screen->desc_pool_keys[type], hash, pool_key);
++      simple_mtx_unlock(&screen->ralloc_lock);
+       pool_key->id = screen->desc_pool_keys[type].entries - 1;
+       simple_mtx_unlock(&screen->desc_pool_keys_lock);
+    }
+@@ -1749,7 +1755,6 @@ zink_descriptor_layouts_init(struct zink_screen *screen)
+       _mesa_hash_table_init(&screen->desc_set_layouts[i], screen, hash_descriptor_layout, equals_descriptor_layout);
+       _mesa_set_init(&screen->desc_pool_keys[i], screen, hash_descriptor_pool_key, equals_descriptor_pool_key);
+    }
+-   simple_mtx_init(&screen->desc_set_layouts_lock, mtx_plain);
+    simple_mtx_init(&screen->desc_pool_keys_lock, mtx_plain);
+    return true;
+ }
+@@ -1766,7 +1771,7 @@ zink_descriptor_layouts_deinit(struct zink_screen *screen)
+          _mesa_hash_table_remove(&screen->desc_set_layouts[i], he);
+       }
+    }
+-   simple_mtx_destroy(&screen->desc_set_layouts_lock);
++   simple_mtx_destroy(&screen->ralloc_lock);
+    simple_mtx_destroy(&screen->desc_pool_keys_lock);
+ }
+ 
+@@ -1880,14 +1885,15 @@ zink_descriptors_update_bindless(struct zink_context *ctx)
+          continue;
+       while (util_dynarray_contains(&ctx->di.bindless[i].updates, uint32_t)) {
+          /* updates are tracked by handle */
+-         uint32_t handle = util_dynarray_pop(&ctx->di.bindless[i].updates, uint32_t);
+-         bool is_buffer = ZINK_BINDLESS_IS_BUFFER(handle);
++         uint32_t h = util_dynarray_pop(&ctx->di.bindless[i].updates, uint32_t);
++         bool is_buffer = ZINK_BINDLESS_IS_BUFFER(h);
++         uint32_t handle = ZINK_BINDLESS_SLOT(h);
+          unsigned binding = i * 2 + !!is_buffer;
+          if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB) {
+             if (is_buffer) {
+                size_t size = i ? screen->info.db_props.robustStorageTexelBufferDescriptorSize : screen->info.db_props.robustUniformTexelBufferDescriptorSize;
+                info.type = i ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+-               info.data.pSampler = (void*)&ctx->di.bindless[i].db.buffer_infos[handle - ZINK_MAX_BINDLESS_HANDLES];
++               info.data.pSampler = (void*)&ctx->di.bindless[i].db.buffer_infos[handle];
+                VKSCR(GetDescriptorEXT)(screen->dev, &info, size, ctx->dd.db.bindless_db_map + ctx->dd.db.bindless_db_offsets[binding] + handle * size);
+             } else {
+                info.type = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+@@ -1918,12 +1924,11 @@ zink_descriptors_update_bindless(struct zink_context *ctx)
+             wd.pNext = NULL;
+             wd.dstSet = ctx->dd.t.bindless_set;
+             wd.dstBinding = binding;
+-            /* buffer handle ids are offset by ZINK_MAX_BINDLESS_HANDLES for internal tracking */
+-            wd.dstArrayElement = is_buffer ? handle - ZINK_MAX_BINDLESS_HANDLES : handle;
++            wd.dstArrayElement = handle;
+             wd.descriptorCount = 1;
+             wd.descriptorType = zink_descriptor_type_from_bindless_index(wd.dstBinding);
+             if (is_buffer)
+-               wd.pTexelBufferView = &ctx->di.bindless[i].t.buffer_infos[wd.dstArrayElement];
++               wd.pTexelBufferView = &ctx->di.bindless[i].t.buffer_infos[handle];
+             else
+                wd.pImageInfo = &ctx->di.bindless[i].img_infos[handle];
+             /* this sucks, but sets must be singly updated to be handled correctly */
+diff --git a/src/gallium/drivers/zink/zink_descriptors.h b/src/gallium/drivers/zink/zink_descriptors.h
+index 62cb5dd29..586a8027e 100644
+--- a/src/gallium/drivers/zink/zink_descriptors.h
++++ b/src/gallium/drivers/zink/zink_descriptors.h
+@@ -38,6 +38,8 @@ enum zink_pipeline_idx;
+ 
+ 
+ #define ZINK_BINDLESS_IS_BUFFER(HANDLE) (HANDLE >= ZINK_MAX_BINDLESS_HANDLES)
++/* buffer handle ids are offset by ZINK_MAX_BINDLESS_HANDLES for internal tracking */
++#define ZINK_BINDLESS_SLOT(HANDLE) (ZINK_BINDLESS_IS_BUFFER(HANDLE) ? (HANDLE) - ZINK_MAX_BINDLESS_HANDLES : (HANDLE))
+ 
+ static inline enum zink_descriptor_size_index
+ zink_vktype_to_size_idx(VkDescriptorType type)
+diff --git a/src/gallium/drivers/zink/zink_draw.cpp b/src/gallium/drivers/zink/zink_draw.cpp
+index 6934f46b1..beca8f839 100644
+--- a/src/gallium/drivers/zink/zink_draw.cpp
++++ b/src/gallium/drivers/zink/zink_draw.cpp
+@@ -520,7 +520,6 @@ zink_draw(struct pipe_context *pctx,
+    VkBuffer counter_buffers[PIPE_MAX_SO_BUFFERS];
+    VkDeviceSize counter_buffer_offsets[PIPE_MAX_SO_BUFFERS];
+    bool need_index_buffer_unref = false;
+-   bool mode_changed = ctx->gfx_pipeline_state.gfx_prim_mode != dinfo->mode;
+    bool reads_drawid = ctx->shader_reads_drawid;
+    bool reads_basevertex = ctx->shader_reads_basevertex;
+    unsigned work_count = ctx->work_count;
+@@ -632,6 +631,10 @@ zink_draw(struct pipe_context *pctx,
+       zink_update_descriptor_refs(ctx, false);
+ 
+    /* these must be after renderpass start to avoid issues with recursion */
++   bool mode_changed = ctx->gfx_pipeline_state.gfx_prim_mode != dinfo->mode;
++   /* a pipeline only draws its own topology, or its own topology class with dynamic topology */
++   const bool pipeline_idx_changed = mode_changed &&
++                                     get_gfx_pipeline_idx<DYNAMIC_STATE>(screen, mode) != ctx->gfx_pipeline_state.idx;
+    bool drawid_broken = false;
+    if (reads_drawid && (!dindirect || !dindirect->buffer))
+       drawid_broken = (drawid_offset != 0 ||
+@@ -695,7 +698,7 @@ zink_draw(struct pipe_context *pctx,
+    if (have_streamout && ctx->dirty_so_targets)
+       zink_emit_stream_output_targets(pctx);
+ 
+-   bool pipeline_changed = ctx->vertex_state_changed || ctx->gfx_pipeline_state.dirty || rp_state != ctx->gfx_pipeline_state.rp_state || ctx->gfx_dirty || ctx->dirty_gfx_stages || prim_changed || BATCH_CHANGED ?
++   bool pipeline_changed = ctx->vertex_state_changed || ctx->gfx_pipeline_state.dirty || rp_state != ctx->gfx_pipeline_state.rp_state || ctx->gfx_dirty || ctx->dirty_gfx_stages || prim_changed || pipeline_idx_changed || BATCH_CHANGED ?
+                            update_gfx_pipeline<DYNAMIC_STATE, BATCH_CHANGED>(ctx, bs, mode) :
+                            false;
+ 
+diff --git a/src/gallium/drivers/zink/zink_program.c b/src/gallium/drivers/zink/zink_program.c
+index 1038af838..743660e1e 100644
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -1361,9 +1361,10 @@ gfx_program_init(struct zink_context *ctx, struct zink_gfx_program *prog)
+       if (prog->shaders[i]) {
+          util_queue_fence_wait(&prog->shaders[i]->precompile.fence);
+          /* this may have already been precompiled for separate shader */
+-         if (prog->shaders[i]->info.stage == MESA_SHADER_TESS_CTRL && prog->shaders[i]->non_fs.is_generated && prog->shaders[MESA_SHADER_TESS_CTRL]->nir)
++         if (prog->shaders[i]->info.stage == MESA_SHADER_TESS_CTRL && prog->shaders[i]->non_fs.is_generated && prog->shaders[MESA_SHADER_TESS_CTRL]->nir) {
+             zink_shader_tcs_init(screen, prog->shaders[MESA_SHADER_TESS_CTRL], nir[MESA_SHADER_TESS_EVAL], &nir[i]);
+-         else
++            prog->shaders[MESA_SHADER_TESS_CTRL]->nir = NULL;
++         } else
+             nir[i] = zink_shader_deserialize(screen, prog->shaders[i]);
+       } else {
+          nir[i] = NULL;
+diff --git a/src/gallium/drivers/zink/zink_program.h b/src/gallium/drivers/zink/zink_program.h
+index d1e7c0f51..5d48b7eec 100644
+--- a/src/gallium/drivers/zink/zink_program.h
++++ b/src/gallium/drivers/zink/zink_program.h
+@@ -340,6 +340,8 @@ static inline struct zink_vs_key_base *
+ zink_set_last_vertex_key(struct zink_context *ctx)
+ {
+    ctx->last_vertex_stage_dirty = true;
++   /* the next draw selects the variant of the last vertex stage again */
++   zink_update_dirty_gfx_stages(ctx, BITFIELD_BIT(ctx->last_vertex_stage ? ctx->last_vertex_stage->info.stage : MESA_SHADER_VERTEX));
+    return zink_screen(ctx->base.screen)->optimal_keys ?
+           &ctx->gfx_pipeline_state.shader_keys_optimal.key.vs_base :
+           &ctx->gfx_pipeline_state.shader_keys.last_vertex.key.vs_base;
+diff --git a/src/gallium/drivers/zink/zink_program_state.hpp b/src/gallium/drivers/zink/zink_program_state.hpp
+index 62e3a78cc..f53e88ed2 100644
+--- a/src/gallium/drivers/zink/zink_program_state.hpp
++++ b/src/gallium/drivers/zink/zink_program_state.hpp
+@@ -71,6 +71,16 @@ get_pipeline_idx(enum mesa_prim mode, VkPrimitiveTopology vkmode)
+    return vkmode;
+ }
+ 
++/* the index in zink_gfx_program::pipelines of the pipelines which can draw this mode */
++template <zink_dynamic_state DYNAMIC_STATE>
++static unsigned
++get_gfx_pipeline_idx(const struct zink_screen *screen, enum mesa_prim mode)
++{
++   if (screen->info.dynamic_state3_props.dynamicPrimitiveTopologyUnrestricted)
++      return 0;
++   return get_pipeline_idx<DYNAMIC_STATE >= ZINK_DYNAMIC_STATE>(mode, zink_primitive_topology(mode));
++}
++
+ /*
+    VUID-vkCmdBindVertexBuffers2-pStrides-06209
+    If pStrides is not NULL each element of pStrides must be either 0 or greater than or equal
+@@ -110,9 +120,7 @@ zink_get_gfx_pipeline(struct zink_context *ctx,
+    bool uses_dynamic_stride = state->uses_dynamic_stride;
+ 
+    VkPrimitiveTopology vkmode = IS_MESH ? VK_PRIMITIVE_TOPOLOGY_MAX_ENUM : zink_primitive_topology(mode);
+-   const unsigned idx = IS_MESH || screen->info.dynamic_state3_props.dynamicPrimitiveTopologyUnrestricted ?
+-                        0 :
+-                        get_pipeline_idx<DYNAMIC_STATE >= ZINK_DYNAMIC_STATE>(mode, vkmode);
++   const unsigned idx = IS_MESH ? 0 : get_gfx_pipeline_idx<DYNAMIC_STATE>(screen, mode);
+    assert(idx <= ARRAY_SIZE(prog->pipelines));
+    if (IS_MESH) {
+       if (!state->mesh_dirty && !state->mesh_modules_changed)
+diff --git a/src/gallium/drivers/zink/zink_query.c b/src/gallium/drivers/zink/zink_query.c
+index e02eb56c8..15629a176 100644
+--- a/src/gallium/drivers/zink/zink_query.c
++++ b/src/gallium/drivers/zink/zink_query.c
+@@ -1519,8 +1519,10 @@ zink_get_timestamp(struct pipe_screen *pscreen)
+       zink_screen_lock_context(screen);
+       struct pipe_context *pctx = &screen->copy_context->base;
+       struct pipe_query *pquery = pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
+-      if (!pquery)
++      if (!pquery) {
++         zink_screen_unlock_context(screen);
+          return 0;
++      }
+       union pipe_query_result result = {0};
+       pctx->begin_query(pctx, pquery);
+       pctx->end_query(pctx, pquery);
+diff --git a/src/gallium/drivers/zink/zink_render_pass.c b/src/gallium/drivers/zink/zink_render_pass.c
+index 9bd97cf9d..28d015374 100644
+--- a/src/gallium/drivers/zink/zink_render_pass.c
++++ b/src/gallium/drivers/zink/zink_render_pass.c
+@@ -202,6 +202,8 @@ zink_render_attachment_shadow(struct zink_context *ctx, uint32_t attachment_shad
+       struct pipe_surface dst_view = ctx->fb_state.cbufs[i];
+       dst_view.texture = &transient->base.b;
+       dst_view.nr_samples = 0;
++      if (transient->base.b.nr_samples > 1)
++         dst_view.level = 0;
+       struct pipe_sampler_view src_templ, *src_view;
+       struct pipe_box dstbox;
+ 
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index 6eae643e0..d9997d9ae 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -648,7 +648,7 @@ find_good_mod(struct zink_screen *screen, VkImageCreateInfo *ici, const struct p
+          continue;
+ 
+       VkImageCreateFlags try_flags = saved_flags;
+-      if (feats & VK_FORMAT_FEATURE_DISJOINT_BIT && util_format_get_num_planes(templ->format))
++      if (feats & VK_FORMAT_FEATURE_DISJOINT_BIT && util_format_get_num_planes(templ->format) > 1)
+          try_flags |= VK_IMAGE_CREATE_DISJOINT_BIT;
+       ici->flags = try_flags;
+ 
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 4137d8023..3872bc1ae 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -1646,6 +1646,8 @@ zink_destroy_screen(struct pipe_screen *pscreen)
+       VKSCR(DestroySemaphore)(screen->dev, util_dynarray_pop(&screen->semaphores, VkSemaphore), NULL);
+    while (util_dynarray_contains(&screen->fd_semaphores, VkSemaphore))
+       VKSCR(DestroySemaphore)(screen->dev, util_dynarray_pop(&screen->fd_semaphores, VkSemaphore), NULL);
++   util_dynarray_fini(&screen->semaphores);
++   util_dynarray_fini(&screen->fd_semaphores);
+    if (screen->bindless_layout)
+       VKSCR(DestroyDescriptorSetLayout)(screen->dev, screen->bindless_layout, NULL);
+ 
+@@ -1676,6 +1678,14 @@ zink_destroy_screen(struct pipe_screen *pscreen)
+ 
+    util_idalloc_mt_fini(&screen->buffer_ids);
+ 
++   for (unsigned i = 0; i < 2; i++) {
++      for (unsigned j = 0; j < 2; j++) {
++         util_idalloc_fini(&screen->bindless_handles.table[i][j].slots);
++         _mesa_hash_table_fini(&screen->bindless_handles.table[i][j].handles, NULL);
++      }
++   }
++   simple_mtx_destroy(&screen->bindless_handles.lock);
++
+    if (screen->loader_lib)
+       util_dl_close(screen->loader_lib);
+ 
+@@ -2233,11 +2243,13 @@ retry:
+       }
+ 
+       if (screen->info.have_EXT_image_drm_format_modifier && mod_props.drmFormatModifierCount) {
++         simple_mtx_lock(&screen->ralloc_lock);
+          /* The A8_UNORM workaround below can retry this query for the same pformat. */
+          ralloc_free(screen->modifier_props[pformat].pDrmFormatModifierProperties);
+ 
+          screen->modifier_props[pformat].drmFormatModifierCount = mod_props.drmFormatModifierCount;
+          screen->modifier_props[pformat].pDrmFormatModifierProperties = ralloc_array(screen, VkDrmFormatModifierPropertiesEXT, mod_props.drmFormatModifierCount);
++         simple_mtx_unlock(&screen->ralloc_lock);
+          if (mod_props.pDrmFormatModifierProperties) {
+             for (unsigned j = 0; j < mod_props.drmFormatModifierCount; j++)
+                screen->modifier_props[pformat].pDrmFormatModifierProperties[j] = mod_props.pDrmFormatModifierProperties[j];
+@@ -3414,6 +3426,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+ 
+    screen->driver_name_is_inferred = config && config->driver_name_is_inferred;
+    screen->drm_fd = -1;
++   simple_mtx_init(&screen->ralloc_lock, mtx_plain);
+ 
+    glsl_type_singleton_init_or_ref();
+    zink_debug = debug_get_option_zink_debug();
+@@ -3819,9 +3832,19 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+ 
+    util_idalloc_mt_init_tc(&screen->buffer_ids);
+ 
++   simple_mtx_init(&screen->bindless_handles.lock, mtx_plain);
++   for (unsigned i = 0; i < 2; i++) {
++      for (unsigned j = 0; j < 2; j++) {
++         _mesa_hash_table_init(&screen->bindless_handles.table[i][j].handles, NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
++         /* allocate 1024 slots and reserve slot 0 */
++         util_idalloc_init(&screen->bindless_handles.table[i][j].slots, ZINK_MAX_BINDLESS_HANDLES);
++         util_idalloc_alloc(&screen->bindless_handles.table[i][j].slots);
++      }
++   }
++
+    simple_mtx_init(&screen->semaphores_lock, mtx_plain);
+-   util_dynarray_init(&screen->semaphores, screen);
+-   util_dynarray_init(&screen->fd_semaphores, screen);
++   util_dynarray_init(&screen->semaphores, NULL);
++   util_dynarray_init(&screen->fd_semaphores, NULL);
+ 
+    util_vertex_state_cache_init(&screen->vertex_state_cache,
+                                 zink_create_vertex_state, zink_vertex_state_destroy);
+diff --git a/src/gallium/drivers/zink/zink_surface.c b/src/gallium/drivers/zink/zink_surface.c
+index 6756ac94a..41c24fbe9 100644
+--- a/src/gallium/drivers/zink/zink_surface.c
++++ b/src/gallium/drivers/zink/zink_surface.c
+@@ -294,11 +294,22 @@ zink_create_transient_surface(struct zink_context *ctx, const struct pipe_surfac
+ {
+    struct zink_resource *res = zink_resource(psurf->texture);
+    struct zink_resource *transient = res->transient;
+-   if (!res->transient || res->transient->base.b.nr_samples != nr_samples) {
++   /* multisampled images have a single level, so they only cover the attached one */
++   bool one_level = nr_samples > 1;
++   unsigned width = u_minify(psurf->texture->width0, psurf->level);
++   unsigned height = u_minify(psurf->texture->height0, psurf->level);
++   if (!res->transient || res->transient->base.b.nr_samples != nr_samples ||
++       (one_level && (res->transient->base.b.width0 != width ||
++                      res->transient->base.b.height0 != height))) {
+       /* transient fb attachment: not cached */
+       struct pipe_resource rtempl = *psurf->texture;
+       rtempl.next = NULL;
+       rtempl.nr_samples = nr_samples;
++      if (one_level) {
++         rtempl.width0 = width;
++         rtempl.height0 = height;
++         rtempl.last_level = 0;
++      }
+       rtempl.bind &= ~(PIPE_BIND_LINEAR | ZINK_BIND_DMABUF);
+       rtempl.bind |= ZINK_BIND_TRANSIENT;
+       if (zink_format_needs_mutable(rtempl.format, psurf->format, true))
+@@ -312,10 +323,12 @@ zink_create_transient_surface(struct zink_context *ctx, const struct pipe_surfac
+       }
+    }
+ 
+-   VkImageViewCreateInfo ivci = create_fb_ivci(zink_screen(ctx->base.screen), res, psurf);
+-   ivci.image = transient->obj->image;
+-   ivci.pNext = NULL;
+    struct pipe_surface templ = *psurf;
+    templ.texture = &transient->base.b;
++   if (one_level)
++      templ.level = 0;
++   VkImageViewCreateInfo ivci = create_fb_ivci(zink_screen(ctx->base.screen), res, &templ);
++   ivci.image = transient->obj->image;
++   ivci.pNext = NULL;
+    return zink_get_surface(ctx, &templ, &ivci);
+ }
+diff --git a/src/gallium/drivers/zink/zink_synchronization.cpp b/src/gallium/drivers/zink/zink_synchronization.cpp
+index d47b05264..f2fafa79a 100644
+--- a/src/gallium/drivers/zink/zink_synchronization.cpp
++++ b/src/gallium/drivers/zink/zink_synchronization.cpp
+@@ -150,10 +150,12 @@ zink_get_cmdbuf(struct zink_context *ctx, struct zink_resource *src, struct zink
+    unordered_exec &= check_unordered_exec(ctx, src, false) &&
+                      check_unordered_exec(ctx, dst, true);
+ 
++   /* only update state if usage hasn't yet been set to this cmdbuf to avoid desync */
+    if (src)
+-      src->obj->unordered_read = unordered_exec;
++      src->obj->unordered_read = unordered_exec && (!zink_resource_usage_matches(src, ctx->bs) || src->obj->unordered_read);
+    if (dst)
+-      dst->obj->unordered_write = unordered_exec;
++      dst->obj->unordered_write = unordered_exec && (!zink_resource_usage_matches(dst, ctx->bs) || dst->obj->unordered_write);
++
+ 
+    if (!unordered_exec || ctx->unordered_blitting)
+       zink_batch_no_rp(ctx);
+@@ -532,6 +534,9 @@ zink_resource_image_transfer_dst_barrier(struct zink_context *ctx, struct zink_r
+          res->obj->ordered_access_is_copied = true;
+       }
+    }
++   /* the msrtss emulation's samples no longer match the image, so reload them before the next draw */
++   if (res->transient && res->transient->base.b.nr_samples > 1)
++      res->transient->valid = false;
+    zink_resource_copy_box_add(ctx, res, level, box);
+ }
+ 
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index 0e09fbf2d..1668a12e4 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -669,7 +669,7 @@ struct zink_batch_state {
+    struct util_dynarray swapchain_obj; //this doesn't have a zink_bo and must be handled differently
+    struct util_dynarray swapchain_obj_unsync; //this doesn't have a zink_bo and must be handled differently
+ 
+-   struct util_dynarray bindless_releases[2];
++   struct util_dynarray bindless_unrefs; //zink_bindless_descriptor
+ 
+    struct util_dynarray zombie_samplers;
+ 
+@@ -1440,7 +1440,7 @@ struct zink_screen {
+    struct set mesh_pipeline_libs[2];
+    simple_mtx_t mesh_pipeline_libs_lock[2];
+ 
+-   simple_mtx_t desc_set_layouts_lock;
++   simple_mtx_t ralloc_lock;
+    struct hash_table desc_set_layouts[ZINK_DESCRIPTOR_BASE_TYPES];
+    simple_mtx_t desc_pool_keys_lock;
+    struct set desc_pool_keys[ZINK_DESCRIPTOR_BASE_TYPES];
+@@ -1450,6 +1450,15 @@ struct zink_screen {
+    unsigned base_descriptor_size;
+    VkDescriptorSetLayout bindless_layout;
+ 
++   /* bindless handles are valid in every context of a share group */
++   struct {
++      simple_mtx_t lock;
++      struct {
++         struct util_idalloc slots;
++         struct hash_table handles;
++      } table[2][2]; //[is_image][is_buffer]
++   } bindless_handles;
++
+    struct {
+       struct pb_cache bo_cache;
+       struct pb_slabs bo_slabs;
+@@ -1689,7 +1698,6 @@ struct zink_descriptor_db_info {
+ struct zink_descriptor_surface {
+    union {
+       struct zink_surface *surface;
+-      struct zink_buffer_view *bufferview;
+       struct zink_descriptor_db_info db;
+    };
+    bool is_buffer;
+@@ -1699,12 +1707,20 @@ struct zink_bindless_descriptor {
+    struct zink_descriptor_surface ds;
+    struct pipe_resource *pres;
+    struct zink_sampler_state *sampler;
++   /* the handle and each context it is resident in hold a reference */
++   uint32_t refcount;
++   bool is_image;
+    uint32_t handle;
+-   uint32_t access; //PIPE_ACCESS_...
+    uint16_t first_layer;
+    uint16_t last_layer;
+ };
+ 
++struct zink_bindless_resident {
++   struct zink_bindless_descriptor *bd;
++   /* PIPE_IMAGE_ACCESS_*, per context since each can use a different one */
++   unsigned access;
++};
++
+ struct zink_rendering_info {
+    VkPipelineRenderingCreateInfo info;
+    unsigned id;
+@@ -1954,10 +1970,6 @@ struct zink_context {
+       struct zink_resource *descriptor_res[ZINK_DESCRIPTOR_BASE_TYPES][MESA_SHADER_MESH_STAGES][PIPE_MAX_SAMPLERS];
+ 
+       struct {
+-         struct util_idalloc tex_slots; //img, buffer
+-         struct util_idalloc img_slots; //img, buffer
+-         struct hash_table tex_handles; //img, buffer
+-         struct hash_table img_handles; //img, buffer
+          union {
+             struct {
+                VkBufferView *buffer_infos; //tex, img

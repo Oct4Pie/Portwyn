@@ -1,0 +1,116 @@
+Subject: kk: use the pipeline's patch size for tessellation through the converter
+
+Metal Shader Converter builds the number of control points per input patch
+into the hull shader. When the application made that count dynamic, 0220
+assumed the hull's output count and skipped draws with any other size.
+
+VKD3D-Proton always makes the count dynamic, but still puts the hull shader's
+own input count in the pipeline: keep it as a hint and use it. For everyone
+else that field can hold anything (Zink passes 32), so those pipelines use
+MSL, which reads the count at draw time.
+
+Add the count to the pipeline cache key: two pipelines that differed only in
+patch size shared one shader object.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 after Portwyn 0260.
+Upstream has no converter path.
+https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/kosmickrisp
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -3815,6 +3815,19 @@
+    return other;
+ }
+ 
++/* Control points per input patch. The converter builds the count into the
++ * hull shader. Vulkan ignores the pipeline's count when the state is dynamic,
++ * but VKD3D-Proton still puts the hull shader's own input count there. */
++static unsigned
++msc_tess_inputs(const struct vk_graphics_pipeline_state *state, unsigned outputs)
++{
++   if (state->ts && state->ts->patch_control_points)
++      return state->ts->patch_control_points;
++   if (state->ts && state->ts->patch_control_points_hint)
++      return state->ts->patch_control_points_hint;
++   return outputs;
++}
++
+ static bool
+ msc_tess_pipeline_key(KKMSCCache *cache, uint32_t count, struct vk_shader_compile_info *infos,
+                       const struct vk_graphics_pipeline_state *state, uint32_t emulation,
+@@ -3957,6 +3970,11 @@
+    *reason = "graphics pipeline state unsupported";
+    if (!state->vi || !state->rp || !state->ia || !state->mv || state->mv->view_mask ||
+        (state->rs && state->rs->polygon_mode != VK_POLYGON_MODE_FILL)) return false;
++   const char *engine = dev->vk.physical->instance->app_info.engine_name;
++   *reason = "MSC tessellation with an unknown patch size unsupported";
++   if (tcs >= 0 && BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS) &&
++       (!engine || strcmp(engine, "vkd3d") || !state->ts || !state->ts->patch_control_points_hint))
++      return false;
+    if (gs >= 0) {
+       const struct shader_info *g = &infos[gs].nir->info;
+       *reason = "MSC geometry shader with several streams unsupported";
+@@ -4013,8 +4031,7 @@
+    msc_emulated_raster = false;
+    const uint32_t emulation = msc_prune() ? msc_supported_emulation(dev) : KK_MSC_EMULATE_ALL;
+    const unsigned outputs = tcs >= 0 ? infos[tcs].nir->info.tess.tcs_vertices_out : 0;
+-   const unsigned inputs = tcs < 0 ? 0 : state->ts && state->ts->patch_control_points ?
+-      state->ts->patch_control_points : outputs;
++   const unsigned inputs = tcs < 0 ? 0 : msc_tess_inputs(state, outputs);
+    uint8_t pipeline_key[32], stage_keys[5][32], extras_key[32], negative_key[32];
+    const bool keyed = dev->msc->cache &&
+       msc_tess_pipeline_key(dev->msc->cache, count, infos, state, emulation, inputs, outputs,
+@@ -4163,8 +4180,8 @@
+          uint32_t rejection = 0;
+          msc_probe_patch_vertices = 0;
+          if (infos[i].stage == MESA_SHADER_TESS_CTRL)
+-            msc_probe_patch_vertices = state->ts && state->ts->patch_control_points ?
+-               state->ts->patch_control_points : linked[i].nir->info.tess.tcs_vertices_out;
++            msc_probe_patch_vertices =
++               msc_tess_inputs(state, linked[i].nir->info.tess.tcs_vertices_out);
+          for (unsigned j = 0; infos[i].stage == MESA_SHADER_TESS_EVAL && j < count; j++)
+             if (linked[j].stage == MESA_SHADER_TESS_CTRL)
+                msc_probe_patch_vertices = linked[j].nir->info.tess.tcs_vertices_out;
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -476,6 +476,15 @@
+             const uint32_t output_admission[2] = {3, integer_targets};
+             _mesa_blake3_update(&blake3_ctx, output_admission, sizeof(output_admission));
+          }
++         /* The converter builds the patch size into the hull shader. */
++         if (state->ts && (stages & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
++                                     VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT))) {
++            const uint32_t patch_size[4] = {
++               4, state->ts->patch_control_points, state->ts->patch_control_points_hint,
++               BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS),
++            };
++            _mesa_blake3_update(&blake3_ctx, patch_size, sizeof(patch_size));
++         }
+       }
+ 
+       _mesa_blake3_update(&blake3_ctx, &state->mv->view_mask,
+--- a/src/vulkan/runtime/vk_graphics_state.c
++++ b/src/vulkan/runtime/vk_graphics_state.c
+@@ -458,6 +458,8 @@
+    if (!IS_DYNAMIC(TS_PATCH_CONTROL_POINTS)) {
+       assert(ts_info->patchControlPoints <= UINT8_MAX);
+       ts->patch_control_points = ts_info->patchControlPoints;
++   } else if (ts_info->patchControlPoints <= 32) {
++      ts->patch_control_points_hint = ts_info->patchControlPoints;
+    }
+ 
+    if (!IS_DYNAMIC(TS_DOMAIN_ORIGIN)) {
+--- a/src/vulkan/runtime/vk_graphics_state.h
++++ b/src/vulkan/runtime/vk_graphics_state.h
+@@ -201,6 +201,11 @@
+     */
+    uint8_t patch_control_points;
+ 
++   /** The same field when the state is dynamic. Vulkan ignores it then, so it
++    * is only a hint. 0 when it isn't a valid count.
++    */
++   uint8_t patch_control_points_hint;
++
+    /** VkPipelineTessellationDomainOriginStateCreateInfo::domainOrigin
+     *
+     * MESA_VK_DYNAMIC_TS_DOMAIN_ORIGIN

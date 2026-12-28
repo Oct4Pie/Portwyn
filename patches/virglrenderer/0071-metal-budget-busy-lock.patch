@@ -1,0 +1,102 @@
+Subject: vkr: don't treat a busy budget ledger as a full one
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0070.
+Upstream has no Metal budget.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1706
+
+If another process holds the ledger lock too long, read the other rows without
+it instead of refusing the allocation, and don't wait again for 250 ms.
+
+diff --git a/src/portwyn_metal_budget.m b/src/portwyn_metal_budget.m
+index c77837bb5387..b8b3a8a4815e 100644
+--- a/src/portwyn_metal_budget.m
++++ b/src/portwyn_metal_budget.m
+@@ -21,6 +21,7 @@ static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_once_t once = PTHREAD_ONCE_INIT;
+ static int fd = -1, slot = -1;
+ static uint64_t limit, committed, pending, last_refusal;
++static uint64_t busy_until, last_busy;
+ static _Atomic uint64_t next_sample;
+ static bool enabled, trace;
+ static id<MTLDevice> device;
+@@ -93,19 +94,64 @@ write_row(int i, uint64_t amount)
+    return pwrite(fd, &amount, sizeof(amount), (off_t)i * 8) == sizeof(amount);
+ }
+ 
++static bool
++fits(uint64_t own, uint64_t request, uint64_t others, bool desktop)
++{
++   uint64_t available = limit - others;
++   if (!desktop)
++      available -= lesser(available, lesser(limit / 8, UINT64_C(256) << 20));
++   return !request || (own < available && request <= available - own);
++}
++
++/* What live renderers have charged, read without the lock. */
++static bool
++read_others(uint64_t *others)
++{
++   uint64_t rows[slot_count];
++   if (pread(fd, rows, sizeof(rows), 0) != sizeof(rows))
++      return false;
++   *others = 0;
++   for (int i = 0; i < slot_count; ++i) {
++      struct flock lk = { .l_type = F_WRLCK, .l_whence = SEEK_SET,
++                          .l_start = i + 1, .l_len = 1 };
++      if (!rows[i] || i == slot)
++         continue;
++      if (fcntl(fd, F_GETLK, &lk) < 0)
++         return false;
++      if (lk.l_type != F_UNLCK)
++         *others += lesser(rows[i], limit - *others);
++   }
++   return true;
++}
++
+ static bool
+ publish(uint64_t own, uint64_t request, bool desktop)
+ {
+    if (fd < 0)
+       return false;
+-   /* A wedged sibling must not hang the desktop. */
+-   const uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + 20000000;
++   /* A wedged sibling must not hang the desktop. After one timeout, try the
++    * lock only once per call for 250 ms. */
++   const uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++   const uint64_t deadline = start < busy_until ? start : start + 20000000;
+    while (!lock_byte(0, F_WRLCK)) {
+-      if ((errno != EACCES && errno != EAGAIN && errno != EINTR) ||
+-          clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) >= deadline)
++      if (errno != EACCES && errno != EAGAIN && errno != EINTR)
+          return false;
++      const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++      if (now >= deadline) {
++         if (now >= busy_until)
++            busy_until = now + 250000000;
++         if (!last_busy || now - last_busy >= 1000000000) {
++            last_busy = now;
++            fprintf(stderr, "PORTWYN_METAL_BUDGET_BUSY:%d\n", getpid());
++         }
++         /* The lock is late, the memory is not gone. The next publish
++          * records the charge. */
++         uint64_t others;
++         return read_others(&others) && fits(own, request, others, desktop);
++      }
+       usleep(50);
+    }
++   busy_until = 0;
+ 
+    bool ok = false;
+    uint64_t rows[slot_count];
+@@ -137,10 +183,7 @@ publish(uint64_t own, uint64_t request, bool desktop)
+          others += lesser(rows[i], limit - others);
+       }
+    }
+-   uint64_t available = limit - others;
+-   if (!desktop)
+-      available -= lesser(available, lesser(limit / 8, UINT64_C(256) << 20));
+-   ok = !request || (own < available && request <= available - own);
++   ok = fits(own, request, others, desktop);
+    uint64_t charge = own + (ok ? request : 0);
+    if (rows[slot] != charge && !write_row(slot, charge))
+       ok = false;

@@ -1,0 +1,60 @@
+Subject: [PATCH] zink: wait for a fence when the timeout ends after the clock
+
+glClientWaitSync with INT64_MAX ns, which WineD3D uses, reported a timeout at
+once. os_time_get_absolute_timeout() returns OS_TIMEOUT_INFINITE for an end
+that is too late for the clock. As a signed value that is -1, so the time left
+came out as 0, after the wait for the flush and, since 0048, before the wait
+for the batch. WineD3D then read a staging buffer that the GPU had not written
+yet.
+
+Base: Mesa 26.2.3 31e9a6b2e95e and 26.2.4 7b5c29eef7a7, after 0052.
+Upstream: main has the same arithmetic in
+tc_fence_finish() and fence_wait_submit(). No issue or MR found.
+
+diff --git a/src/gallium/drivers/zink/zink_fence.c b/src/gallium/drivers/zink/zink_fence.c
+index 72fb77c4f..4bf2ae94b 100644
+--- a/src/gallium/drivers/zink/zink_fence.c
++++ b/src/gallium/drivers/zink/zink_fence.c
+@@ -91,6 +91,16 @@ fence_reference(struct pipe_screen *pscreen,
+                         zink_tc_fence(pfence));
+ }
+ 
++/* The time left until abs_timeout. An end too late for the clock is OS_TIMEOUT_INFINITE. */
++static uint64_t
++remaining_timeout(int64_t abs_timeout)
++{
++   if (abs_timeout == (int64_t)OS_TIMEOUT_INFINITE)
++      return OS_TIMEOUT_INFINITE;
++   const int64_t time_ns = os_time_get_nano();
++   return abs_timeout > time_ns ? abs_timeout - time_ns : 0;
++}
++
+ static bool
+ tc_fence_finish(struct zink_context *ctx, struct zink_tc_fence *mfence, uint64_t *timeout_ns)
+ {
+@@ -117,10 +127,8 @@ tc_fence_finish(struct zink_context *ctx, struct zink_tc_fence *mfence, uint64_t
+          if (!util_queue_fence_wait_timeout(&mfence->ready, abs_timeout))
+             return false;
+       }
+-      if (*timeout_ns && *timeout_ns != OS_TIMEOUT_INFINITE) {
+-         int64_t time_ns = os_time_get_nano();
+-         *timeout_ns = abs_timeout > time_ns ? abs_timeout - time_ns : 0;
+-      }
++      if (*timeout_ns)
++         *timeout_ns = remaining_timeout(abs_timeout);
+    }
+ 
+    return true;
+@@ -179,10 +187,8 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct
+    if (submit_diff != 1 || !submitted || completed)
+       return true;
+ 
+-   if (timeout_ns && timeout_ns != OS_TIMEOUT_INFINITE) {
+-      const int64_t time_ns = os_time_get_nano();
+-      timeout_ns = abs_timeout > time_ns ? abs_timeout - time_ns : 0;
+-   }
++   if (timeout_ns)
++      timeout_ns = remaining_timeout(abs_timeout);
+    if (!zink_screen_timeline_wait(screen, batch_id, timeout_ns))
+       return false;
+ 

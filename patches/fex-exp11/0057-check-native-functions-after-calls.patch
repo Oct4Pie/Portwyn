@@ -1,0 +1,142 @@
+Subject: Check native functions after some calls too
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0056
+Upstream: no report or fix found
+
+Calls to functions known not to change FPCR skip its reset (0027). They were
+checked only at the next compile, so a program that had settled never got
+there. Check after every 256 calls to unknown functions. The scanner is no
+longer on the program's stack, and is reset for each function.
+
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index e4eb05d..87e85b9 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -137,7 +137,19 @@ ExitFunctionEC:
+   adrp x17, NativeLeafPending
+   add x17, x17, #:lo12:NativeLeafPending
+   str x9, [x17, x23, lsl #3]
+-  mov x17, #0
++  strb wzr, [x16, #CPU_STATE_AH_READY]
++  mrs x17, fpcr
++  and x17, x17, #~6 // NEP, AH
++  msr fpcr, x17
++
++  // The next compile checks it. Code that has settled doesn't compile, so also do it after some calls.
++  adrp x16, NativeLeafCalls
++  ldr w17, [x16, #:lo12:NativeLeafCalls]
++  add w17, w17, #1
++  str w17, [x16, #:lo12:NativeLeafCalls]
++  tst w17, #0xff
++  b.ne 2f
++  b ProcessPendingLeaves
+ 1:
+   sub x17, x17, x9
+   cmp x17, #1
+@@ -149,6 +161,7 @@ ExitFunctionEC:
+   and x17, x17, #~6 // NEP, AH
+   msr fpcr, x17
+ 2:
++ExitFunctionLeavesProcessed:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
+@@ -190,6 +203,47 @@ ret_sp_misaligned:
+   ldr lr, [lr, #:lo12:X64ReturnInstr]
+   br x17
+ 
++  // Keeps every register the target can see. Still in simulation, so that nothing suspends the thread while it holds a lock.
++ProcessPendingLeaves:
++  mov x17, sp
++  and x16, x17, #-16 // x64 code can leave sp at a multiple of 8
++  sub sp, x16, #0x1a0
++  stp x0, x1, [sp, #0x00]
++  stp x2, x3, [sp, #0x10]
++  stp x4, x5, [sp, #0x20]
++  stp x6, x7, [sp, #0x30]
++  stp x8, x9, [sp, #0x40]
++  stp x10, x11, [sp, #0x50]
++  stp x12, x15, [sp, #0x60]
++  stp x17, x30, [sp, #0x70]
++  stp q0, q1, [sp, #0x80]
++  stp q2, q3, [sp, #0xa0]
++  stp q4, q5, [sp, #0xc0]
++  stp q6, q7, [sp, #0xe0]
++  stp q8, q9, [sp, #0x100]
++  stp q10, q11, [sp, #0x120]
++  stp q12, q13, [sp, #0x140]
++  stp q14, q15, [sp, #0x160]
++  bl "#ProcessPendingNativeLeaves"
++  ldp q0, q1, [sp, #0x80]
++  ldp q2, q3, [sp, #0xa0]
++  ldp q4, q5, [sp, #0xc0]
++  ldp q6, q7, [sp, #0xe0]
++  ldp q8, q9, [sp, #0x100]
++  ldp q10, q11, [sp, #0x120]
++  ldp q12, q13, [sp, #0x140]
++  ldp q14, q15, [sp, #0x160]
++  ldp x2, x3, [sp, #0x10]
++  ldp x4, x5, [sp, #0x20]
++  ldp x6, x7, [sp, #0x30]
++  ldp x8, x9, [sp, #0x40]
++  ldp x10, x11, [sp, #0x50]
++  ldp x12, x15, [sp, #0x60]
++  ldp x17, x30, [sp, #0x70]
++  ldp x0, x1, [sp, #0x00]
++  mov sp, x17
++  b ExitFunctionLeavesProcessed
++
+ .global ExitFunctionSuspendPoint
+ ExitFunctionSuspendPoint:
+   brk #0xCAFE
+diff --git a/Source/Windows/ARM64EC/NativeLeaf.cpp b/Source/Windows/ARM64EC/NativeLeaf.cpp
+index c26a6d7..de7d834 100644
+--- a/Source/Windows/ARM64EC/NativeLeaf.cpp
++++ b/Source/Windows/ARM64EC/NativeLeaf.cpp
+@@ -15,6 +15,8 @@ NTSYSAPI BOOLEAN NTAPI RtlIsEcCode(ULONG_PTR);
+ // Read by ExitFunctionEC, indexed by TargetHash. 0: unknown, Target | 1: safe, Target | 2: not safe.
+ std::atomic<uint64_t> NativeLeafTable[4096];
+ std::atomic<uint64_t> NativeLeafPending[64];
++// Calls to unknown targets.
++uint32_t NativeLeafCalls;
+ }
+ 
+ namespace FEX::Windows::NativeLeaf {
+@@ -79,6 +81,15 @@ constexpr uint32_t KeepsFPCR = 0xd29fd8bf;
+ 
+ class Scanner {
+ public:
++  void Reset() {
++    VisitedCount = 0;
++    PendingCount = 0;
++    Failed = false;
++    HasScalar = false;
++    HasVector = false;
++    CachedPage = 0;
++  }
++
+   // Follows direct branches and calls from Address. Fails on indirect ones, system calls and floating point, up to KeepsFPCR.
+   bool Scan(uint64_t Address) {
+     Push(Address);
+@@ -171,8 +182,12 @@ private:
+   uint32_t Code[1024];
+ };
+ 
++// Large, and this can run on the program's stack. Guarded by Mutex.
++Scanner SharedScanner;
++
+ bool IsSafe(uint64_t Target) {
+-  Scanner Scan;
++  auto& Scan = SharedScanner;
++  Scan.Reset();
+   uint32_t Prefix;
+   // A return address follows 'blr x16', and arbitrary code follows that. Functions have their entry thunk's offset there instead.
+   if (!RtlIsEcCode(Target) || !Scan.Read(Target - 4, &Prefix) || (Prefix & 3) != 1) {
+@@ -212,3 +227,7 @@ void Invalidate(uint64_t Address, uint64_t Size) {
+   HighestTarget = 0;
+ }
+ } // namespace FEX::Windows::NativeLeaf
++
++extern "C" void ProcessPendingNativeLeaves() {
++  FEX::Windows::NativeLeaf::ProcessPending();
++}

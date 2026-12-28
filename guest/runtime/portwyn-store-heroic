@@ -1,0 +1,241 @@
+#!/usr/bin/python3 -I
+"""Heroic's side of game identity: Epic, GOG and Amazon games.
+
+Reads only Heroic's own records under ~/.config/heroic: what legendary, gogdl
+and nile installed, and Heroic's library cache for titles and art. Never
+runs Heroic or contacts a store.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+from urllib.parse import quote
+
+STORES = ('epic', 'gog', 'amazon')
+# The Library source label (portwyn-protocol AppSource::Heroic).
+SOURCE = 'heroic'
+# Heroic's runner for each store, as its launch URL names it.
+RUNNERS = {'epic': 'legendary', 'gog': 'gog', 'amazon': 'nile'}
+# The root-owned copy portwyn-heroic-package installs on first use.
+PROGRAM = '/var/lib/portwyn/heroic/current/heroic'
+FILE_LIMIT = 32 * 1024 * 1024
+MAX_DEPTH = 32
+MAX_GAMES = 2000
+INSTALLED = {
+    'epic': 'legendaryConfig/legendary/installed.json',
+    'gog': 'gog_store/installed.json',
+    'amazon': 'nile_config/nile/installed.json',
+}
+LIBRARY = {
+    'epic': ('store_cache/legendary_library.json', 'library'),
+    'gog': ('store_cache/gog_library.json', 'games'),
+    'amazon': ('store_cache/nile_library.json', 'library'),
+}
+
+
+def config_root(home):
+    return Path(home) / '.config/heroic'
+
+
+def regular(path):
+    """lstat of a regular file, or None: links and devices are never read."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return info if stat.S_ISREG(info.st_mode) else None
+
+
+def shallow(value, limit=MAX_DEPTH):
+    """Whether parsed JSON nests no deeper than `limit`."""
+    pending = [(value, 1)]
+    while pending:
+        item, depth = pending.pop()
+        if isinstance(item, (dict, list)):
+            if depth > limit:
+                return False
+            children = item.values() if isinstance(item, dict) else item
+            pending.extend((child, depth + 1) for child in children)
+    return True
+
+
+def read_json(path):
+    """Heroic's JSON: a regular file opened without following links, read up
+    to FILE_LIMIT, nested at most MAX_DEPTH deep."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(descriptor, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
+            data = stream.read(FILE_LIMIT + 1)
+        if len(data) > FILE_LIMIT:
+            return None
+        value = json.loads(data)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return value if shallow(value) else None
+
+
+def launch_title(env):
+    """Heroic passes the game to its wrapper chain in HEROIC_APP_*."""
+    store, app = env.get('HEROIC_APP_SOURCE', ''), env.get('HEROIC_APP_NAME', '')
+    return (store, app) if store in STORES and app else None
+
+
+def installed_records(store, home):
+    """{app: record} with a common shape: install_path, platform, build."""
+    data = read_json(config_root(home) / INSTALLED[store])
+    records = {}
+    if store == 'epic' and isinstance(data, dict):
+        for app, row in list(data.items())[:MAX_GAMES]:
+            if isinstance(row, dict) and not row.get('is_dlc'):
+                records[app] = dict(install_path=row.get('install_path'), platform=row.get('platform'),
+                                    build=row.get('version'), title=row.get('title'))
+    elif store == 'gog' and isinstance(data, dict) and isinstance(data.get('installed'), list):
+        for row in data['installed'][:MAX_GAMES]:
+            if isinstance(row, dict) and isinstance(row.get('appName'), str) and not row.get('is_dlc'):
+                records[row['appName']] = dict(install_path=row.get('install_path'), platform=row.get('platform'),
+                                               build=row.get('buildId') or row.get('version'))
+    elif store == 'amazon' and isinstance(data, list):
+        for row in data[:MAX_GAMES]:
+            if isinstance(row, dict) and isinstance(row.get('id'), str):
+                records[row['id']] = dict(install_path=row.get('path'), platform='windows',
+                                          build=row.get('version'))
+    return records
+
+
+def library(store, home):
+    """{app: GameInfo} from Heroic's library cache."""
+    name, key = LIBRARY[store]
+    data = read_json(config_root(home) / name)
+    rows = data.get(key) if isinstance(data, dict) else None
+    result = {}
+    for row in (rows if isinstance(rows, list) else [])[:20000]:
+        if isinstance(row, dict) and isinstance(row.get('app_name'), str):
+            result[row['app_name']] = row
+    return result
+
+
+def installed_build(store, app, home):
+    record = installed_records(store, home).get(app)
+    build = record.get('build') if record else None
+    return build if isinstance(build, str) else None
+
+
+def art_path(home, url):
+    if not isinstance(url, str) or not url.startswith('http'):
+        return None
+    return config_root(home) / 'images-cache' / hashlib.sha256(url.encode()).hexdigest()
+
+
+def first_art(candidates):
+    for path in candidates:
+        info = regular(path) if path is not None else None
+        if info and 0 < info.st_size <= 8 * 1024 * 1024:
+            return path
+    return None
+
+
+def art_file(home, url):
+    """Heroic's cached copy of an art URL (any image format), if present."""
+    return first_art((art_path(home, url),))
+
+
+def artwork_candidates(home, store, app, info, record):
+    # Resolve candidates once with the same metadata used for the game row.
+    # Checking the files remains cheap and notices artwork arriving later.
+    paths = [config_root(home) / 'icons' / f'{app}.{ext}' for ext in ('png', 'jpg')]
+    if store == 'gog':
+        install = record.get('install_path')
+        if isinstance(install, str) and os.path.isabs(install):
+            paths.append(Path(install) / f'goggame-{app}.ico')
+    paths.extend(art_path(home, info.get(key)) for key in ('art_square', 'art_cover'))
+    return paths
+
+
+def game_art(home, store, app, info=None):
+    if info is None:
+        info = library(store, home).get(app, {})
+    record = installed_records(store, home).get(app, {}) if store == 'gog' else {}
+    return first_art(artwork_candidates(home, store, app, info, record))
+
+
+def launch_url(store, app):
+    return 'heroic://launch?appName=%s&runner=%s' % (quote(app, safe=''), RUNNERS[store])
+
+
+def launcher_ready(program=PROGRAM):
+    """Heroic is installed (portwyn-heroic-package keeps `current` complete)."""
+    return os.path.isfile(program)
+
+
+def launch_command(store, app):
+    """Heroic forwards the URL to a running instance, or starts with it."""
+    return ['/usr/local/bin/portwyn-heroic', 'start', launch_url(store, app)]
+
+
+_CACHE = {}
+
+
+def signature(home):
+    paths = [config_root(home) / name for name in INSTALLED.values()]
+    paths += [config_root(home) / name for name, _ in LIBRARY.values()]
+    result = []
+    for path in paths:
+        info = regular(path)
+        result.append((info.st_mtime_ns, info.st_size, info.st_ino) if info else None)
+    return str(home), tuple(result)
+
+
+def valid_install_path(path):
+    return isinstance(path, str) and os.path.isabs(path) and os.path.isdir(path)
+
+
+def installed_games(home, valid):
+    """Windows games Heroic installed, as rows for the Mac Library. Polled
+    often: files are re-read only when one changes.
+
+    `valid(store, app)` is the identity module's check; anything it refuses
+    is skipped rather than renamed."""
+    key = signature(home)
+    if _CACHE.get('key') == key:
+        return [dict(game, installed=valid_install_path(game['install_path']),
+                     art=first_art(_CACHE['artwork'][(game['store'], game['app'])]))
+                for game in _CACHE['games']]
+    artwork = {}
+    games = read_games(home, valid, artwork)
+    _CACHE.update(key=key, games=games, artwork=artwork)
+    return [dict(game) for game in games]
+
+
+def read_games(home, valid, artwork=None):
+    games = []
+    for store in STORES:
+        try:
+            cache, records = library(store, home), installed_records(store, home)
+        except Exception as error:  # One store's odd records keep the others listed.
+            print('PORTWYN_HEROIC_RECORDS_SKIPPED:' + store + ':' + type(error).__name__, file=sys.stderr)
+            continue
+        for app, record in records.items():
+            if not valid(store, app) or str(record.get('platform', '')).lower() not in ('windows', 'win32'):
+                continue
+            info = cache.get(app)
+            info = info if isinstance(info, dict) else {}
+            title = info.get('title') or record.get('title') or app
+            path = record.get('install_path')
+            present = valid_install_path(path)
+            candidates = artwork_candidates(home, store, app, info, record)
+            if artwork is not None:
+                artwork[(store, app)] = candidates
+            games.append(dict(store=store, app=app, title=str(title)[:200], install_path=path,
+                              installed=present, build=record.get('build'),
+                              art=first_art(candidates),
+                              launch_url=launch_url(store, app)))
+            if len(games) >= MAX_GAMES:
+                return games
+    return games

@@ -1,0 +1,123 @@
+Subject: kk: start emulated pipelines without unused workarounds
+
+Geometry and tessellation pipelines always carried every sampler workaround.
+Start with those in use and rebuild when a sampler needs more, as other
+pipelines do.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0280.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4032,11 +4032,29 @@ msc_tess_negative_store(struct kk_device *dev, const uint8_t key[32], const char
+    msc_cache_log("tess-negative", "stored", key);
+ }
+ 
++/* Every stage of an emulated pipeline, kept for a rebuild with more
++ * workarounds. The first stage owns it. */
++static struct kk_msc_recipe *
++msc_emulated_recipe(struct kk_device *dev, uint32_t count,
++                    const struct vk_shader_compile_info *infos,
++                    const struct vk_graphics_pipeline_state *state)
++{
++   struct kk_future *job = kk_future_current;
++   if (job && job->run == msc_future_run && debug_get_option_msc_share_recipe()) {
++      struct kk_msc_recipe *recipe = ((struct kk_msc_future_data *)job->data)->recipe;
++      if (recipe && state == &recipe->state && recipe->count == count) {
++         p_atomic_inc(&recipe->refs);
++         return recipe;
++      }
++   }
++   return msc_recipe_create(dev, count, infos, state, NULL);
++}
++
+ static bool
+ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile_info *infos,
+                  const struct vk_graphics_pipeline_state *state,
+                  const VkAllocationCallbacks *alloc, struct vk_shader **out,
+-                 const char **reason)
++                 const char **reason, uint32_t emulation)
+ {
+    int tcs = -1, tes_index = -1, gs = -1, fs = -1;
+    for (unsigned i = 1; i < count; i++) {
+@@ -4117,7 +4135,6 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+       }
+    }
+    msc_emulated_raster = false;
+-   const uint32_t emulation = msc_prune() ? msc_supported_emulation(dev) : KK_MSC_EMULATE_ALL;
+    const unsigned outputs = tcs >= 0 ? infos[tcs].nir->info.tess.tcs_vertices_out : 0;
+    const unsigned inputs = tcs < 0 ? 0 : msc_tess_inputs(state, outputs);
+    uint8_t pipeline_key[32], stage_keys[5][32], extras_key[32], negative_key[32];
+@@ -4237,6 +4254,13 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+       ok = msc_tess_pipeline(dev, shaders, count, state, inputs, tcs >= 0, gs >= 0, fs >= 0, reason);
+    if (ok && keyed && !cached)
+       msc_tess_cache_store(dev, extras_key);
++   if (ok && !msc_building_variant && kk_msc_observed_enabled() &&
++       emulation != msc_supported_emulation(dev)) {
++      shaders[0]->msc.recipe = msc_emulated_recipe(dev, count, infos, state);
++      *reason = "MSC retained compile input allocation failed";
++      ok = shaders[0]->msc.recipe != NULL;
++      if (ok) msc_recipe_register(dev, shaders[0]->msc.recipe, emulation);
++   }
+    if (!ok && keyed && !cached)
+       msc_tess_negative_store(dev, negative_key, *reason);
+    msc_tess_out_reset();
+@@ -4312,7 +4336,9 @@ msc_compile(struct kk_device *dev, uint32_t count,
+          ralloc_free(linked[i].nir);
+    }
+    if (emulated && !msc_worker_result && kk_msc_tess_enabled())
+-      return msc_compile_tess(dev, count, infos, state, alloc, out, reason);
++      return msc_compile_tess(dev, count, infos, state, alloc, out, reason,
++         kk_msc_observed_enabled() ? msc_effective_emulation(dev) :
++         msc_prune() ? msc_supported_emulation(dev) : KK_MSC_EMULATE_ALL);
+    *reason = "MSC point size output unsupported";
+    if (count >= 1 && infos[0].stage == MESA_SHADER_VERTEX && msc_writes_point_size(infos[0].nir) &&
+        state->ia && (state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+@@ -4362,6 +4388,27 @@ msc_upgrade_compile(struct kk_device *dev, struct kk_msc_recipe *recipe,
+    struct kk_shader *compiled[2] = {0};
+    const struct vk_graphics_pipeline_state *state =
+       recipe->has_state ? &recipe->state : NULL;
++   if (recipe->count > 2 || (recipe->count == 2 &&
++                             recipe->infos[1].stage != MESA_SHADER_FRAGMENT)) {
++      struct vk_shader_compile_info infos[5] = {0};
++      bool ok = true;
++      for (unsigned i = 0; ok && i < recipe->count; i++) {
++         struct blob_reader blob;
++         blob_reader_init(&blob, recipe->nir_data[i], recipe->nir_size[i]);
++         infos[i] = recipe->infos[i];
++         infos[i].nir = nir_deserialize(NULL, recipe->nir_options[i], &blob);
++         ok = infos[i].nir && !blob.overrun;
++         *reason = "MSC retained NIR decode failed";
++      }
++      bool previous = msc_building_variant;
++      msc_building_variant = true;
++      ok = ok && msc_compile_tess(dev, recipe->count, infos, state, &dev->vk.alloc,
++                                  out, reason, emulation);
++      msc_building_variant = previous;
++      for (unsigned i = 0; i < recipe->count; i++)
++         ralloc_free(infos[i].nir);
++      return ok;
++   }
+    for (unsigned i = 0; i < recipe->count; i++) {
+       struct vk_shader_compile_info info = recipe->infos[i];
+       struct blob_reader nir_blob;
+@@ -5063,7 +5110,8 @@ kk_msc_tess_indirect_groups(struct kk_cmd_buffer *cmd, struct kk_shader *vs, enu
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    util_call_once_data(&dev->msc->tess_groups_once, msc_init_tess_groups, dev);
+    struct msc_emulation_layout layout;
+-   if (!msc_emulation_layout(vs, mode, 0, 1, &layout) ||
++   vs = kk_msc_shader_for_record(cmd, vs);
++   if (!vs || !msc_emulation_layout(vs, mode, 0, 1, &layout) ||
+        !dev->msc->tess_groups_pipeline || !draws || stride % 4 || predicates > 2)
+       return 0;
+    struct kk_ptr out = kk_pool_alloc(cmd, UINT64_C(12) * draws, 4);
+@@ -5094,7 +5142,8 @@ kk_msc_draw_tess(struct kk_cmd_buffer *cmd, struct kk_shader *vs, enum mesa_prim
+                  uint64_t groups)
+ {
+    struct msc_emulation_layout layout;
+-   if ((!groups && (!count || !instances)) || !cmd->msc_bind_last.valid ||
++   vs = kk_msc_shader_for_record(cmd, vs);
++   if (!vs || (!groups && (!count || !instances)) || !cmd->msc_bind_last.valid ||
+        !msc_emulation_layout(vs, mode, index_size, instances, &layout))
+       return;
+    if (vs->msc.tess.tessellated) {

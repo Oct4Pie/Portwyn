@@ -1,0 +1,49 @@
+Subject: ntdll: Set the protection of large ranges faster
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0065
+Upstream: WineHQ master has the same loop, no merge request found
+https://gitlab.winehq.org/wine/wine/-/blob/master/dlls/ntdll/unix/virtual.c
+
+mprotect_range() read the protection of each page. FEX commits large
+lookup tables in each new thread. Skip pages with the
+same protection with get_vprot_range_size(), eight at a time.
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 9abf420..499b887 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2065,20 +2065,31 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
+  */
+ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+ {
+-    size_t i, count;
++    size_t i, count, pages, same;
+     char *addr = ROUND_ADDR( base, host_page_mask );
+     int prot, next;
+     BYTE vprot;
+ 
+     size = ROUND_SIZE( base, size, host_page_mask );
++    pages = size / host_page_size;
+ 
+     vprot = get_host_page_vprot( addr );
+     prot = get_unix_prot( (vprot & ~clear) | set );
+-    for (count = i = 1; i < size / host_page_size; i++, count++)
++    for (count = i = 1; i < pages; i++, count++)
+     {
+         vprot = get_host_page_vprot( addr + count * host_page_size );
+         next = get_unix_prot( (vprot & ~clear) | set );
+-        if (next == prot) continue;
++        if (next == prot)
++        {
++            /* large ranges are mostly alike, so find the next page that differs */
++            if (vprot && (same = get_vprot_range_size( addr + count * host_page_size, (pages - i) * host_page_size,
++                                                       0xff, &vprot ) / host_page_size) > 1)
++            {
++                i += same - 1;
++                count += same - 1;
++            }
++            continue;
++        }
+         if (mprotect_exec( addr, count * host_page_size, prot )) return -1;
+         addr += count * host_page_size;
+         prot = next;

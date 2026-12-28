@@ -1,0 +1,759 @@
+Subject: ntdll, msvcrt: Use NEON for memory and string functions on ARM64
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0045
+Upstream: no fix found on WineHQ master
+
+Return values stay the same. memcpy still allows overlap. The string functions
+and memchr never read from a page that the byte loops would not reach.
+
+diff --git a/dlls/msvcrt/string.c b/dlls/msvcrt/string.c
+index 6b4ffbf..93648ec 100644
+--- a/dlls/msvcrt/string.c
++++ b/dlls/msvcrt/string.c
+@@ -32,6 +32,9 @@
+ #include "bnum.h"
+ #include "winnls.h"
+ #include "wine/asm.h"
++#if defined(__aarch64__) || defined(__arm64ec__)
++#include "wine/arm64_string.h"
++#endif
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(msvcrt);
+@@ -1564,9 +1567,14 @@ int CDECL _atoldbl(_LDOUBLE *value, char *str)
+  */
+ size_t __cdecl strlen(const char *str)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_strlen( str );
++#else
+     const char *s = str;
+     while (*s) s++;
+     return s - str;
++#endif
+ }
+ 
+ /******************************************************************
+@@ -2767,6 +2775,10 @@ static inline int memcmp_blocks(const void *ptr1, const void *ptr2, size_t size)
+  */
+ int __cdecl memcmp(const void *ptr1, const void *ptr2, size_t n)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_memcmp( ptr1, ptr2, n );
++#else
+     const unsigned char *p1 = ptr1, *p2 = ptr2;
+     size_t align;
+     int result;
+@@ -2784,6 +2796,7 @@ int __cdecl memcmp(const void *ptr1, const void *ptr2, size_t n)
+     n  -= align;
+ 
+     return memcmp_blocks(p1, p2, n);
++#endif
+ }
+ 
+ #if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+@@ -3052,6 +3065,10 @@ __ASM_GLOBAL_FUNC( sse2_memmove,
+ #endif
+ void * __cdecl memmove(void *dst, const void *src, size_t n)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_memmove( dst, src, n );
++#else
+ #if defined(__x86_64__) && !defined(__arm64ec__)
+     return sse2_memmove(dst, src, n);
+ #else
+@@ -3152,6 +3169,7 @@ void * __cdecl memmove(void *dst, const void *src, size_t n)
+     }
+     return dst;
+ #endif
++#endif
+ }
+ #undef MERGE
+ 
+@@ -3160,7 +3178,12 @@ void * __cdecl memmove(void *dst, const void *src, size_t n)
+  */
+ void * __cdecl memcpy(void *dst, const void *src, size_t n)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_memmove( dst, src, n );
++#else
+     return memmove(dst, src, n);
++#endif
+ }
+ 
+ /*********************************************************************
+@@ -3193,6 +3216,10 @@ static inline void memset_aligned_32(unsigned char *d, uint64_t v, size_t n)
+  */
+ void *__cdecl memset(void *dst, int c, size_t n)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_memset( dst, c, n );
++#else
+     typedef uint64_t DECLSPEC_ALIGN(1) unaligned_ui64;
+     typedef uint32_t DECLSPEC_ALIGN(1) unaligned_ui32;
+     typedef uint16_t DECLSPEC_ALIGN(1) unaligned_ui16;
+@@ -3242,6 +3269,7 @@ void *__cdecl memset(void *dst, int c, size_t n)
+         return dst;
+     }
+     return dst;
++#endif
+ }
+ 
+ /*********************************************************************
+@@ -3249,11 +3277,16 @@ void *__cdecl memset(void *dst, int c, size_t n)
+  */
+ char* __cdecl strchr(const char *str, int c)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_strchr( str, c );
++#else
+     do
+     {
+         if (*str == (char)c) return (char*)str;
+     } while (*str++);
+     return NULL;
++#endif
+ }
+ 
+ /*********************************************************************
+@@ -3261,9 +3294,14 @@ char* __cdecl strchr(const char *str, int c)
+  */
+ char* __cdecl strrchr(const char *str, int c)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_strrchr( str, c );
++#else
+     char *ret = NULL;
+     do { if (*str == (char)c) ret = (char*)str; } while (*str++);
+     return ret;
++#endif
+ }
+ 
+ /*********************************************************************
+@@ -3271,10 +3309,15 @@ char* __cdecl strrchr(const char *str, int c)
+  */
+ void* __cdecl memchr(const void *ptr, int c, size_t n)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_memchr( ptr, c, n );
++#else
+     const unsigned char *p = ptr;
+ 
+     for (p = ptr; n; n--, p++) if (*p == (unsigned char)c) return (void *)(ULONG_PTR)p;
+     return NULL;
++#endif
+ }
+ 
+ /*********************************************************************
+@@ -3282,10 +3325,15 @@ void* __cdecl memchr(const void *ptr, int c, size_t n)
+  */
+ int __cdecl strcmp(const char *str1, const char *str2)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_sign( arm64_strncmp( str1, str2, ~(size_t)0 ));
++#else
+     while (*str1 && *str1 == *str2) { str1++; str2++; }
+     if ((unsigned char)*str1 > (unsigned char)*str2) return 1;
+     if ((unsigned char)*str1 < (unsigned char)*str2) return -1;
+     return 0;
++#endif
+ }
+ 
+ /*********************************************************************
+@@ -3293,6 +3341,10 @@ int __cdecl strcmp(const char *str1, const char *str2)
+  */
+ int __cdecl strncmp(const char *str1, const char *str2, size_t len)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_sign( arm64_strncmp( str1, str2, len ));
++#else
+     if (!len) return 0;
+     while (--len && *str1 && *str1 == *str2) { str1++; str2++; }
+ 
+@@ -3303,6 +3355,7 @@ int __cdecl strncmp(const char *str1, const char *str2, size_t len)
+ #else
+     return (unsigned char)*str1 - (unsigned char)*str2;
+ #endif
++#endif
+ }
+ 
+ /*********************************************************************
+diff --git a/dlls/ntdll/string.c b/dlls/ntdll/string.c
+index 05c17a1..9144428 100644
+--- a/dlls/ntdll/string.c
++++ b/dlls/ntdll/string.c
+@@ -32,6 +32,10 @@
+ #include "winbase.h"
+ #include "winnls.h"
+ #include "winternl.h"
++#include "wine/asm.h"
++#if defined(__aarch64__) || defined(__arm64ec__)
++#include "wine/arm64_string.h"
++#endif
+ #include "ntdll_misc.h"
+ 
+ 
+@@ -72,10 +76,15 @@ static const unsigned short ctypes[257] =
+  */
+ void * __cdecl memchr( const void *ptr, int c, size_t n )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_memchr( ptr, c, n );
++#else
+     const unsigned char *p = ptr;
+ 
+     for (p = ptr; n; n--, p++) if (*p == (unsigned char)c) return (void *)(ULONG_PTR)p;
+     return NULL;
++#endif
+ }
+ 
+ 
+@@ -84,6 +93,10 @@ void * __cdecl memchr( const void *ptr, int c, size_t n )
+  */
+ int __cdecl memcmp( const void *ptr1, const void *ptr2, size_t n )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_memcmp( ptr1, ptr2, n );
++#else
+     const unsigned char *p1, *p2;
+ 
+     for (p1 = ptr1, p2 = ptr2; n; n--, p1++, p2++)
+@@ -92,6 +105,7 @@ int __cdecl memcmp( const void *ptr1, const void *ptr2, size_t n )
+         if (*p1 > *p2) return 1;
+     }
+     return 0;
++#endif
+ }
+ 
+ 
+@@ -103,6 +117,10 @@ int __cdecl memcmp( const void *ptr1, const void *ptr2, size_t n )
+  */
+ void * __cdecl memcpy( void *dst, const void *src, size_t n )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_memmove( dst, src, n );
++#else
+     unsigned char *d = dst;
+     const unsigned char *s = src;
+ 
+@@ -117,6 +135,7 @@ void * __cdecl memcpy( void *dst, const void *src, size_t n )
+         while (n--) *d-- = *s--;
+     }
+     return dst;
++#endif
+ }
+ 
+ 
+@@ -125,6 +144,10 @@ void * __cdecl memcpy( void *dst, const void *src, size_t n )
+  */
+ void * __cdecl memmove( void *dst, const void *src, size_t n )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_memmove( dst, src, n );
++#else
+     unsigned char *d = dst;
+     const unsigned char *s = src;
+ 
+@@ -139,6 +162,7 @@ void * __cdecl memmove( void *dst, const void *src, size_t n )
+         while (n--) *d-- = *s--;
+     }
+     return dst;
++#endif
+ }
+ 
+ 
+@@ -196,6 +220,10 @@ static inline void memset_aligned_32( unsigned char *d, uint64_t v, size_t n )
+  */
+ void *__cdecl memset( void *dst, int c, size_t n )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_memset( dst, c, n );
++#else
+     typedef uint64_t DECLSPEC_ALIGN(1) unaligned_ui64;
+     typedef uint32_t DECLSPEC_ALIGN(1) unaligned_ui32;
+     typedef uint16_t DECLSPEC_ALIGN(1) unaligned_ui16;
+@@ -245,6 +273,7 @@ void *__cdecl memset( void *dst, int c, size_t n )
+         return dst;
+     }
+     return dst;
++#endif
+ }
+ 
+ 
+@@ -358,8 +387,13 @@ errno_t __cdecl strcat_s( char *dst, size_t len, const char *src )
+  */
+ char * __cdecl strchr( const char *str, int c )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_strchr( str, c );
++#else
+     do { if (*str == (char)c) return (char *)(ULONG_PTR)str; } while (*str++);
+     return NULL;
++#endif
+ }
+ 
+ 
+@@ -368,10 +402,15 @@ char * __cdecl strchr( const char *str, int c )
+  */
+ int __cdecl strcmp( const char *str1, const char *str2 )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_sign( arm64_strncmp( str1, str2, ~(size_t)0 ));
++#else
+     while (*str1 && *str1 == *str2) { str1++; str2++; }
+     if ((unsigned char)*str1 > (unsigned char)*str2) return 1;
+     if ((unsigned char)*str1 < (unsigned char)*str2) return -1;
+     return 0;
++#endif
+ }
+ 
+ 
+@@ -422,9 +461,14 @@ size_t __cdecl strcspn( const char *str, const char *reject )
+  */
+ size_t __cdecl strlen( const char *str )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_strlen( str );
++#else
+     const char *s = str;
+     while (*s) s++;
+     return s - str;
++#endif
+ }
+ 
+ 
+@@ -487,9 +531,14 @@ errno_t __cdecl strncat_s( char *dst, size_t len, const char *src, size_t count
+  */
+ int __cdecl strncmp( const char *str1, const char *str2, size_t len )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_strncmp( str1, str2, len );
++#else
+     if (!len) return 0;
+     while (--len && *str1 && *str1 == *str2) { str1++; str2++; }
+     return (unsigned char)*str1 - (unsigned char)*str2;
++#endif
+ }
+ 
+ 
+@@ -574,9 +623,14 @@ char * __cdecl strpbrk( const char *str, const char *accept )
+  */
+ char * __cdecl strrchr( const char *str, int c )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    __ASM_KEEP_FPCR();
++    return arm64_strrchr( str, c );
++#else
+     char *ret = NULL;
+     do { if (*str == (char)c) ret = (char *)(ULONG_PTR)str; } while (*str++);
+     return ret;
++#endif
+ }
+ 
+ 
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 4351581..67caf33 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -960,6 +960,7 @@ SOURCES = \
+ 	windowscontracts.idl \
+ 	windowsx.h \
+ 	wine/afd.h \
++	wine/arm64_string.h \
+ 	wine/asm.h \
+ 	wine/atsvc.idl \
+ 	wine/condrv.h \
+diff --git a/include/wine/arm64_string.h b/include/wine/arm64_string.h
+new file mode 100644
+index 0000000..b9daf06
+--- /dev/null
++++ b/include/wine/arm64_string.h
+@@ -0,0 +1,369 @@
++/*
++ * Memory and string functions for ARM64 and ARM64EC
++ *
++ * Copyright 2026 Portwyn contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINE_ARM64_STRING_H
++#define __WINE_WINE_ARM64_STRING_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <arm_neon.h>
++
++typedef uint64_t __attribute__((aligned(1),may_alias)) arm64_u64;
++typedef uint32_t __attribute__((aligned(1),may_alias)) arm64_u32;
++typedef uint16_t __attribute__((aligned(1),may_alias)) arm64_u16;
++
++/* Four bits for each byte that is set in the comparison result. */
++static inline uint64_t arm64_mask( uint8x16_t cmp )
++{
++    return vget_lane_u64( vreinterpret_u64_u8( vshrn_n_u16( vreinterpretq_u16_u8( cmp ), 4 )), 0 );
++}
++
++/* Overlapping buffers are allowed: everything is loaded before it can be overwritten. */
++static inline void *arm64_memmove( void *dst, const void *src, size_t n )
++{
++    unsigned char *d = dst;
++    const unsigned char *s = src;
++    uint8x16_t head, a0, a1, a2, a3, t0, t1, t2, t3;
++    size_t pos;
++
++    if (n <= 16)
++    {
++        if (n >= 8)
++        {
++            uint64_t a = *(const arm64_u64 *)s, b = *(const arm64_u64 *)(s + n - 8);
++            *(arm64_u64 *)d = a;
++            *(arm64_u64 *)(d + n - 8) = b;
++        }
++        else if (n >= 4)
++        {
++            uint32_t a = *(const arm64_u32 *)s, b = *(const arm64_u32 *)(s + n - 4);
++            *(arm64_u32 *)d = a;
++            *(arm64_u32 *)(d + n - 4) = b;
++        }
++        else if (n)
++        {
++            unsigned char a = s[0], b = s[n / 2], c = s[n - 1];
++            d[0] = a;
++            d[n / 2] = b;
++            d[n - 1] = c;
++        }
++        return dst;
++    }
++
++    head = vld1q_u8( s );
++    t3 = vld1q_u8( s + n - 16 );
++    if (n <= 32)
++    {
++        vst1q_u8( d, head );
++        vst1q_u8( d + n - 16, t3 );
++        return dst;
++    }
++    t2 = vld1q_u8( s + n - 32 );
++    if (n <= 64)
++    {
++        a1 = vld1q_u8( s + 16 );
++        vst1q_u8( d, head );
++        vst1q_u8( d + 16, a1 );
++        vst1q_u8( d + n - 32, t2 );
++        vst1q_u8( d + n - 16, t3 );
++        return dst;
++    }
++
++    if ((size_t)d - (size_t)s >= n)
++    {
++        t0 = vld1q_u8( s + n - 64 );
++        t1 = vld1q_u8( s + n - 48 );
++        for (pos = 16 - ((size_t)d & 15); pos < n - 64; pos += 64)
++        {
++            a0 = vld1q_u8( s + pos );
++            a1 = vld1q_u8( s + pos + 16 );
++            a2 = vld1q_u8( s + pos + 32 );
++            a3 = vld1q_u8( s + pos + 48 );
++            vst1q_u8( d + pos, a0 );
++            vst1q_u8( d + pos + 16, a1 );
++            vst1q_u8( d + pos + 32, a2 );
++            vst1q_u8( d + pos + 48, a3 );
++        }
++        vst1q_u8( d, head );
++        vst1q_u8( d + n - 64, t0 );
++        vst1q_u8( d + n - 48, t1 );
++        vst1q_u8( d + n - 32, t2 );
++        vst1q_u8( d + n - 16, t3 );
++    }
++    else
++    {
++        t0 = vld1q_u8( s + 16 );
++        t1 = vld1q_u8( s + 32 );
++        t2 = vld1q_u8( s + 48 );
++        for (pos = n - ((size_t)(d + n) & 15); pos > 64; pos -= 64)
++        {
++            a0 = vld1q_u8( s + pos - 16 );
++            a1 = vld1q_u8( s + pos - 32 );
++            a2 = vld1q_u8( s + pos - 48 );
++            a3 = vld1q_u8( s + pos - 64 );
++            vst1q_u8( d + pos - 16, a0 );
++            vst1q_u8( d + pos - 32, a1 );
++            vst1q_u8( d + pos - 48, a2 );
++            vst1q_u8( d + pos - 64, a3 );
++        }
++        vst1q_u8( d + n - 16, t3 );
++        vst1q_u8( d + 48, t2 );
++        vst1q_u8( d + 32, t1 );
++        vst1q_u8( d + 16, t0 );
++        vst1q_u8( d, head );
++    }
++    return dst;
++}
++
++static inline void *arm64_memset( void *dst, int c, size_t n )
++{
++    unsigned char *d = dst;
++    uint8x16_t v = vdupq_n_u8( c );
++    size_t pos;
++
++    if (n <= 16)
++    {
++        uint64_t val = 0x101010101010101ull * (unsigned char)c;
++
++        if (n >= 8)
++        {
++            *(arm64_u64 *)d = val;
++            *(arm64_u64 *)(d + n - 8) = val;
++        }
++        else if (n >= 4)
++        {
++            *(arm64_u32 *)d = val;
++            *(arm64_u32 *)(d + n - 4) = val;
++        }
++        else if (n)
++        {
++            d[0] = val;
++            d[n / 2] = val;
++            d[n - 1] = val;
++        }
++        return dst;
++    }
++
++    vst1q_u8( d, v );
++    vst1q_u8( d + n - 16, v );
++    if (n <= 32) return dst;
++    vst1q_u8( d + 16, v );
++    vst1q_u8( d + n - 32, v );
++    if (n <= 64) return dst;
++    vst1q_u8( d + n - 48, v );
++    vst1q_u8( d + n - 64, v );
++    for (pos = 32 - ((size_t)d & 15); pos < n - 64; pos += 64)
++    {
++        vst1q_u8( d + pos, v );
++        vst1q_u8( d + pos + 16, v );
++        vst1q_u8( d + pos + 32, v );
++        vst1q_u8( d + pos + 48, v );
++    }
++    return dst;
++}
++
++static inline int arm64_memcmp( const void *ptr1, const void *ptr2, size_t n )
++{
++    const unsigned char *p1 = ptr1, *p2 = ptr2;
++    uint64_t a, b;
++
++    while (n >= 64)
++    {
++        uint8x16_t d0 = veorq_u8( vld1q_u8( p1 ), vld1q_u8( p2 ));
++        uint8x16_t d1 = veorq_u8( vld1q_u8( p1 + 16 ), vld1q_u8( p2 + 16 ));
++        uint8x16_t d2 = veorq_u8( vld1q_u8( p1 + 32 ), vld1q_u8( p2 + 32 ));
++        uint8x16_t d3 = veorq_u8( vld1q_u8( p1 + 48 ), vld1q_u8( p2 + 48 ));
++
++        d0 = vorrq_u8( vorrq_u8( d0, d1 ), vorrq_u8( d2, d3 ));
++        if (vgetq_lane_u64( vreinterpretq_u64_u8( vpmaxq_u8( d0, d0 )), 0 )) break;
++        p1 += 64;
++        p2 += 64;
++        n -= 64;
++    }
++    if (n >= 16)
++    {
++        for (;;)
++        {
++            uint64_t diff = ~arm64_mask( vceqq_u8( vld1q_u8( p1 ), vld1q_u8( p2 )));
++
++            if (diff)
++            {
++                unsigned int i = __builtin_ctzll( diff ) / 4;
++                return p1[i] < p2[i] ? -1 : 1;
++            }
++            if (n == 16) return 0;
++            if (n >= 32)
++            {
++                p1 += 16;
++                p2 += 16;
++                n -= 16;
++            }
++            else
++            {
++                p1 += n - 16;
++                p2 += n - 16;
++                n = 16;
++            }
++        }
++    }
++    if (n >= 8)
++    {
++        a = __builtin_bswap64( *(const arm64_u64 *)p1 );
++        b = __builtin_bswap64( *(const arm64_u64 *)p2 );
++        if (a == b)
++        {
++            a = __builtin_bswap64( *(const arm64_u64 *)(p1 + n - 8) );
++            b = __builtin_bswap64( *(const arm64_u64 *)(p2 + n - 8) );
++        }
++        return (a > b) - (a < b);
++    }
++    if (n >= 4)
++    {
++        a = __builtin_bswap32( *(const arm64_u32 *)p1 );
++        b = __builtin_bswap32( *(const arm64_u32 *)p2 );
++        if (a == b)
++        {
++            a = __builtin_bswap32( *(const arm64_u32 *)(p1 + n - 4) );
++            b = __builtin_bswap32( *(const arm64_u32 *)(p2 + n - 4) );
++        }
++        return (a > b) - (a < b);
++    }
++    for (; n; n--, p1++, p2++) if (*p1 != *p2) return *p1 < *p2 ? -1 : 1;
++    return 0;
++}
++
++/* The functions below read aligned blocks, which can't cross into the next page. */
++
++static inline size_t arm64_strlen( const char *str )
++{
++    unsigned int shift = ((size_t)str & 15) * 4;
++    const unsigned char *p = (const unsigned char *)((size_t)str & ~(size_t)15);
++    uint64_t mask = arm64_mask( vceqzq_u8( vld1q_u8( p ))) >> shift;
++
++    if (mask) return __builtin_ctzll( mask ) / 4;
++    do
++    {
++        p += 16;
++        mask = arm64_mask( vceqzq_u8( vld1q_u8( p )));
++    } while (!mask);
++    return p - (const unsigned char *)str + __builtin_ctzll( mask ) / 4;
++}
++
++static inline void *arm64_memchr( const void *ptr, int c, size_t n )
++{
++    size_t offset = (size_t)ptr & 15, pos, i;
++    const unsigned char *p = (const unsigned char *)ptr - offset;
++    uint8x16_t v = vdupq_n_u8( c );
++    uint64_t mask;
++
++    if (!n) return NULL;
++    mask = arm64_mask( vceqq_u8( vld1q_u8( p ), v )) >> (offset * 4);
++    if (mask)
++    {
++        i = __builtin_ctzll( mask ) / 4;
++        return i < n ? (char *)ptr + i : NULL;
++    }
++    for (pos = 16 - offset; pos < n; pos += 16)
++    {
++        if (!(mask = arm64_mask( vceqq_u8( vld1q_u8( (const unsigned char *)ptr + pos ), v )))) continue;
++        i = __builtin_ctzll( mask ) / 4;
++        return i < n - pos ? (char *)ptr + pos + i : NULL;
++    }
++    return NULL;
++}
++
++static inline char *arm64_strchr( const char *str, int c )
++{
++    unsigned int shift = ((size_t)str & 15) * 4;
++    const unsigned char *p = (const unsigned char *)((size_t)str & ~(size_t)15);
++    uint8x16_t v = vdupq_n_u8( c ), block = vld1q_u8( p );
++    uint64_t mask = arm64_mask( vorrq_u8( vceqq_u8( block, v ), vceqzq_u8( block ))) >> shift << shift;
++
++    while (!mask)
++    {
++        p += 16;
++        block = vld1q_u8( p );
++        mask = arm64_mask( vorrq_u8( vceqq_u8( block, v ), vceqzq_u8( block )));
++    }
++    p += __builtin_ctzll( mask ) / 4;
++    return *p == (unsigned char)c ? (char *)p : NULL;
++}
++
++static inline char *arm64_strrchr( const char *str, int c )
++{
++    unsigned int shift = ((size_t)str & 15) * 4;
++    const unsigned char *p = (const unsigned char *)((size_t)str & ~(size_t)15);
++    uint8x16_t v = vdupq_n_u8( c ), block = vld1q_u8( p );
++    uint64_t end = arm64_mask( vceqzq_u8( block )) >> shift << shift;
++    uint64_t mask = arm64_mask( vceqq_u8( block, v )) >> shift << shift;
++    const unsigned char *ret = NULL;
++
++    for (;;)
++    {
++        if (end) mask &= end ^ (end - 1);  /* up to the lowest bit of the terminator */
++        if (mask) ret = p + (63 - __builtin_clzll( mask )) / 4;
++        if (end) return (char *)ret;
++        p += 16;
++        block = vld1q_u8( p );
++        end = arm64_mask( vceqzq_u8( block ));
++        mask = arm64_mask( vceqq_u8( block, v ));
++    }
++}
++
++/* Returns the difference between the first bytes that differ. */
++static inline int arm64_strncmp( const char *str1, const char *str2, size_t n )
++{
++    const unsigned char *p1 = (const unsigned char *)str1, *p2 = (const unsigned char *)str2;
++    unsigned int i;
++
++    while (n)
++    {
++        if (n < 16 || ((size_t)p1 & 0xfff) > 0xff0 || ((size_t)p2 & 0xfff) > 0xff0)
++        {
++            for (i = 0; i < 16 && n; i++, n--, p1++, p2++)
++            {
++                if (*p1 != *p2) return *p1 - *p2;
++                if (!*p1) return 0;
++            }
++        }
++        else
++        {
++            uint8x16_t a = vld1q_u8( p1 ), b = vld1q_u8( p2 );
++            uint64_t stop = arm64_mask( vornq_u8( vceqzq_u8( a ), vceqq_u8( a, b )));
++
++            if (stop)
++            {
++                i = __builtin_ctzll( stop ) / 4;
++                return p1[i] - p2[i];
++            }
++            p1 += 16;
++            p2 += 16;
++            n -= 16;
++        }
++    }
++    return 0;
++}
++
++static inline int arm64_sign( int val )
++{
++    return (val > 0) - (val < 0);
++}
++
++#endif /* __WINE_WINE_ARM64_STRING_H */

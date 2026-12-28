@@ -1,0 +1,55 @@
+Subject: kk: copy only the requested plane of depth and stencil
+
+A copy of depth or stencil alone between combined images replaced both: Metal's
+copy between textures has no choice of plane. Such copies now go through a
+buffer.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0332.
+Upstream: same code in Mesa main. No request found.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/kosmickrisp/vulkan/kk_cmd_copy.c
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_copy.c b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_copy.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+@@ -306,7 +306,8 @@ kk_buffered_copy_emit(mtl_compute_encoder *encoder,
+ 
+ static bool
+ can_do_image_to_image_copy(struct kk_image *src, uint32_t src_index,
+-                           struct kk_image *dst, uint32_t dst_index)
++                           struct kk_image *dst, uint32_t dst_index,
++                           const VkImageCopy2 *region)
+ {
+    struct kk_image_plane *src_plane = &src->planes[src_index];
+    struct kk_image_plane *dst_plane = &dst->planes[dst_index];
+@@ -330,6 +331,12 @@ can_do_image_to_image_copy(struct kk_image *src, uint32_t src_index,
+        util_format_is_compressed(src_format))
+       return false;
+ 
++   /* Metal's image to image copy always takes depth and stencil. */
++   if (util_format_is_depth_and_stencil(src_format) &&
++       region->srcSubresource.aspectMask !=
++          (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
++      return false;
++
+    return src_format == dst_format && src_plane->layout.sample_count_sa ==
+                                          dst_plane->layout.sample_count_sa;
+ }
+@@ -412,7 +419,7 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, const VkCopyImageInfo2 *info,
+       const uint8_t dst_index =
+          kk_image_aspects_to_plane(dst, region->dstSubresource.aspectMask);
+       struct kk_buffered_copy copy;
+-      if (can_do_image_to_image_copy(src, src_index, dst, dst_index) ||
++      if (can_do_image_to_image_copy(src, src_index, dst, dst_index, region) ||
+           !kk_buffered_copy_init(&copy, src, src_index, dst, dst_index, region))
+          continue;
+ 
+@@ -449,7 +456,7 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
+       uint8_t dst_index =
+          kk_image_aspects_to_plane(dst, region->dstSubresource.aspectMask);
+ 
+-      if (can_do_image_to_image_copy(src, src_index, dst, dst_index))
++      if (can_do_image_to_image_copy(src, src_index, dst, dst_index, region))
+          copy_image(cmd, src, src_index, dst, dst_index, region);
+    }
+ 

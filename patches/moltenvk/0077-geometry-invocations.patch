@@ -1,0 +1,163 @@
+Run every invocation of a geometry shader.
+
+One mesh threadgroup runs for each invocation. Report the 32 that Vulkan
+requires.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0076.
+Upstream: no report or fix found.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 358f3cc..ac5f474 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2094,6 +2094,7 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		statement("uint32_t vertexStrides[31];");
+ 		statement("uint32_t instanceSteps[31];");
+ 		statement("uint8_t topoStrip;");
++		statement("uint8_t invocations;");
+ 		statement("uint32_t vertexCount;");
+ 		statement("uint32_t vertexOffset;");
+ 		statement("uint32_t firstInstance;");
+@@ -2465,7 +2466,8 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 
+ 		end_scope();
+ 
+-		statement("meshGridProperties.set_threadgroups_per_grid(uint3(1, 1, 1));");
++		// One mesh threadgroup for each invocation of the geometry shader.
++		statement("meshGridProperties.set_threadgroups_per_grid(uint3(drawInfo->invocations, 1, 1));");
+ 
+ 		end_scope();
+ 	}
+@@ -2522,10 +2524,7 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 		statement(mesh_arguments);
+ 		msl_options.for_mesh_pipeline = true;
+ 
+-		if (xfb_buffer_id)
+-			statement("uint lid [[thread_index_in_threadgroup]])");
+-		else
+-			statement("uint lid [[thread_index_in_threadgroup]], uint tid [[threadgroup_position_in_grid]])");
++		statement("uint spvInvocation [[threadgroup_position_in_grid]])");
+ 
+ 		begin_scope();
+ 
+@@ -2562,7 +2561,7 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 		end_scope();
+ 
+ 		if (xfb_buffer_id)
+-			statement(execution.name, "(outputMesh, payload.primitiveIndex");
++			statement(execution.name, "(outputMesh, payload.primitiveIndex * ", max(execution.invocations, 1u), " + spvInvocation");
+ 		else
+ 			statement(execution.name, "(outputMesh");
+ 		if (stage_in_var_id)
+@@ -2595,7 +2594,6 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 			else
+ 				statement(", ", resource.name);
+ 		}
+-		// There is one invocation per primitive, see maxGeometryShaderInvocations.
+ 		bool passed_primitive_id = false, passed_invocation_id = false;
+ 		ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var) {
+ 			if (var.storage != StorageClassInput || !is_builtin_variable(var) ||
+@@ -2609,7 +2607,7 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 			}
+ 			else if (active_input_builtins.get(builtin) && builtin == BuiltInInvocationId && !passed_invocation_id)
+ 			{
+-				statement(", 0");
++				statement(", spvInvocation");
+ 				passed_invocation_id = true;
+ 			}
+ 		});
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index 54c02a3..0292203 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -170,6 +170,7 @@ struct DrawInfo {
+ 	uint32_t vertexStrides[kMVKMaxBufferCount];
+ 	uint32_t instanceSteps[kMVKMaxBufferCount];
+ 	uint8_t topoStrip;	// VkPrimitiveTopology
++	uint8_t invocations;	// of the geometry shader
+ 	uint32_t vertexCount;
+ 	uint32_t vertexOffset;
+ 	uint32_t firstInstance;
+@@ -186,6 +187,7 @@ static void setGeometryDrawState(DrawInfo& drawInfo,
+ 		pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
+ 	const auto& vkState = cmdEncoder->getVkGraphics();
+ 	drawInfo.topoStrip = uint8_t(vkState.getPrimitiveTopology());
++	drawInfo.invocations = uint8_t(pipeline->getGeometryInvocations());
+ 
+ 	for (size_t vkIdx : pipeline->getVkVertexBuffers()) {
+ 		uint32_t mtlIdx =
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+index 8edc491..e408466 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+@@ -359,6 +359,7 @@ struct MVKMeshDrawInfo {
+ 	uint32_t vertexStrides[31];
+ 	uint32_t instanceSteps[31];
+ 	uint8_t topoStrip;
++	uint8_t invocations;
+ 	uint32_t vertexCount;
+ 	uint32_t vertexOffset;
+ 	uint32_t firstInstance;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 63c340e..d934a5d 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3127,8 +3127,8 @@ void MVKPhysicalDevice::initLimits() {
+ 
+     _properties.limits.sparseAddressSpaceSize = 0;
+ 
+-    // Geometry shaders run as mesh shaders, one invocation per primitive. A Metal mesh holds 256 vertices.
+-    _properties.limits.maxGeometryShaderInvocations = 1;
++    // Geometry shaders run as mesh shaders. A Metal mesh holds 256 vertices.
++    _properties.limits.maxGeometryShaderInvocations = 32;
+     _properties.limits.maxGeometryInputComponents = min(_properties.limits.maxVertexOutputComponents, 128u);
+     _properties.limits.maxGeometryOutputComponents = min(_properties.limits.maxFragmentInputComponents, 128u);
+     _properties.limits.maxGeometryOutputVertices = 256;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index 261aa50..bf3a18a 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -268,6 +268,9 @@ public:
+ 	/** Returns whether the geometry shader writes transform feedback buffers. */
+ 	bool hasTransformFeedback() const { return _hasTransformFeedback; }
+ 
++	/** Returns how often the geometry shader runs for each primitive. */
++	uint32_t getGeometryInvocations() const { return _geometryInvocations; }
++
+ 	/** Returns the MTLComputePipelineState object for the vertex stage of a tessellated draw with no indices. */
+ 	id<MTLComputePipelineState> getTessVertexStageState() { return _mtlTessVertexStageState; }
+ 
+@@ -449,6 +452,7 @@ protected:
+ 
+ 	uint8_t _primitiveTopologyClass;
+ 	bool _hasTransformFeedback = false;
++	uint32_t _geometryInvocations = 1;
+ 	bool _isRasterizing = false;
+ 	bool _isRasterizingColor = false;
+ 	bool _isTessellationPipeline = false;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 3a50636..9644796 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -779,6 +779,13 @@ static bool declaresTransformFeedback(const std::vector<uint32_t>& spirv) {
+ 	return false;
+ }
+ 
++static uint32_t getInvocations(const std::vector<uint32_t>& spirv) {
++	for (size_t i = 5; i + 3 < spirv.size() && (spirv[i] >> 16); i += spirv[i] >> 16) {
++		if ((spirv[i] & 0xffff) == spv::OpExecutionMode && spirv[i + 2] == spv::ExecutionModeInvocations) { return max(spirv[i + 3], 1u); }
++	}
++	return 1;
++}
++
+ static MTLPrimitiveTopologyClass getGeometryOutputTopologyClass(const std::vector<uint32_t>& spirv) {
+ 	for (size_t i = 5; i + 2 < spirv.size() && (spirv[i] >> 16); i += spirv[i] >> 16) {
+ 		if ((spirv[i] & 0xffff) != spv::OpExecutionMode) { continue; }
+@@ -904,6 +911,7 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
+ 	// What reaches the rasterizer is the geometry shader's output, not the input assembly's topology.
+ 	if (_isGeometryPipeline && _geometryModule) {
+ 		_primitiveTopologyClass = getGeometryOutputTopologyClass(_geometryModule->getSPIRV());
++		_geometryInvocations = getInvocations(_geometryModule->getSPIRV());
+ 		_hasTransformFeedback = declaresTransformFeedback(_geometryModule->getSPIRV());
+ 	}
+ 

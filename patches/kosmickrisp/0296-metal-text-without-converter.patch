@@ -1,0 +1,22 @@
+Subject: kk: fall back to Metal text without a converter
+
+The device's converter state is missing when the converter can't be loaded.
+Every compile read it before the check for that and crashed.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0295.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4462,6 +4462,11 @@ kk_msc_compile(struct kk_device *dev, uint32_t count,
+                const VkAllocationCallbacks *alloc, struct vk_shader **out,
+                const char **reason)
+ {
++   if (!dev->msc) {
++      memset(out, 0, count * sizeof(*out));
++      *reason = msc_load_reason;
++      return false;
++   }
+    @autoreleasepool {
+       bool ok = msc_compile(dev, count, infos, state, alloc, out, reason);
+       if (!ok) {

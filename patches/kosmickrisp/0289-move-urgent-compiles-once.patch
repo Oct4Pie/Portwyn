@@ -1,0 +1,22 @@
+Subject: kk: move an urgent compile to the front once
+
+Every skipped draw walked the compile queue again.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0288.
+
+diff --git a/src/kosmickrisp/vulkan/kk_pipeline_future.h b/src/kosmickrisp/vulkan/kk_pipeline_future.h
+--- a/src/kosmickrisp/vulkan/kk_pipeline_future.h
++++ b/src/kosmickrisp/vulkan/kk_pipeline_future.h
+@@ -504,10 +504,9 @@ kk_future_prioritize_locked(struct kk_future *job)
+             job->runner, QOS_CLASS_USER_INTERACTIVE, 0);
+       return true;
+    }
+-#else
+-   (void)first;
+ #endif
+-   if (job->state == KK_FUTURE_QUEUED && pool->head != job) {
++   /* Moving a job walks the queue, and every skipped draw asks again. */
++   if (first && job->state == KK_FUTURE_QUEUED && pool->head != job) {
+       kk_future_unlink_queue(pool, job);
+       job->queue_next = pool->head;
+       pool->head = job;

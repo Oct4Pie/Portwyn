@@ -1,0 +1,19 @@
+[package]
+name = "portwyn-renderer"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "portwyn-renderer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+portwyn-renderer-protocol = { path = "../portwyn-renderer-protocol" }
+clap.workspace = true
+
+[lints]
+workspace = true

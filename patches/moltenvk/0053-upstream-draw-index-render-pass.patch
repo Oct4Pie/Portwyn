@@ -1,0 +1,74 @@
+Bind the draw index next to each indirect draw (part of upstream MoltenVK #2749).
+
+It was bound before the draw restarts the Metal render pass, as a multiview
+pass does, so gl_DrawID was wrong there.
+
+From: squidbus (2026-06-03)
+Upstream: https://github.com/KhronosGroup/MoltenVK/pull/2749, merged 2026-06-04 as
+5843e5da2e1f561261cb06a2f859ad39663d054f. Only this part of its commit
+1fd65bd0f9c6ce862f02534ee2b8a6ac82b19b69, with the pin's names; the pin already
+has the rest, except tessellation, which SPIRV-Cross refuses with gl_DrawID.
+Apache-2.0.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index 9c50f5d..da62208 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -967,16 +967,6 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
+     }
+ 
+     for (uint32_t drawIdx = 0; drawIdx < _drawCount; drawIdx++) {
+-        if (pipeline->needsDrawIDBuffer()) {
+-            if (drawIdx == 0) {
+-                [cmdEncoder->_mtlRenderEncoder setVertexBuffer:tempDrawIDBuff->_mtlBuffer
+-                                                        offset:tempDrawIDBuff->_offset
+-                                                       atIndex:pipeline->getDrawIDBufferIndex()];
+-            } else {
+-                [cmdEncoder->_mtlRenderEncoder setVertexBufferOffset:tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
+-                                                             atIndex:pipeline->getDrawIDBufferIndex()];
+-            }
+-        }
+         for (uint32_t s : stages) {
+             auto stage = MVKGraphicsStage(s);
+             id<MTLComputeCommandEncoder> mtlTessCtlEncoder = nil;
+@@ -1114,6 +1104,11 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
+ 
+ 						mtlIndBuffOfst += sizeof(MTLDrawPatchIndirectArguments);
+                     } else {
++                        if (pipeline->needsDrawIDBuffer()) {
++                            [cmdEncoder->_mtlRenderEncoder setVertexBuffer: tempDrawIDBuff->_mtlBuffer
++                                                                    offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
++                                                                   atIndex: pipeline->getDrawIDBufferIndex()];
++                        }
+                         [cmdEncoder->_mtlRenderEncoder drawPrimitives: cmdEncoder->getMtlGraphics().getPrimitiveType()
+                                                        indirectBuffer: mtlIndBuff
+                                                  indirectBufferOffset: mtlIndBuffOfst];
+@@ -1365,16 +1360,6 @@ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKI
+     }
+ 
+     for (uint32_t drawIdx = 0; drawIdx < _drawCount; drawIdx++) {
+-        if (pipeline->needsDrawIDBuffer()) {
+-            if (drawIdx == 0) {
+-                [cmdEncoder->_mtlRenderEncoder setVertexBuffer:tempDrawIDBuff->_mtlBuffer
+-                                                        offset:tempDrawIDBuff->_offset
+-                                                       atIndex:pipeline->getDrawIDBufferIndex()];
+-            } else {
+-                [cmdEncoder->_mtlRenderEncoder setVertexBufferOffset:tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
+-                                                             atIndex:pipeline->getDrawIDBufferIndex()];
+-            }
+-        }
+         for (uint32_t s : stages) {
+             auto stage = MVKGraphicsStage(s);
+             id<MTLComputeCommandEncoder> mtlTessCtlEncoder = nil;
+@@ -1530,6 +1515,11 @@ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKI
+ 						mtlTempIndBuffOfst += sizeof(MTLDrawPatchIndirectArguments);
+                     } else {
+ 						cmdEncoder->getState().offsetZeroDivisorVertexBuffers(*cmdEncoder, stage, pipeline, _directCmdFirstInstance);
++                        if (pipeline->needsDrawIDBuffer()) {
++                            [cmdEncoder->_mtlRenderEncoder setVertexBuffer: tempDrawIDBuff->_mtlBuffer
++                                                                    offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
++                                                                   atIndex: pipeline->getDrawIDBufferIndex()];
++                        }
+                         [cmdEncoder->_mtlRenderEncoder drawIndexedPrimitives: cmdEncoder->getMtlGraphics().getPrimitiveType()
+                                                                    indexType: (MTLIndexType)ibb.mtlIndexType
+                                                                  indexBuffer: ibb.mtlBuffer

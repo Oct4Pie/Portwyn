@@ -1,0 +1,54 @@
+Subject: kk: reserve desktop headroom on small macOS 26 Metal devices
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 after Portwyn 0256.
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46368
+          https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45725
+Reviewed against main 34ca3df8. Each renderer sees only its
+own Metal allocations. Keep 2 GiB for other processes on these devices. This is a per-process ceiling, not global accounting.
+The developer override can only lower the device recommendation.
+
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -24,6 +24,8 @@
+ DEBUG_GET_ONCE_BOOL_OPTION(kk_memory_trace, "PORTWYN_KK_MEMORY_TRACE", false)
+ DEBUG_GET_ONCE_NUM_OPTION(kk_test_limit, "PORTWYN_KK_TEST_HEAP_LIMIT_MIB", 0)
++DEBUG_GET_ONCE_NUM_OPTION(kk_test_working_set,
++                          "PORTWYN_KK_TEST_WORKING_SET_MIB", 0)
+ 
+ void
+ kk_trace_metal_memory(struct kk_device *dev, const char *event, uint64_t size_B)
+ {
+@@ -79,16 +81,31 @@
+    int64_t test_mib = debug_get_option_kk_test_limit();
+    bool test = test_mib > 0 && test_mib <= UINT32_MAX;
+-   if (test || !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(20))) {
++   int64_t working_set = debug_get_option_kk_test_working_set();
++   bool simulate = working_set > 0 && working_set <= UINT32_MAX;
++   if (test || simulate ||
++       !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(20))) {
+       uint64_t budget =
+          mtl_device_recommended_max_working_set_size(dev->mtl_handle);
++      if (simulate)
++         budget = MIN2(budget, (uint64_t)working_set << 20);
+       uint64_t used = mtl_device_current_allocated_size(dev->mtl_handle);
+       /* Only allow 95% */
+       uint64_t limit = (budget / 100) * 95;
++      /* Separate Metal devices back the desktop and Xwayland. Leave
++       * room for both even when this renderer is the first to start. */
++      if (budget <= (UINT64_C(6) << 30))
++         limit -= MIN2(limit, UINT64_C(2) << 30);
+       /* Developer fault injection may only lower the guard. */
+       if (test)
+          limit = MIN2(limit, (uint64_t)test_mib << 20);
+       if (used >= limit || size_B > limit - used) {
++         /* A game can retry smaller heaps. Rate-limit the marker. */
++         static int64_t last_ns;
++         int64_t now = os_time_get_nano(), last = p_atomic_read(&last_ns);
++         if ((!last || now - last >= 1000000000) &&
++             p_atomic_cmpxchg(&last_ns, last, now) == last)
++            fprintf(stderr, "PORTWYN_METAL_BUDGET_REFUSED:%d\n", getpid());
+          kk_trace_metal_memory(dev, test ? "test_budget" : "budget", size_B);
+          return vk_errorf(
+             log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+             "Allocation could potentially trigger a known kernel panic");

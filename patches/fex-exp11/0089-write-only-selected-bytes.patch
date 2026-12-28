@@ -1,0 +1,153 @@
+Subject: Write only the selected bytes in MASKMOVDQU and MASKMOVQ
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0088
+Upstream: main has the same code, last changed in
+https://github.com/FEX-Emu/FEX/pull/2746
+
+They loaded 16 bytes, merged and stored all 16. What another thread wrote to the
+other bytes in between was lost, and those bytes had to be writable.
+
+Nothing is stored for an empty mask and one store does a full one. Otherwise each
+byte is stored alone, those not selected into the CPU state. Hosts with SVE use a
+masked store.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 9137a37..301a600 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -1020,10 +1020,48 @@ DEF_OP(VStoreVectorMasked) {
+     }
+     default: break;
+     }
++  } else if (IROp->ElementSize == IR::OpSize::i8Bit) {
++    LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit || OpSize == IR::OpSize::i64Bit, "Unsupported size with byte elements");
++    LOGMAN_THROW_A_FMT(Op->Offset.IsInvalid(), "Offsets aren't supported with byte elements");
++    const auto MaskSize = OpSize == IR::OpSize::i128Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
++
++    // One nibble per byte.
++    cmlt(ARMEmitter::SubRegSize::i8Bit, VTMP1.Q(), MaskReg.Q());
++    shrn(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D(), 4);
++    fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP1.D());
++
++    ARMEmitter::ForwardLabel Done {};
++    ARMEmitter::ForwardLabel Partial {};
++    (void)cbz(MaskSize, TMP1, &Done);
++    mvn(MaskSize, TMP2, TMP1);
++    (void)cbnz(MaskSize, TMP2, &Partial);
++    if (OpSize == IR::OpSize::i128Bit) {
++      str(RegData.Q(), MemReg, 0);
++    } else {
++      str(RegData.D(), MemReg, 0);
++    }
++    (void)b(&Done);
++
++    // Each byte is stored alone, the unselected ones elsewhere: another thread
++    // can be writing next to a selected byte. No branches, as masks are hard to
++    // predict, and NZCV stays as it is.
++    (void)Bind(&Partial);
++    add(ARMEmitter::Size::i64Bit, TMP3, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.MaskedStoreSink));
++    sub(ARMEmitter::Size::i64Bit, TMP4, MemReg, TMP3);
++    const uint32_t Bytes = IR::OpSizeToSize(OpSize);
++    for (uint32_t i = 0; i < Bytes; ++i) {
++      sbfx(ARMEmitter::Size::i64Bit, TMP2, TMP1, i * 4, 1);
++      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4);
++      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3);
++      st1<ARMEmitter::SubRegSize::i8Bit>(RegData.Q(), i, TMP2);
++      if (i + 1 != Bytes) {
++        add(ARMEmitter::Size::i64Bit, TMP4, TMP4, 1);
++      }
++    }
++    (void)Bind(&Done);
+   } else {
+     const auto PerformMove = [this](IR::OpSize ElementSize, const ARMEmitter::Register Dst, const ARMEmitter::VRegister Vector, int index) {
+       switch (ElementSize) {
+-      case IR::OpSize::i8Bit: umov<ARMEmitter::SubRegSize::i8Bit>(Dst, Vector, index); break;
+       case IR::OpSize::i16Bit: umov<ARMEmitter::SubRegSize::i16Bit>(Dst, Vector, index); break;
+       case IR::OpSize::i32Bit: umov<ARMEmitter::SubRegSize::i32Bit>(Dst, Vector, index); break;
+       case IR::OpSize::i64Bit: umov<ARMEmitter::SubRegSize::i64Bit>(Dst, Vector, index); break;
+@@ -1059,7 +1097,6 @@ DEF_OP(VStoreVectorMasked) {
+       (void)tbz(WorkingReg, ElementSizeInBits - 1, &Skip);
+       // Do the gather load for this element into the destination
+       switch (IROp->ElementSize) {
+-      case IR::OpSize::i8Bit: st1<ARMEmitter::SubRegSize::i8Bit>(RegData.Q(), i, TempMemReg); break;
+       case IR::OpSize::i16Bit: st1<ARMEmitter::SubRegSize::i16Bit>(RegData.Q(), i, TempMemReg); break;
+       case IR::OpSize::i32Bit: st1<ARMEmitter::SubRegSize::i32Bit>(RegData.Q(), i, TempMemReg); break;
+       case IR::OpSize::i64Bit: st1<ARMEmitter::SubRegSize::i64Bit>(RegData.Q(), i, TempMemReg); break;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
+index f978115..1ade448 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
+@@ -1640,10 +1640,8 @@ void OpDispatchBuilder::AVX128_MASKMOV(OpcodeArgs) {
+   const auto Size = OpSizeFromSrc(Op);
+   const auto Is128Bit = Size == OpSize::i128Bit;
+ 
+-  auto MaskSrc = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+-
+   // Mask only cares about the top bit of each byte
+-  MaskSrc.Low = _VCMPLTZ(Size, OpSize::i8Bit, MaskSrc.Low);
++  auto MaskSrc = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+ 
+   // Vector that will overwrite byte elements.
+   auto VectorSrc = AVX128_LoadSource_WithOpSize(Op, Op->Dest, Op->Flags, !Is128Bit);
+@@ -1651,11 +1649,8 @@ void OpDispatchBuilder::AVX128_MASKMOV(OpcodeArgs) {
+   // RDI source (DS prefix by default)
+   auto MemDest = MakeSegmentAddress(X86State::REG_RDI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
+ 
+-  Ref XMMReg = _LoadMemFPR(Size, MemDest, OpSize::i8Bit);
+-
+-  // If the Mask element high bit is set then overwrite the element with the source, else keep the memory variant
+-  XMMReg = _VBSL(Size, MaskSrc.Low, VectorSrc.Low, XMMReg);
+-  _StoreMemFPR(Size, MemDest, XMMReg, OpSize::i8Bit);
++  // Only the selected bytes may be written: another thread can own the others.
++  _VStoreVectorMasked(Size, OpSize::i8Bit, MaskSrc.Low, VectorSrc.Low, MemDest, Invalid(), MemOffsetType::SXTX, 1);
+ }
+ 
+ void OpDispatchBuilder::AVX128_VectorVariableBlend(OpcodeArgs, IR::OpSize ElementSize) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+index 212e3d0..11bb92a 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -2800,9 +2800,12 @@ void OpDispatchBuilder::XMM_To_MMX_Vector_CVT_Float_To_Int(OpcodeArgs, IR::OpSiz
+ void OpDispatchBuilder::MASKMOVOp(OpcodeArgs) {
+   const auto Size = OpSizeFromSrc(Op);
+ 
+-  Ref MaskSrc = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+   // Mask only cares about the top bit of each byte
+-  MaskSrc = _VCMPLTZ(Size, OpSize::i8Bit, MaskSrc);
++  Ref MaskSrc = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
++  if (Size == OpSize::i64Bit) {
++    // The register is wider than the store.
++    MaskSrc = _VMov(Size, MaskSrc);
++  }
+ 
+   // Vector that will overwrite byte elements.
+   Ref VectorSrc = LoadSourceFPR(Op, Op->Dest, Op->Flags);
+@@ -2810,11 +2813,8 @@ void OpDispatchBuilder::MASKMOVOp(OpcodeArgs) {
+   // RDI source (DS prefix by default)
+   auto MemDest = MakeSegmentAddress(X86State::REG_RDI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
+ 
+-  Ref XMMReg = _LoadMemFPR(Size, MemDest, OpSize::i8Bit);
+-
+-  // If the Mask element high bit is set then overwrite the element with the source, else keep the memory variant
+-  XMMReg = _VBSL(Size, MaskSrc, VectorSrc, XMMReg);
+-  _StoreMemFPR(Size, MemDest, XMMReg, OpSize::i8Bit);
++  // Only the selected bytes may be written: another thread can own the others.
++  _VStoreVectorMasked(Size, OpSize::i8Bit, MaskSrc, VectorSrc, MemDest, Invalid(), MemOffsetType::SXTX, 1);
+ }
+ 
+ void OpDispatchBuilder::VMASKMOVOpImpl(OpcodeArgs, IR::OpSize ElementSize, IR::OpSize DataSize, bool IsStore,
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 8064994..0426184 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -222,7 +222,9 @@ struct alignas(64) CPUState {
+ 
+   // Nonzero only while FPCR.AH is set, see HostFeatures::LazyAH.
+   uint8_t AHReady {};
+-  uint8_t _pad2[4];
++  // Takes the bytes a masked store must not write. Never read.
++  uint8_t MaskedStoreSink {};
++  uint8_t _pad2[3];
+   uint64_t FIP {};
+ 
+   // Debug registers 0-3 are addresses.

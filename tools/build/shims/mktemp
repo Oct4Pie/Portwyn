@@ -1,0 +1,6 @@
+#!/bin/sh
+# mktemp for the builders: notes each path, so the next build can remove what a killed one left.
+path=$(/usr/bin/mktemp "$@") || exit
+case $path in /*) full=$path ;; *) full=$PWD/$path ;; esac
+test -z "${PORTWYN_BUILD_JOURNAL:-}" || printf 'temporary\t%s\n' "$full" >> "$PORTWYN_BUILD_JOURNAL"
+printf '%s\n' "$path"

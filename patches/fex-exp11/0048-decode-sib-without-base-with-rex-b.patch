@@ -1,0 +1,20 @@
+Subject: Decode a SIB address without a base when REX.B is set
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0047
+Upstream: https://github.com/FEX-Emu/FEX/issues/6172 (open, no fix)
+
+Base 101 with mod 00 means no base, with or without REX.B. FEX added R13.
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index ddf28cd..933f5dd 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -343,7 +343,7 @@ void Decoder::DecodeModRM_64(X86Tables::DecodedOperand* Operand, X86Tables::ModR
+       const uint8_t BaseREX = (DecodeInst->Flags & DecodeFlags::FLAG_REX_XGPR_B) != 0 ? 1 : 0;
+ 
+       Operand->Data.SIB.Index = MapModRMToReg(IndexREX, SIB.index, false, false, IsIndexVector, false, InvalidSIBIndex);
+-      Operand->Data.SIB.Base = MapModRMToReg(BaseREX, SIB.base, false, false, false, false, ModRM.mod == 0 ? 0b101 : 16);
++      Operand->Data.SIB.Base = MapModRMToReg(BaseREX, SIB.base, false, false, false, false, ModRM.mod == 0 ? (BaseREX << 3) | 0b101 : 16);
+     }
+ 
+     LOGMAN_THROW_A_FMT(Displacement <= 4, "Number of bytes should be <= 4 for literal src");

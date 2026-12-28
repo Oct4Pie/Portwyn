@@ -1,0 +1,98 @@
+winedmo: streams found while reading, and MP4 boxes with 64-bit sizes.
+Base: ValveSoftware/wine 4c5e47d409a8 after 0025.
+Upstream: WineHQ master reads past the stream array in the same way; no merge
+request found. The MP4 box code is Valve's.
+
+- FFmpeg can add streams while it reads MPEG program and transport streams.
+  Keep the count from the open and drop packets of later streams.
+- A 64-bit box size is big-endian and covers its 16-byte header. A box with a
+  wrong size ends the search for stream names.
+
+diff --git a/dlls/winedmo/unix_demuxer.c b/dlls/winedmo/unix_demuxer.c
+index 454d2fa..1e0cd75 100644
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -45,6 +45,7 @@ struct demuxer
+     AVFormatContext *ctx;
+     struct stream_context *stream_context;
+     struct stream *streams;
++    UINT stream_count; /* FFmpeg can add streams while it reads */
+ 
+     AVPacket *last_packet; /* last read packet */
+     struct stream *last_stream; /* last read packet stream */
+@@ -170,7 +171,13 @@ static int next_mov_atom( struct stream_context *context, UINT32 *type, UINT64 *
+ 
+     if ((ret = unix_read_callback( context, (uint8_t *)&atom, sizeof(atom) )) < 0) return ret;
+     if (!(*size = RtlUlongByteSwap( atom.size )) || (*size > 1 && *size < sizeof(atom))) return -1;
+-    if (*size == 1 && (ret = unix_read_callback( context, (uint8_t *)size, sizeof(*size) )) < 0) return ret;
++    if (*size == 1)
++    {
++        if ((ret = unix_read_callback( context, (uint8_t *)size, sizeof(*size) )) < 0) return ret;
++        *size = RtlUlonglongByteSwap( *size );
++        if (*size < sizeof(atom) + sizeof(*size) || *size > context->length) return -1;
++        *size -= sizeof(*size);
++    }
+     *size -= sizeof(atom);
+     *type = atom.type;
+     return 0;
+@@ -279,10 +286,11 @@ NTSTATUS demuxer_create( void *arg )
+         params->duration = get_context_duration( demuxer->ctx );
+     }
+     if (!(demuxer->streams = calloc( demuxer->ctx->nb_streams, sizeof(*demuxer->streams) ))) goto failed;
++    demuxer->stream_count = demuxer->ctx->nb_streams;
+     if (demuxer_create_streams( demuxer )) goto failed;
+ 
+     params->demuxer.handle = (UINT_PTR)demuxer;
+-    params->stream_count = demuxer->ctx->nb_streams;
++    params->stream_count = demuxer->stream_count;
+     if (strstr( format->name, "mp4" )) strcpy( params->mime_type, "video/mp4" );
+     else if (strstr( format->name, "avi" )) strcpy( params->mime_type, "video/avi" );
+     else if (strstr( format->name, "mpeg" )) strcpy( params->mime_type, "video/mpeg" );
+@@ -309,7 +317,7 @@ NTSTATUS demuxer_create( void *arg )
+     return STATUS_SUCCESS;
+ 
+ failed:
+-    for (i = 0; demuxer->streams && i < demuxer->ctx->nb_streams; i++)
++    for (i = 0; i < demuxer->stream_count; i++)
+         av_bsf_free( &demuxer->streams[i].filter );
+     free( demuxer->streams );
+     if (demuxer->ctx)
+@@ -331,7 +339,7 @@ NTSTATUS demuxer_destroy( void *arg )
+ 
+     TRACE( "demuxer %p\n", demuxer );
+ 
+-    for (i = 0; i < demuxer->ctx->nb_streams; i++)
++    for (i = 0; i < demuxer->stream_count; i++)
+         av_bsf_free( &demuxer->streams[i].filter );
+     free( demuxer->streams );
+     av_packet_free( &demuxer->last_packet );
+@@ -366,6 +374,11 @@ static NTSTATUS demuxer_filter_packet( struct demuxer *demuxer, AVPacket **packe
+ 
+         if (!ret && !(ret = av_read_frame( demuxer->ctx, *packet )))
+         {
++            if ((*packet)->stream_index >= demuxer->stream_count)
++            {
++                av_packet_free( packet );
++                continue;
++            }
+             stream = demuxer->streams + (*packet)->stream_index;
+             ret = av_bsf_send_packet( stream->filter, (*packet) );
+             if (ret < 0) WARN( "Failed to send packet to filter, error %s.\n", debugstr_averr( ret ) );
+@@ -375,7 +388,7 @@ static NTSTATUS demuxer_filter_packet( struct demuxer *demuxer, AVPacket **packe
+ 
+         if (ret == AVERROR_EOF)
+         {
+-            for (i = 0; ret == AVERROR_EOF && i < demuxer->ctx->nb_streams; i++)
++            for (i = 0; ret == AVERROR_EOF && i < demuxer->stream_count; i++)
+             {
+                 if (demuxer->streams[i].eos) continue;
+                 stream = demuxer->streams + i;
+@@ -444,7 +457,7 @@ NTSTATUS demuxer_seek( void *arg )
+         return STATUS_UNSUCCESSFUL;
+     }
+ 
+-    for (i = 0; i < demuxer->ctx->nb_streams; i++)
++    for (i = 0; i < demuxer->stream_count; i++)
+     {
+         av_bsf_flush( demuxer->streams[i].filter );
+         demuxer->streams[i].eos = FALSE;

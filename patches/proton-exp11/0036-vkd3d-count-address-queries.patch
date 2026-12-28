@@ -1,0 +1,84 @@
+Subject: [PATCH] vkd3d: count GPU address and heap queries between presents
+
+Base: 30b0eb9bc12dc9f40e1a33a2be8c87cf0846447b
+Isolated single-swapchain diagnostic. Count first queries per resource
+and all calls on the device. Worker queries racing Present may land on
+either side of the marker. Do not time this build or ship its counters.
+
+The getter still returns the stored address.
+https://github.com/HansKristian-Work/vkd3d-proton/blob/f5210c14b390d2d8000f5d234a3e4d97b3e6d415/libs/vkd3d/resource.c
+https://github.com/HansKristian-Work/vkd3d-proton/issues/1022
+https://github.com/HansKristian-Work/vkd3d-proton/issues/2580
+https://github.com/HansKristian-Work/vkd3d-proton/pull/1914
+
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -1181,6 +1181,7 @@
+     d3d12_resource_iface ID3D12Resource_iface;
+     LONG refcount;
+     LONG internal_refcount;
++    uint32_t probe_epoch;
+ 
+     D3D12_RESOURCE_DESC1 desc;
+     D3D12_HEAP_PROPERTIES heap_properties;
+@@ -5877,6 +5878,7 @@
+ struct d3d12_device
+ {
+     d3d12_device_iface ID3D12Device_iface;
++    uint32_t probe_epoch, probe_queries, probe_unique, probe_cpu_heap, probe_gpu_heap;
+     d3d12_device_vkd3d_ext_iface ID3D12DeviceExt_iface;
+     d3d12_dxvk_interop_device_iface ID3D12DXVKInteropDevice_iface;
+     d3d_low_latency_device_iface ID3DLowLatencyDevice_iface;
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -2680,6 +2680,13 @@
+ 
+     TRACE("iface %p, va #%"PRIx64"\n", iface, resource->res.va);
+ 
++    vkd3d_atomic_uint32_increment(&resource->device->probe_queries, vkd3d_memory_order_relaxed);
++    {
++        uint32_t epoch = 1 + vkd3d_atomic_uint32_load_explicit(&resource->device->probe_epoch,
++                vkd3d_memory_order_relaxed);
++        if (vkd3d_atomic_uint32_exchange_explicit(&resource->probe_epoch, epoch, vkd3d_memory_order_relaxed) != epoch)
++            vkd3d_atomic_uint32_increment(&resource->device->probe_unique, vkd3d_memory_order_relaxed);
++    }
+     return resource->res.va;
+ }
+ 
+@@ -9226,6 +9233,7 @@
+ 
+     TRACE("iface %p, descriptor %p.\n", iface, descriptor);
+ 
++    vkd3d_atomic_uint32_increment(&heap->device->probe_cpu_heap, vkd3d_memory_order_relaxed);
+     *descriptor = heap->cpu_va;
+ 
+     return descriptor;
+@@ -9238,6 +9246,7 @@
+ 
+     TRACE("iface %p, descriptor %p.\n", iface, descriptor);
+ 
++    vkd3d_atomic_uint32_increment(&heap->device->probe_gpu_heap, vkd3d_memory_order_relaxed);
+     descriptor->ptr = heap->gpu_va;
+ 
+     return descriptor;
+diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -1138,6 +1138,15 @@
+ 
+     /* The present iteration on present thread has a similar counter and it will pick up the request from the ring. */
+     chain->user.present_count += 1;
++    {
++        struct d3d12_device *device = chain->queue->device;
++        uint32_t epoch = vkd3d_atomic_uint32_increment(&device->probe_epoch, vkd3d_memory_order_relaxed);
++        INFO("PORTWYN_ADDRESS epoch=%u queries=%u unique=%u cpu_heap=%u gpu_heap=%u.\n",
++                epoch, vkd3d_atomic_uint32_exchange_explicit(&device->probe_queries, 0, vkd3d_memory_order_relaxed),
++                vkd3d_atomic_uint32_exchange_explicit(&device->probe_unique, 0, vkd3d_memory_order_relaxed),
++                vkd3d_atomic_uint32_exchange_explicit(&device->probe_cpu_heap, 0, vkd3d_memory_order_relaxed),
++                vkd3d_atomic_uint32_exchange_explicit(&device->probe_gpu_heap, 0, vkd3d_memory_order_relaxed));
++    }
+     request = &chain->request_ring[chain->user.present_count % ARRAY_SIZE(chain->request_ring)];
+ 
+     request->swap_interval = SyncInterval;

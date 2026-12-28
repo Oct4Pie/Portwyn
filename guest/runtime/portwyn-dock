@@ -1,0 +1,10 @@
+#!/bin/sh
+# Start Portwyn's dock. sfwbar finds its pinned-app entries through
+# XDG_DATA_DIRS; GTK_THEME gives its menus and popups the dark theme. Both are
+# inherited by apps the dock launches, so every launch command strips
+# GTK_THEME (env -u) and the pin entries are NoDisplay.
+set -eu
+dock=/opt/portwyn/sfwbar
+export XDG_DATA_DIRS="$dock/portwyn:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export GTK_THEME=Yaru-blue-dark
+exec "$dock/bin/sfwbar" -f "$dock/portwyn/portwyn-dock.config" "$@"

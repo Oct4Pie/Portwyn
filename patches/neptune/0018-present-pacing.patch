@@ -1,0 +1,216 @@
+Subject: neptune: honour SyncInterval and Portwyn's frame rate limit
+
+Base: osy/virtio-win-mesa 9af316b3d8690c6f8a3026e4e88bd8035362d0b1 after 0017.
+Upstream: osy/virtio-win-mesa main does not wait for SyncInterval either.
+
+Presents go out with ASYNC, so nothing held a game to the display. Return from
+Present at the next display period, or at the next 2 to 4 for a higher
+SyncInterval. PORTWYN_DXMT_FRAME_RATE is the limit in Hz; the lower rate wins.
+The finished frame is never held back.
+
+diff --git a/src/virtio/neptune/npt_env.c b/src/virtio/neptune/npt_env.c
+index d86e13c..e2aef8f 100644
+--- a/src/virtio/neptune/npt_env.c
++++ b/src/virtio/neptune/npt_env.c
+@@ -59,6 +59,10 @@ npt_env_init_impl(void)
+    npt_env.stutter_threshold_ms =
+       parse_clamped_u32("NPT_STUTTER_MS", 50u, 1u, 10000u);
+ 
++   /* Portwyn's frame rate limit in Hz; 0 is unlimited. */
++   npt_env.frame_rate =
++      parse_clamped_u32("PORTWYN_DXMT_FRAME_RATE", 0u, 0u, 1000u);
++
+    /* Trace thresholds; 0 (the default) disables the instrument. */
+    npt_env.present_gate_trace_ms =
+       parse_clamped_u32("NPT_PRESENT_GATE_TRACE", 0u, 0u, 60000u);
+diff --git a/src/virtio/neptune/npt_env.h b/src/virtio/neptune/npt_env.h
+index e43dbac..8c09f2e 100644
+--- a/src/virtio/neptune/npt_env.h
++++ b/src/virtio/neptune/npt_env.h
+@@ -87,6 +87,8 @@ struct npt_env {
+     * (waiting for a pool thread -- head-of-line pressure) and wait_us
+     * (the fence itself).  0 = off. */
+    uint32_t event_waiter_trace_ms; /* NPT_EVENT_WAITER_TRACE */
++   /* Frame rate limit for the guest swapchain in Hz; 0 = unlimited. */
++   uint32_t frame_rate;            /* PORTWYN_DXMT_FRAME_RATE */
+ };
+ 
+ extern struct npt_env npt_env;
+diff --git a/src/virtio/neptune/npt_swapchain.c b/src/virtio/neptune/npt_swapchain.c
+index bae6b03..dbfe300 100644
+--- a/src/virtio/neptune/npt_swapchain.c
++++ b/src/virtio/neptune/npt_swapchain.c
+@@ -23,6 +23,8 @@
+  *                   backbuffer is resolved first and copied from its
+  *                   resolve target; a format the pool cannot hold is
+  *                   drawn into it by a pre-recorded command list.
++ *                   The WSI presents at once; SyncInterval and the frame
++ *                   rate limit delay the return instead.
+  *                   Pool reuse is gated on X IDLE_NOTIFY release
+  *                   counts drained by a per-swapchain thread.
+  */
+@@ -392,10 +394,12 @@ gsc_present_common(void *self, UINT SyncInterval, UINT Flags)
+       gsc_ensure_wsi(s);
+    if (c->wsi_failed) {
+       c->present_count++;
++      const uint64_t deadline = npt_gsc_pace(c, SyncInterval);
+       mtx_unlock(&c->present_mutex);
+       /* No worker will complete this frame; release the latency object
+        * synchronously so a waiting app is not stalled. */
+       npt_gsc_frame_latency_release(c);
++      npt_gsc_sleep_until(deadline);
+       return NPT_S_OK;
+    }
+ 
+@@ -487,7 +491,9 @@ gsc_present_common(void *self, UINT SyncInterval, UINT Flags)
+       npt_profile_log_present_timing((unsigned)SyncInterval, t0, t1, t2, t3);
+    }
+    const bool occluded = c->occluded_streak >= NPT_SC_OCCLUDED_STREAK;
++   const uint64_t deadline = npt_gsc_pace(c, SyncInterval);
+    mtx_unlock(&c->present_mutex);
++   npt_gsc_sleep_until(deadline);
+    return occluded ? NPT_DXGI_STATUS_OCCLUDED : NPT_S_OK;
+ }
+ 
+diff --git a/src/virtio/neptune/npt_swapchain_common.c b/src/virtio/neptune/npt_swapchain_common.c
+index bb7d603..3e89e82 100644
+--- a/src/virtio/neptune/npt_swapchain_common.c
++++ b/src/virtio/neptune/npt_swapchain_common.c
+@@ -11,7 +11,9 @@
+ #if defined(__WINE__)
+ 
+ #include "npt_device.h"
++#include "npt_env.h"
+ #include "npt_event.h"
++#include "npt_profile.h"
+ #include "npt_renderer.h"
+ #include "npt_renderer_wine_common.h"
+ #include "npt_shared_texture.h"
+@@ -328,6 +330,91 @@ npt_gsc_backpressure_flush(struct npt_guest_swapchain_common *c)
+    c->latency_count = 0;
+ }
+ 
++/* ------------------------------------------------------------------ */
++/* pacing                                                              */
++/* ------------------------------------------------------------------ */
++
++/* The mode can change under a live swapchain; look again now and then. */
++#define NPT_SC_DISPLAY_PERIOD_MAX_AGE_NS 2000000000ull
++
++static uint64_t
++npt_gsc_display_period_ns(struct npt_guest_swapchain_common *c, uint64_t now)
++{
++   if (c->display_period_ns &&
++       now - c->display_period_time_ns < NPT_SC_DISPLAY_PERIOD_MAX_AGE_NS)
++      return c->display_period_ns;
++
++   DWORD hz = 0;
++   MONITORINFOEXW mi;
++   memset(&mi, 0, sizeof(mi));
++   mi.cbSize = sizeof(mi);
++   DEVMODEW mode;
++   memset(&mode, 0, sizeof(mode));
++   mode.dmSize = sizeof(mode);
++   if (GetMonitorInfoW(MonitorFromWindow(c->hwnd, MONITOR_DEFAULTTOPRIMARY),
++                       (MONITORINFO *)&mi) &&
++       EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode))
++      hz = mode.dmDisplayFrequency;
++   /* 0 and 1 mean the hardware's default. */
++   c->display_period_ns = 1000000000ull / (hz > 1 ? hz : 60);
++   c->display_period_time_ns = now;
++   return c->display_period_ns;
++}
++
++uint64_t
++npt_gsc_pace(struct npt_guest_swapchain_common *c, UINT sync_interval)
++{
++   const uint64_t now = npt_profile_now_ns();
++   uint64_t period = 0;
++   if (sync_interval)
++      period = (sync_interval < 4 ? sync_interval : 4) *
++               npt_gsc_display_period_ns(c, now);
++   if (npt_env.frame_rate) {
++      /* 0.05% slower than asked, like Portwyn's other limiters: at exactly
++       * the display's rate frames queue up behind each other. */
++      const uint64_t limit = 1000500000ull / npt_env.frame_rate;
++      if (limit > period)
++         period = limit;
++   }
++   if (!period) {
++      c->next_present_ns = 0;
++      return 0;
++   }
++   /* An absolute cadence, as in Portwyn's frame limiter layer: a late
++    * frame's delay is made up, but one period at most. */
++   uint64_t deadline = c->next_present_ns;
++   if (!deadline || deadline > now + period)
++      deadline = now;
++   else if (now > deadline + period)
++      deadline = now - period;
++   c->next_present_ns = deadline + period;
++   return deadline;
++}
++
++/* Sleep() and waitable timers end on a millisecond in Wine;
++ * NtDelayExecution doesn't. */
++void
++npt_gsc_sleep_until(uint64_t deadline_ns)
++{
++   typedef LONG (NTAPI *pfn_delay)(BOOLEAN alertable,
++                                   const LARGE_INTEGER *interval);
++   if (!deadline_ns)
++      return;
++   const uint64_t now = npt_profile_now_ns();
++   if (deadline_ns <= now)
++      return;
++   const uint64_t wait_ns = deadline_ns - now;
++   pfn_delay delay = (pfn_delay)(void *)GetProcAddress(
++      GetModuleHandleA("ntdll.dll"), "NtDelayExecution");
++   if (delay) {
++      LARGE_INTEGER interval; /* relative, 100 ns units */
++      interval.QuadPart = -(LONGLONG)((wait_ns + 99) / 100);
++      delay(FALSE, &interval);
++   } else {
++      Sleep((DWORD)((wait_ns + 999999) / 1000000));
++   }
++}
++
+ /* ------------------------------------------------------------------ */
+ /* present pool + WSI                                                  */
+ /* ------------------------------------------------------------------ */
+diff --git a/src/virtio/neptune/npt_swapchain_common.h b/src/virtio/neptune/npt_swapchain_common.h
+index bf0caf2..b0c36e9 100644
+--- a/src/virtio/neptune/npt_swapchain_common.h
++++ b/src/virtio/neptune/npt_swapchain_common.h
+@@ -100,6 +100,11 @@ struct npt_guest_swapchain_common {
+     * throttles instead of spinning. */
+    uint32_t occluded_streak;
+ 
++   /* Present pacing; see npt_gsc_pace. */
++   uint64_t next_present_ns;
++   uint64_t display_period_ns;
++   uint64_t display_period_time_ns;
++
+    /* Single lock over Present/Resize/GetBuffer. */
+    mtx_t present_mutex;
+ 
+@@ -139,6 +144,19 @@ npt_gsc_output_vtbl(IDXGIOutput *o)
+    return (const void *)((struct npt_com_base *)o)->lpVtbl;
+ }
+ 
++/* ------------------------------------------------------------------ */
++/* pacing                                                              */
++/* ------------------------------------------------------------------ */
++
++/* Reserve this Present's place in the cadence that SyncInterval and the
++ * frame rate limit ask for, and return when the caller may go on.  Called
++ * with present_mutex held; sleep with npt_gsc_sleep_until after it. */
++uint64_t
++npt_gsc_pace(struct npt_guest_swapchain_common *c, UINT sync_interval);
++
++void
++npt_gsc_sleep_until(uint64_t deadline_ns);
++
+ /* ------------------------------------------------------------------ */
+ /* lifecycle                                                           */
+ /* ------------------------------------------------------------------ */

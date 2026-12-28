@@ -1,0 +1,247 @@
+Subject: kk: clamp unaligned indirect list draws inside the render pass
+
+Metal doesn't bound index reads when the index buffer's address or range isn't
+a multiple of 4 (KK_WORKAROUND_13). Whether an indirect draw reads too far isn't
+known while recording, so each one was unrolled in a compute dispatch, which
+ends the render pass.
+
+Line and triangle lists now run a vertex draw without rasterization in the pass.
+It clamps each draw to the whole primitives inside the index buffer and puts a
+primitive that crosses the end into a tail draw, with zeros for the missing
+indices. The tail has its own primitive ID and follows all instances, so the
+first draw that reads too far sends the device back to the unroll.
+
+8-bit indices, list restart, last-vertex provoking, emulated stages, multiview
+and pipeline statistics still unroll. PORTWYN_KK_INDEX_CLAMP=0 turns this off, and
+PORTWYN_KK_INDEX_CLAMP_APPS sets it per game.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0303.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -3705,6 +3705,130 @@ kk_unroll_vertex_cpu(uint32_t *out, uint32_t mode, uint32_t prims, bool first)
+    }
+ }
+ 
++static void
++kk_init_index_clamp(const void *data)
++{
++   struct kk_device *dev = (struct kk_device *)data;
++   const char *source =
++      "#include <metal_stdlib>\nusing namespace metal;\n"
++      "struct Draw { uint count, instances, first; int base; uint instance; };\n"
++      "struct Args { device Draw *draw; device Draw *tail; device uint *tail_idx; "
++      "const device uint *in; const device uchar *index; device atomic_uint *over; "
++      "uint stride; uint range_el; uint el; uint per; };\n"
++      "vertex void clamp_indices(constant Args &p [[buffer(0)]], "
++      "uint i [[vertex_id]]) {\n"
++      " const device uint *in = p.in + ulong(i) * p.stride;\n"
++      " Draw d = {in[0], in[1], in[2], int(in[3]), in[4]};\n"
++      " Draw t = {0, 0, 0, d.base, d.instance};\n"
++      " uint avail = d.first < p.range_el ? p.range_el - d.first : 0;\n"
++      " if (d.count > avail) {\n"
++      "  uint left = avail % p.per;\n"
++      "  uint whole = avail - left;\n"
++      "  if (left && d.count - whole >= p.per) {\n"
++      "   for (uint v = 0; v < p.per; ++v) {\n"
++      "    ulong at = ulong(d.first) + whole + v;\n"
++      "    p.tail_idx[i * 3 + v] = v >= left ? 0 : p.el == 2 ? "
++      "uint(((const device ushort *)p.index)[at]) : "
++      "((const device uint *)p.index)[at];\n"
++      "   }\n"
++      "   t.count = p.per; t.instances = d.instances; t.first = i * 3;\n"
++      "  }\n"
++      "  d.count = whole;\n"
++      "  atomic_store_explicit(p.over, 1, memory_order_relaxed);\n"
++      " }\n"
++      " p.draw[i] = d;\n"
++      " p.tail[i] = t;\n"
++      "}\n";
++   if (kk_alloc_bo(dev, &dev->vk.base, 16, 16, &dev->index_overread) != VK_SUCCESS)
++      return;
++   memset(dev->index_overread->cpu, 0, 16);
++   mtl_library *lib = mtl_new_library(
++      dev->mtl_compiler_handle, source, kk_device_physical(dev)->info.msl_version,
++      MTL_MATH_MODE_SAFE, MTL_MATH_FLOATING_POINT_FUNCTIONS_PRECISE);
++   if (!lib)
++      return;
++   mtl_function_descriptor *fn =
++      mtl_new_library_function_descriptor(lib, "clamp_indices");
++   mtl_render_pipeline_descriptor *desc = mtl_new_render_pipeline_descriptor();
++   mtl_render_pipeline_descriptor_set_vertex_shader(desc, fn);
++   mtl_render_pipeline_descriptor_set_rasterization_enabled(desc, false);
++   dev->index_clamp_pipeline =
++      mtl_new_render_pipeline(dev->mtl_compiler_handle, desc);
++   mtl_release(desc);
++   mtl_release(fn);
++   mtl_release(lib);
++}
++
++/* KK_WORKAROUND_13 for indirect list draws without ending the render pass: a
++ * raster-disabled vertex draw clamps each draw to the whole primitives inside
++ * the index buffer. The primitive that straddles its end goes to a tail draw
++ * with zeros for the missing indices; the ones past it are degenerate.
++ *
++ * The tail restarts the primitive ID and follows every instance of the clamped
++ * draw, so once a draw has read past its index buffer the device goes back to
++ * kk_unroll_geometry(). */
++static bool
++kk_clamp_indices_vertex(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
++                        struct kk_draw_command *tail)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   if (!dev->index_clamp ||
++       !data->indirect || !data->indexed || data->predicate_count ||
++       (data->prim != MESA_PRIM_LINES && data->prim != MESA_PRIM_TRIANGLES) ||
++       data->index_buffer_el_size_B == 1 || (data->indirect_command.stride & 3))
++      return false;
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   if (cmd->state.shaders[MESA_SHADER_TESS_EVAL] || kk_effective_gs_info(cmd) ||
++       (vs && vs->info.vs.polygon_point) || cmd->state.gfx.pipeline_statistics ||
++       cmd->state.gfx.render.view_mask || !requires_unroll_robustness(cmd, data) ||
++       requires_unroll_restart(cmd, data) || requires_unroll_flatshade(cmd, data))
++      return false;
++
++   util_call_once_data(&dev->index_clamp_once, kk_init_index_clamp, dev);
++   if (!dev->index_clamp_pipeline ||
++       p_atomic_read((uint32_t *)dev->index_overread->cpu))
++      return false;
++
++   const uint32_t stride = sizeof(VkDrawIndexedIndirectCommand);
++   const uint32_t n = data->draw_count;
++   struct kk_ptr draws = kk_pool_alloc(cmd, (size_t)stride * n, 4);
++   struct kk_ptr tails = kk_pool_alloc(cmd, (size_t)stride * n, 4);
++   struct kk_ptr indices = kk_pool_alloc(cmd, (size_t)12 * n, 4);
++   struct {
++      uint64_t draw, tail, tail_idx, in, index, over;
++      uint32_t stride, range_el, el, per;
++   } args = {
++      draws.gpu, tails.gpu, indices.gpu, data->indirect_command.addr,
++      data->index_buffer.addr, dev->index_overread->gpu,
++      data->indirect_command.stride / 4,
++      data->index_buffer.range / data->index_buffer_el_size_B,
++      data->index_buffer_el_size_B, data->prim == MESA_PRIM_LINES ? 2 : 3,
++   };
++   struct kk_ptr params = kk_pool_upload(cmd, &args, sizeof(args), 8);
++   if (!draws.gpu || !tails.gpu || !indices.gpu || !params.gpu)
++      return false;
++
++   mtl_render_encoder *enc = cs_get_render(cmd);
++   kk_cmd_set_address(cmd, params.gpu, 0);
++   mtl_render_set_pipeline_state(enc, dev->index_clamp_pipeline);
++   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX | MTL_STAGE_OBJECTS |
++                                    MTL_STAGE_MESH, MTL_STAGE_VERTEX);
++   mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0, n, 1, 0);
++   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX, MTL_STAGE_VERTEX);
++   kk_cmd_set_address(cmd, cmd->state.root_addr, 0);
++   kk_cmd_buffer_dirty_all_gfx(cmd);
++   kk_flush_gfx_state(cmd);
++
++   data->indirect_command.addr = draws.gpu;
++   data->indirect_command.stride = stride;
++   *tail = *data;
++   tail->indirect_command.addr = tails.gpu;
++   tail->index_buffer = (struct kk_addr_range){indices.gpu, (uint64_t)12 * n};
++   tail->index_buffer_el_size_B = 4;
++   kk_es_add(KK_ES_INDEX_CLAMP);
++   return true;
++}
++
+ /* Returns true if the draw was rewritten to a direct uint32 list draw. */
+ static bool
+ kk_unroll_vertex(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+@@ -4152,9 +4276,14 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       return;
+ 
+    /* Unroll geometry. Skip draw if we fail. */
+-   if (requires_unroll(cmd, data, true) && !kk_unroll_vertex(cmd, data) &&
+-       !kk_unroll_geometry(cmd, data))
+-      return;
++   struct kk_draw_command tail;
++   bool has_tail = false;
++   if (requires_unroll(cmd, data, true)) {
++      has_tail = kk_clamp_indices_vertex(cmd, data, &tail);
++      if (!has_tail && !kk_unroll_vertex(cmd, data) &&
++          !kk_unroll_geometry(cmd, data))
++         return;
++   }
+ 
+    if (!geom && mesa_prim_has_adjacency(data->prim) &&
+        !kk_unroll_adjacency(cmd, data))
+@@ -4244,6 +4373,13 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+                draw_data.index.el_size_B, i);
+          }
+          kk_dispatch_draw(cmd, draw_data);
++         if (has_tail) {
++            struct kk_draw_data tail_data = build_draw_data(cmd, &tail, i);
++            if (vs && vs->uses_msc)
++               kk_msc_bind_draw(cmd, vs, tail_data.grid.addr, true,
++                                tail_data.index.el_size_B, i);
++            kk_dispatch_draw(cmd, tail_data);
++         }
+       }
+    }
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -428,6 +428,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    dev->vk.command_dispatch_table = &dev->vk.dispatch_table;
+    dev->vk.get_timestamp = kk_get_timestamp;
+    dev->count_vertex = kk_app_setting(dev, "PORTWYN_KK_INDIRECT_COUNT_VERTEX");
++   dev->index_clamp = kk_app_setting(dev, "PORTWYN_KK_INDEX_CLAMP");
+    dev->unroll_vertex = kk_app_setting(dev, "PORTWYN_KK_UNROLL_VERTEX");
+ 
+    /* Create a new Metal pipeline compiler for the device */
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -117,9 +117,14 @@ struct kk_device {
+    bool heap_ready;
+    /* Launch settings with per-game values (kk_app_setting) */
+    bool count_vertex;
++   bool index_clamp;
+    bool unroll_vertex;
+    util_once_flag count_vertex_once;
+    mtl_render_pipeline_state *count_vertex_pipeline;
++   util_once_flag index_clamp_once;
++   mtl_render_pipeline_state *index_clamp_pipeline;
++   /* Set by the GPU once a clamped draw read past its index buffer. */
++   struct kk_bo *index_overread;
+    util_once_flag unroll_vertex_once;
+    mtl_render_pipeline_state *unroll_vertex_pipeline;
+    util_once_flag unroll_restart_once;
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -83,6 +83,9 @@ void
+ kk_device_finish_lib(struct kk_device *dev)
+ {
+    mtl_release(dev->count_vertex_pipeline);
++   mtl_release(dev->index_clamp_pipeline);
++   if (dev->index_overread)
++      kk_destroy_bo(dev, dev->index_overread);
+    mtl_release(dev->unroll_vertex_pipeline);
+    mtl_release(dev->unroll_restart_scan_pipeline);
+    mtl_release(dev->unroll_restart_emit_pipeline);
+diff --git a/src/kosmickrisp/vulkan/kk_encoder_stats.h b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+--- a/src/kosmickrisp/vulkan/kk_encoder_stats.h
++++ b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+@@ -75,6 +75,7 @@ enum kk_es {
+    KK_ES_UNROLL_VERTEX_CPU,
+    KK_ES_UNROLL_VERTEX_REUSE,
+    KK_ES_UNROLL_VERTEX_RESTART,
++   KK_ES_INDEX_CLAMP,
+    KK_ES_SPARSE_ENCODERS,
+    KK_ES_SPARSE_ENCODER_BARRIERS,
+    KK_ES_SPARSE_BINDS,
+@@ -212,7 +213,7 @@ kk_es_maybe_print(void)
+       "unroll_vertex", "unroll_vertex_fallback_off",
+       "unroll_vertex_fallback_indirect", "unroll_vertex_fallback_state",
+       "unroll_vertex_fallback_pipeline", "unroll_vertex_cpu",
+-      "unroll_vertex_reuse", "unroll_vertex_restart",
++      "unroll_vertex_reuse", "unroll_vertex_restart", "index_clamp",
+       "sparse_encoders", "sparse_encoder_barriers", "sparse_binds",
+    };
+    if (!kk_es_enabled())

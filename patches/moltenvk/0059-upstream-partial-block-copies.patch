@@ -1,0 +1,26 @@
+Copy the last partial blocks to uncompressed images (upstream MoltenVK #2934).
+
+A compressed level that isn't a multiple of the block size lost its last row
+and column of blocks.
+
+From: RageMC (2026-12-02)
+Upstream: https://github.com/KhronosGroup/MoltenVK/pull/2934, open at
+c26e0f464a8f1bcc57560b7cce355bda7a3fc626 without a review (2026-12-24),
+unchanged.
+Apache-2.0.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm b/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
+index f3b193f..90e22cd 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
+@@ -190,8 +190,8 @@ void MVKCmdCopyImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+             VkExtent3D dstExtent = vkIC.extent;
+             if (isSrcCompressed && !isDstCompressed) {
+                 VkExtent2D srcBlockExtent = pixFmts->getBlockTexelSize(srcMTLPixFmt);
+-                dstExtent.width /= srcBlockExtent.width;
+-                dstExtent.height /= srcBlockExtent.height;
++                dstExtent.width = (dstExtent.width + srcBlockExtent.width - 1) / srcBlockExtent.width;
++                dstExtent.height = (dstExtent.height + srcBlockExtent.height - 1) / srcBlockExtent.height;
+             } else if (!isSrcCompressed && isDstCompressed) {
+                 VkExtent2D dstBlockExtent = pixFmts->getBlockTexelSize(dstMTLPixFmt);
+                 dstExtent.width *= dstBlockExtent.width;

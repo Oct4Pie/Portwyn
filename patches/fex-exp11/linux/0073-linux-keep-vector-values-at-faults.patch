@@ -1,0 +1,1182 @@
+Subject: Keep YMM, MMX and x87 values at every fault (Linux build)
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0072
+Upstream: see 0073
+
+0073 without the reuse table of 0053, with the Linux signal handling. The disk
+cache format stays, as Linux programs run without that cache.
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 2992c14..fba795c 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -149,19 +149,14 @@ public:
+ 
+   bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) override;
+   bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) override;
+-  void NoteInlineSMC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Page) override;
+-  bool NeedsWriteBack(uint64_t Start, uint64_t End) const;
+   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) override;
+ 
+   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+-  struct GuestPosition {
+-    uint64_t RIP;
+-    // The form of the carry in NZCV.
+-    bool CFInverted;
+-  };
+-  GuestPosition FindGuestPosition(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
++  GuestPosition FindGuestPosition(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
++  void RestoreFaultValues(FEXCore::Core::InternalThreadState* Thread, const GuestPosition& Position, const void* HostFPRs,
++                          uint64_t HostSP) override;
+   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE,
+-                                      uint64_t HostPC) override;
++                                      bool CFInverted) override;
+   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
+ 
+   void ReconstructXMMRegisters(const FEXCore::Core::InternalThreadState* Thread, __uint128_t* XMM_Low, __uint128_t* YMM_High) override;
+@@ -536,8 +531,6 @@ private:
+   bool MonoDetected = false;
+   std::atomic<uint64_t> MonoBackpatcherBlock;
+ 
+-  // Pages whose code stores into them while state is only in host registers. Changed with CodeInvalidationMutex held exclusively.
+-  fextl::set<uint64_t> WriteBackPages;
+ 
+   std::mutex CodeBufferListLock;
+   fextl::vector<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index 0fa3cc1..ba22684 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -95,13 +95,27 @@ namespace CPU {
+       // If this block represents a single guest instruction.
+       bool SingleInst;
+ 
+-      // At some store the context doesn't hold all state, see ContextImpl::NoteInlineSMC.
+-      bool UnsavedAtStore;
+-
+-      uint8_t _Pad[2];
++      uint8_t _Pad[3];
+ 
+       // One bit for each RIP entry, set if the carry in NZCV is inverted.
+       uint32_t OffsetToCarryForms;
++
++      // JITFaultValues entries, and their items after them.
++      uint32_t OffsetToFaultValues;
++      uint32_t NumberOfFaultValues;
++    };
++
++    // What only host registers and spill slots hold, from one RIP entry up to that of the next. See IR::FaultValue.
++    struct JITFaultValues {
++      uint32_t FirstRIPEntry;
++      uint32_t FirstItem : 24;
++      uint32_t NumberOfItems : 8;
++
++      // An item is an IR::FaultValue::GuestIndex and a constant or a place: FPR, PLACE_ZERO, or PLACE_SLOT with the slot in the next item.
++      static constexpr uint32_t GUEST_SHIFT = 10;
++      static constexpr uint16_t PLACE_MASK = 0x3ff;
++      static constexpr uint16_t PLACE_SLOT = 0x3ff;
++      static constexpr uint16_t PLACE_ZERO = 0x3fe;
+     };
+ 
+     /**
+@@ -144,11 +158,11 @@ namespace CPU {
+     [[nodiscard]]
+     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
+ 
+-  protected:
+     // Max spill slot size in bytes. We need at most 32 bytes
+     // to be able to handle a 256-bit vector store to a slot.
+     constexpr static uint32_t MaxSpillSlotSize = 32;
+ 
++  protected:
+     FEXCore::Core::InternalThreadState* ThreadState;
+ 
+     // Acquires a new shared code buffer, setting `CurrentCodeBuffer` and returning a pointer to it.
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 76f72f9..011e077 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -12,6 +12,7 @@ $end_info$
+ #ifdef ZYDIS_DISASSEMBLER
+ #include <Zydis/Zydis.h>
+ #endif
++#include "Common/SoftFloat.h"
+ #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
+ #include "Interface/Core/LookupCache.h"
+ #include "Interface/Core/CPUBackend.h"
+@@ -142,30 +143,12 @@ bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* T
+   return InlineTail && InlineTail->SingleInst;
+ }
+ 
+-void ContextImpl::NoteInlineSMC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Page) {
+-  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+-  if (!Thread || !IsAddressInCodeBuffer(Thread, HostPC) || !IsAddressInCurrentBlock(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE)) {
+-    return;
+-  }
+-  if (GetFrameBlockInfo(Thread->CurrentFrame).InlineTail->UnsavedAtStore) {
+-    WriteBackPages.insert(Page);
+-  }
+-}
+-
+-bool ContextImpl::NeedsWriteBack(uint64_t Start, uint64_t End) const {
+-  if (WriteBackPages.empty()) {
+-    return false;
+-  }
+-  const auto It = WriteBackPages.lower_bound(Start & FEXCore::Utils::FEX_PAGE_MASK);
+-  return It != WriteBackPages.end() && *It < End;
+-}
+-
+ uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) {
+   auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+   return InlineTail ? InlineTail->RIP : 0;
+ }
+ 
+-ContextImpl::GuestPosition ContextImpl::FindGuestPosition(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
++Context::GuestPosition ContextImpl::FindGuestPosition(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+   const auto Frame = Thread->CurrentFrame;
+   const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
+   auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+@@ -185,6 +168,7 @@ ContextImpl::GuestPosition ContextImpl::FindGuestPosition(FEXCore::Core::Interna
+       const auto CarryForms =
+         reinterpret_cast<const uint8_t*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToCarryForms);
+       bool CFInverted = true;
++      std::optional<uint32_t> Entry;
+ 
+       for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
+         auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
+@@ -194,12 +178,13 @@ ContextImpl::GuestPosition ContextImpl::FindGuestPosition(FEXCore::Core::Interna
+           StartingHostPC += Offset.IntegerARMPC;
+           StartingGuestRIP += Offset.IntegerX86RIP;
+           CFInverted = (CarryForms[i / 8] >> (i % 8)) & 1;
++          Entry = i;
+         } else {
+           // Passed where the Host PC is at. Break now.
+           break;
+         }
+       }
+-      return {StartingGuestRIP, CFInverted};
++      return {StartingGuestRIP, CFInverted, Entry};
+     }
+   }
+ 
+@@ -207,12 +192,92 @@ ContextImpl::GuestPosition ContextImpl::FindGuestPosition(FEXCore::Core::Interna
+   return {Frame->State.rip, true};
+ }
+ 
++void ContextImpl::RestoreFaultValues(FEXCore::Core::InternalThreadState* Thread, const GuestPosition& Position,
++                                     const void* HostFPRs, uint64_t HostSP) {
++  const auto Entry = Position.Entry;
++  if (!Entry) {
++    return;
++  }
++
++  using IR::FaultValue;
++  auto& State = Thread->CurrentFrame->State;
++  const auto Tail = reinterpret_cast<const uint8_t*>(GetFrameBlockInfo(Thread->CurrentFrame).InlineTail);
++  const auto InlineTail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(Tail);
++  const std::span Sets {reinterpret_cast<const CPU::CPUBackend::JITFaultValues*>(Tail + InlineTail->OffsetToFaultValues),
++                        InlineTail->NumberOfFaultValues};
++  auto Set = std::ranges::upper_bound(Sets, *Entry, {}, &CPU::CPUBackend::JITFaultValues::FirstRIPEntry);
++  if (Set == Sets.begin()) {
++    return;
++  }
++  --Set;
++  const auto Items = reinterpret_cast<const uint16_t*>(Tail + InlineTail->OffsetToFaultValues + Sets.size_bytes()) + Set->FirstItem;
++
++  uint32_t Top = State.flags[X86State::X87FLAG_TOP_LOC];
++  for (uint32_t i = 0; i < Set->NumberOfItems; ++i) {
++    uint8_t Guest = Items[i] >> CPU::CPUBackend::JITFaultValues::GUEST_SHIFT;
++    const uint16_t Place = Items[i] & CPU::CPUBackend::JITFaultValues::PLACE_MASK;
++    if (Guest == FaultValue::X87TopDown) {
++      Top = (Top - Place) & 7;
++      State.flags[X86State::X87FLAG_TOP_LOC] = Top;
++      continue;
++    }
++    if (Guest == FaultValue::X87Valid || Guest == FaultValue::X87Empty) {
++      const uint8_t Mask = (Place << Top) | (Place >> (8 - Top));
++      State.AbridgedFTW = Guest == FaultValue::X87Valid ? State.AbridgedFTW | Mask : State.AbridgedFTW & ~Mask;
++      continue;
++    }
++
++    __uint128_t Value {};
++    if (Place == CPU::CPUBackend::JITFaultValues::PLACE_SLOT) {
++      memcpy(&Value, reinterpret_cast<const void*>(HostSP + Items[++i] * CPU::CPUBackend::MaxSpillSlotSize), sizeof(Value));
++    } else if (Place != CPU::CPUBackend::JITFaultValues::PLACE_ZERO) {
++      memcpy(&Value, static_cast<const __uint128_t*>(HostFPRs) + Place, sizeof(Value));
++    }
++
++    if (Guest >= FaultValue::X87From32) {
++      // As FLD and FLDF64 convert
++      softfloat_state Status {};
++      const auto Convert = [&](auto Number) {
++        if (Config.x87ReducedPrecision) {
++          const double Double = Number;
++          memcpy(&Value, &Double, sizeof(Double));
++        } else {
++          const X80SoftFloat Extended(&Status, Number);
++          memcpy(&Value, &Extended, sizeof(Extended));
++        }
++      };
++      if (Guest < FaultValue::X87FromOther) {
++        Convert(std::bit_cast<float>(static_cast<uint32_t>(Value)));
++      } else if (Config.x87ReducedPrecision) {
++        X80SoftFloat Extended;
++        memcpy(&Extended, &Value, sizeof(Extended));
++        Convert(Extended.ToF64(&Status));
++      } else {
++        Convert(std::bit_cast<double>(static_cast<uint64_t>(Value)));
++      }
++      Guest = FaultValue::X87 + (Guest & 7);
++    }
++
++    if (Guest >= FaultValue::X87) {
++      memcpy(State.mm[(Top + Guest - FaultValue::X87) & 7], &Value, Config.x87ReducedPrecision ? sizeof(uint64_t) : sizeof(Value));
++    } else if (Guest >= FaultValue::AVXHigh) {
++      memcpy(State.avx_high[Guest - FaultValue::AVXHigh], &Value, sizeof(Value));
++    } else if (Guest >= FaultValue::MMFull) {
++      memcpy(State.mm[Guest - FaultValue::MMFull], &Value, sizeof(Value));
++    } else {
++      const uint16_t Ones = 0xffff;
++      memcpy(State.mm[Guest], &Value, sizeof(uint64_t));
++      memcpy(&State.mm[Guest][1], &Ones, sizeof(Ones));
++    }
++  }
++}
++
+ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+   return FindGuestPosition(Thread, HostPC).RIP;
+ }
+ 
+ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs,
+-                                                 uint64_t PSTATE, uint64_t HostPC) {
++                                                 uint64_t PSTATE, bool CFInverted) {
+   const auto Frame = Thread->CurrentFrame;
+   uint32_t EFLAGS {};
+ 
+@@ -256,7 +321,7 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
+   uint32_t SF = (Packed_NZCV >> IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_SF_RAW_LOC)) & 1;
+ 
+   // The context holds CF inverted. In the JIT it depends on the instruction.
+-  CF ^= !WasInJIT || FindGuestPosition(Thread, HostPC).CFInverted;
++  CF ^= !WasInJIT || CFInverted;
+ 
+   // Pack in to EFLAGS
+   EFLAGS |= OF << X86State::RFLAG_OF_RAW_LOC;
+@@ -575,7 +640,6 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+ 
+     const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+     const auto& CodeBlocks = BlockInfo->Blocks;
+-    const bool WriteBack = NeedsWriteBack(Thread->FrontendDecoder->DecodedMinAddress, Thread->FrontendDecoder->DecodedMaxAddress);
+ 
+     Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
+                                         AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
+@@ -662,15 +726,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         // It is potentially correctness bearing in that sense, but that is a
+         // side effect here and (if that behaviour is required) we should handle
+         // that more explicitly later.
+-        const bool MayStore = Thread->OpDispatcher->MayStore(TableInfo, DecodedInfo);
+-        if (WriteBack && MayStore) {
+-          Thread->OpDispatcher->FlushForFault();
+-        } else {
+-          Thread->OpDispatcher->FlushRegisterCache(true);
+-          if (MayStore) {
+-            Thread->OpDispatcher->NoteUnsavedAtStore();
+-          }
+-        }
++        Thread->OpDispatcher->FlushRegisterCache(true);
+ 
+         if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+           Thread->OpDispatcher->MarkGuestOpcode(InstAddress - GuestRIP);
+@@ -874,6 +930,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   // If the trap flag is set we generate single instruction blocks that each check to generate a single step exception.
+   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
+ 
++  DebugData->FaultPlaces = &Thread->OpDispatcher->FaultPlaces;
+   auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, DebugData.get(), TFSet);
+ 
+   // Release the IR
+@@ -925,10 +982,6 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   {
+     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
+     Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
+-    if (Hit && std::ranges::any_of(Hit->GuestPages, [this](uint64_t Page) { return NeedsWriteBack(Page, Page + 1); })) {
+-      Hit.reset();
+-      DiskCacheGuestCodeKey.reset();
+-    }
+     if (Hit && !DiskCache.IsValidating()) {
+       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
+       if (LoadedCode.BlockBegin) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/DebugData.h b/FEXCore/Source/Interface/Core/JIT/DebugData.h
+index f9d1667..615da2a 100644
+--- a/FEXCore/Source/Interface/Core/JIT/DebugData.h
++++ b/FEXCore/Source/Interface/Core/JIT/DebugData.h
+@@ -10,6 +10,10 @@ namespace FEXCore::CPU {
+ union Relocation;
+ } // namespace FEXCore::CPU
+ 
++namespace FEXCore::IR {
++class FaultValueSets;
++} // namespace FEXCore::IR
++
+ namespace FEXCore::Core {
+ struct DebugDataSubblock {
+   uint32_t HostCodeOffset;
+@@ -21,6 +25,8 @@ struct DebugDataGuestOpcode {
+   ptrdiff_t HostEntryOffset;
+   // The form of the carry in NZCV.
+   bool CFInverted {true};
++  // Set in FaultPlaces.
++  uint32_t FaultValues {};
+ };
+ 
+ /**
+@@ -33,5 +39,6 @@ struct DebugData : public FEXCore::Allocator::FEXAllocOperators {
+   fextl::vector<DebugDataSubblock> Subblocks;
+   fextl::vector<DebugDataGuestOpcode> GuestOpcodes;
+   fextl::vector<FEXCore::CPU::Relocation>* Relocations;
++  const FEXCore::IR::FaultValueSets* FaultPlaces; ///< Only during compilation
+ };
+ } // namespace FEXCore::Core
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index f1b7c1d..2c57d32 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -17,6 +17,7 @@ $end_info$
+ #include "Interface/Core/Interpreter/InterpreterOps.h"
+ #include "Interface/Core/JIT/DebugData.h"
+ #include "Interface/Core/JIT/JITClass.h"
++#include "Interface/IR/FaultValues.h"
+ #include "Interface/IR/Passes/RegisterAllocationPass.h"
+ 
+ #include "Utils/MemberFunctionToPointer.h"
+@@ -882,6 +883,45 @@ void Arm64JITCore::EmitDivideFaults(FEXCore::Core::DebugData* DebugData) {
+   DebugData->GuestOpcodes.push_back({LastOpcode.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+ }
+ 
++uint32_t Arm64JITCore::EmitFaultValues(const FEXCore::Core::DebugData* DebugData) {
++  FaultEntries.clear();
++  FaultItems.clear();
++  uint32_t Last {};
++  for (uint32_t i = 0; i < DebugData->GuestOpcodes.size(); i++) {
++    const uint32_t Set = DebugData->GuestOpcodes[i].FaultValues;
++    if (Set == Last) {
++      continue;
++    }
++    Last = Set;
++
++    const uint32_t FirstItem = FaultItems.size();
++    for (const auto& Value : DebugData->FaultPlaces->Get(Set)) {
++      uint16_t Place = Value.Data;
++      if (Value.Where == IR::FaultValue::Place::Slot) {
++        Place = JITFaultValues::PLACE_SLOT;
++      } else if (Value.Where == IR::FaultValue::Place::Register) {
++        Place = GetVReg(IR::PhysicalRegister(IR::OrderedNodeWrapper::FromImmediate(Value.Data))).Idx();
++      } else if (Value.Guest < IR::FaultValue::X87TopDown) {
++        Place = JITFaultValues::PLACE_ZERO;
++      }
++      FaultItems.push_back(Value.Guest << JITFaultValues::GUEST_SHIFT | Place);
++      if (Value.Where == IR::FaultValue::Place::Slot) {
++        FaultItems.push_back(Value.Data);
++      }
++    }
++    FaultEntries.push_back({i, FirstItem, static_cast<uint32_t>(FaultItems.size()) - FirstItem});
++  }
++
++  const auto Append = [this](const auto& Data) {
++    const size_t Size = Data.size() * sizeof(Data[0]);
++    memcpy(GetCursorAddress<uint8_t*>(), Data.data(), Size);
++    CursorIncrement(Size);
++  };
++  Append(FaultEntries);
++  Append(FaultItems);
++  return FaultEntries.size();
++}
++
+ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
+                                                    FEXCore::Core::DebugData* DebugData, bool CheckTF) {
+   FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
+@@ -1093,7 +1133,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     .GuestSize = Size,
+     .SpinLockFutex = 0,
+     .SingleInst = SingleInst,
+-    .UnsavedAtStore = IR->GetHeader()->UnsavedAtStore,
+   };
+ 
+   // Entries that live after the JITCodeTail.
+@@ -1143,6 +1182,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   }
+ 
+   SetCursorOffset(JITRIPEntriesLocation - CodeData.BlockBegin);
++
++  Align(alignof(JITFaultValues));
++  JITBlockTail.OffsetToFaultValues = GetCursorAddress<uint8_t*>() - JITBlockTailLocation;
++  JITBlockTail.NumberOfFaultValues = EmitFaultValues(DebugData);
+   // Make sure code is 16B aligned on the tail.
+   // Can't use Align16B here as vl64pair can cause non-4byte alignment.
+   Align(16);
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 7a41a27..e8ea232 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -120,6 +120,9 @@ private:
+   };
+   fextl::vector<DivideFaultStub> DivideFaultStubs;
+   void EmitDivideFaults(FEXCore::Core::DebugData* DebugData);
++  uint32_t EmitFaultValues(const FEXCore::Core::DebugData* DebugData);
++  fextl::vector<JITFaultValues> FaultEntries;
++  fextl::vector<uint16_t> FaultItems;
+ 
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index 2c4b937..8d039db 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -42,7 +42,7 @@ DEF_OP(WFET) {
+ DEF_OP(GuestOpcode) {
+   auto Op = IROp->C<IR::IROp_GuestOpcode>();
+   // metadata
+-  DebugData->GuestOpcodes.push_back({Op->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Op->CFInverted});
++  DebugData->GuestOpcodes.push_back({Op->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Op->CFInverted, Op->FaultValues});
+ }
+ 
+ DEF_OP(Fence) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 6314165..71d1da7 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -172,12 +172,14 @@ public:
+ 
+     // Code before this may be from another place.
+     MarkedCFInverted.reset();
++    MarkedValues = 0;
+     NoteCarryForm();
+   }
+ 
+-  // For the fault handling: the instruction, and the form of the carry when it starts.
++  // For the fault handling: the instruction, and when it starts the form of the carry and what only host registers hold.
+   void MarkGuestOpcode(uint32_t Offset) {
+     MarkedOpcode = Offset;
++    MarkedValues = UnsavedValues();
+     MarkedCFInverted.reset();
+     NoteCarryForm();
+   }
+@@ -189,7 +191,7 @@ public:
+   // After a change of the form inside an instruction that can fault.
+   void NoteCarryForm() {
+     if (MarkedOpcode && MarkedCFInverted != CFInverted) {
+-      _GuestOpcode(*MarkedOpcode, CFInverted);
++      _GuestOpcode(*MarkedOpcode, CFInverted, MarkedValues);
+       MarkedCFInverted = CFInverted;
+     }
+   }
+@@ -316,12 +318,6 @@ public:
+     return CanHaveSideEffects;
+   }
+ 
+-  static bool MayStore(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
+-    constexpr auto Implicit =
+-      X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS | X86Tables::InstFlags::FLAGS_SETS_RIP | X86Tables::InstFlags::FLAGS_BLOCK_END;
+-    return (TableInfo && (TableInfo->Flags & Implicit)) || !(Op->Dest.IsNone() || Op->Dest.IsGPR());
+-  }
+-
+   template<typename F>
+   void ForeachDirection(F&& Routine) {
+     // Otherwise, prepare to branch.
+@@ -1400,7 +1396,7 @@ public:
+     RegCache.Partial &= ~Mask;
+   }
+ 
+-  // Before an instruction that may leave the block: the context has to hold all state from before it.
++  // Before an instruction that leaves the block: the context has to hold all state from before it.
+   void FlushForFault() {
+     FlushRegisterCache();
+     if (BlockHasX87 && MMXState == MMXState_X87) {
+@@ -1408,9 +1404,21 @@ public:
+     }
+   }
+ 
+-  // Before an instruction that may store, when it isn't worth a FlushForFault.
+-  void NoteUnsavedAtStore() {
+-    CurrentHeader->UnsavedAtStore |= RegCache.Written != 0 || (BlockHasX87 && MMXState == MMXState_X87);
++  // The YMM and MMX values that FlushRegisterCache(true) leaves. The x87 pass adds its own.
++  uint32_t UnsavedValues() {
++    constexpr uint64_t MMMask = 0xffULL << MM0Index;
++    constexpr uint64_t AVXMask = 0xffffULL << AVXHigh0Index;
++    std::array<FaultValue, 24> Values;
++    size_t Count {};
++    for (uint64_t Bits = RegCache.Written & (MMMask | AVXMask); Bits; Bits &= Bits - 1) {
++      const int Index = std::countr_zero(Bits);
++      uint8_t Guest = FaultValue::AVXHigh + Index - AVXHigh0Index;
++      if (Index <= MM7Index) {
++        Guest = (RegCache.Partial >> Index & 1 ? FaultValue::MM : FaultValue::MMFull) + Index - MM0Index;
++      }
++      Values[Count++] = {Guest, FaultValue::Place::Value, 0, RegCache.Value[Index]};
++    }
++    return FaultNodes.Add({Values.data(), Count});
+   }
+ 
+   IR::OpSize GetGPROpSize() const {
+@@ -1503,6 +1511,7 @@ private:
+ 
+   // See MarkGuestOpcode.
+   std::optional<uint32_t> MarkedOpcode {};
++  uint32_t MarkedValues {};
+   std::optional<bool> MarkedCFInverted {};
+ 
+   // FEX convention for CF at the end of blocks: INVERTED.
+diff --git a/FEXCore/Source/Interface/IR/FaultValues.h b/FEXCore/Source/Interface/IR/FaultValues.h
+new file mode 100644
+index 0000000..a2ca01b
+--- /dev/null
++++ b/FEXCore/Source/Interface/IR/FaultValues.h
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include "Interface/IR/IR.h"
++
++#include <FEXCore/fextl/vector.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <span>
++#include <utility>
++
++namespace FEXCore::IR {
++// Guest values that are only in host vector registers or spill slots, for fault handling. OP_GUESTOPCODE names a set of them.
++struct FaultValue {
++  enum GuestIndex : uint8_t {
++    MM = 0,          // Low half, the rest is ones
++    MMFull = 8,      // All of it
++    AVXHigh = 16,    // Upper half of a YMM register
++    X87 = 32,        // By distance from the top
++    X87From32 = 40,  // The value before the conversion on load, before the entry of the converted one, which may be gone
++    X87FromOther = 48,
++    X87TopDown = 56, // How far the top is below the one in the context, before the other x87 values
++    X87Valid = 57,   // Registers with a value, a mask by distance from the top
++    X87Empty = 58,
++  };
++
++  enum class Place : uint8_t { Value, Constant, Register, Slot };
++
++  uint8_t Guest;
++  Place Where;
++  // Constant, slot or PhysicalRegister
++  uint16_t Data;
++  Ref Node;
++
++  bool operator==(const FaultValue&) const = default;
++
++  // YMM and MMX, two for each x87 register, and the last three
++  static constexpr size_t MaxValues = 24 + 16 + 3;
++};
++
++// Sets by number. 0 is the empty one.
++class FaultValueSets {
++public:
++  void Reset() {
++    Values.clear();
++    Ends.assign(1, 0);
++  }
++
++  std::span<const FaultValue> Get(uint32_t Set) const {
++    const uint32_t Begin = Set ? Ends[Set - 1] : 0;
++    return {Values.data() + Begin, Ends[Set] - Begin};
++  }
++
++  uint32_t Add(std::span<const FaultValue> Set) {
++    if (Set.empty()) {
++      return 0;
++    }
++    const uint32_t Last = Ends.size() - 1;
++    if (Last && std::ranges::equal(Get(Last), Set)) {
++      return Last;
++    }
++    Values.insert(Values.end(), Set.begin(), Set.end());
++    Ends.push_back(Values.size());
++    return Last + 1;
++  }
++
++private:
++  fextl::vector<FaultValue> Values;
++  fextl::vector<uint32_t> Ends {0};
++};
++} // namespace FEXCore::IR
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index 161fc54..f226036 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -163,7 +163,7 @@
+         "SwitchGen": false,
+         "JITDispatchOverride": "NoOp"
+       },
+-      "IRHeader SSA:$Blocks, u64:$OriginalRIP, u32:$BlockCount, u32:$NumHostInstructions, u32:$SpillSlots, i1:$PostRA{false}, i1:$HasX87{false}, i1:$ReadsParity{false}, i1:$UnsavedAtStore{false}": {
++      "IRHeader SSA:$Blocks, u64:$OriginalRIP, u32:$BlockCount, u32:$NumHostInstructions, u32:$SpillSlots, i1:$PostRA{false}, i1:$HasX87{false}, i1:$ReadsParity{false}": {
+         "SwitchGen": false,
+         "JITDispatchOverride": "NoOp"
+       },
+@@ -190,8 +190,8 @@
+         "JITDispatchOverride": "NoOp"
+       },
+ 
+-      "GuestOpcode u32:$GuestEntryOffset, i1:$CFInverted": {
+-        "Desc": ["Marks the beginning of a guest opcode, or a new form of the carry in it"],
++      "GuestOpcode u32:$GuestEntryOffset, i1:$CFInverted, u32:$FaultValues{0}": {
++        "Desc": ["Marks the beginning of a guest opcode, or a new form of the carry in it, or new places of its FaultValues"],
+         "HasSideEffects": true
+       },
+ 
+diff --git a/FEXCore/Source/Interface/IR/IREmitter.cpp b/FEXCore/Source/Interface/IR/IREmitter.cpp
+index 6c8ed5d..915fc14 100644
+--- a/FEXCore/Source/Interface/IR/IREmitter.cpp
++++ b/FEXCore/Source/Interface/IR/IREmitter.cpp
+@@ -95,6 +95,8 @@ void IREmitter::ResetWorkingList() {
+   InvalidNode = reinterpret_cast<Ref>(DualListData.ListAllocate(sizeof(OrderedNode)));
+   memset(InvalidNode, 0, sizeof(OrderedNode));
+   CurrentCodeBlock = nullptr;
++  FaultNodes.Reset();
++  FaultPlaces.Reset();
+ }
+ 
+ void IREmitter::ReplaceAllUsesWithRange(Ref Node, Ref NewNode, AllNodesIterator Begin, AllNodesIterator End) {
+diff --git a/FEXCore/Source/Interface/IR/IREmitter.h b/FEXCore/Source/Interface/IR/IREmitter.h
+index 711ab54..5229bb0 100644
+--- a/FEXCore/Source/Interface/IR/IREmitter.h
++++ b/FEXCore/Source/Interface/IR/IREmitter.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ 
+ #include "CodeEmitter/Emitter.h"
++#include "Interface/IR/FaultValues.h"
+ #include "Interface/IR/IR.h"
+ #include "Interface/IR/IntrusiveIRList.h"
+ 
+@@ -548,6 +549,11 @@ protected:
+ 
+ private:
+   void ResetWorkingList();
++
++public:
++  // The sets of OP_GUESTOPCODE: nodes before register allocation, places after it.
++  FaultValueSets FaultNodes;
++  FaultValueSets FaultPlaces;
+ };
+ 
+ } // namespace FEXCore::IR
+diff --git a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+index f93e51f..d0fc8d5 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -16,8 +16,11 @@ $end_info$
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/Profiler.h>
+ #include <FEXCore/fextl/vector.h>
++#include <algorithm>
++#include <array>
+ #include <bit>
+ #include <cstdint>
++#include <optional>
+ 
+ using namespace FEXCore;
+ 
+@@ -118,6 +121,91 @@ private:
+ 
+   bool AnySpilled {};
+ 
++  // For the fault handling: the current instruction, and where the guest values are that only host registers held when it
++  // started. It starts over after a fault, so its sources have to stay in place up to its last access.
++  struct {
++    std::optional<uint32_t> Offset;
++    bool CFInverted;
++    uint32_t Nodes;
++    uint32_t Places;
++    IROp_Header* LastAccess;
++  } Marked {};
++  bool PlacesChanged {};
++  fextl::vector<Ref> Kept;
++
++  static bool MayFault(IROps Op) {
++    return (Op >= OP_LOADMEM && Op <= OP_VLOADNONTEMPORAL) || (Op >= OP_CAS && Op <= OP_ATOMICFETCHNEG) || Op == OP_DIV || Op == OP_UDIV ||
++           Op == OP_BREAK || Op == OP_SYSCALL || Op == OP_THUNK || Op == OP_MONOBACKPATCHERWRITE;
++  }
++
++  bool IsZeroVector(Ref Node) const {
++    const auto* IROp = IR->GetOp<IROp_Header>(Node);
++    return IROp->Op == OP_LOADNAMEDVECTORCONSTANT &&
++           IROp->C<IROp_LoadNamedVectorConstant>()->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO;
++  }
++
++  uint32_t FindPlaces() {
++    std::array<FaultValue, FaultValue::MaxValues> Places;
++    size_t Count {};
++    for (auto Value : IREmit->FaultNodes.Get(Marked.Nodes)) {
++      if (Value.Where == FaultValue::Place::Value) {
++        const uint32_t ID = IR->GetID(Value.Node).Value;
++        if (!SSAToReg[ID].IsInvalid() && IsInRegisterFile(Value.Node)) {
++          Value.Where = FaultValue::Place::Register;
++          Value.Data = SSAToReg[ID].Raw;
++        } else if (!SpillSlots.empty() && SpillSlots[ID]) {
++          Value.Where = FaultValue::Place::Slot;
++          Value.Data = SpillSlots[ID] - 1;
++        } else if (IsZeroVector(Value.Node)) {
++          // The context gets it from the zero register, so it may have no register of its own.
++          Value.Where = FaultValue::Place::Constant;
++          Value.Data = 0;
++        } else {
++          // Not used again.
++          continue;
++        }
++        Value.Node = nullptr;
++      }
++      Places[Count++] = Value;
++    }
++    return IREmit->FaultPlaces.Add({Places.data(), Count});
++  }
++
++  void MarkGuestOpcode(Ref BlockNode, Ref CodeNode, IROp_GuestOpcode* Op) {
++    if (Marked.Offset != Op->GuestEntryOffset) {
++      Marked.Offset = Op->GuestEntryOffset;
++      Marked.LastAccess = nullptr;
++      if (Op->FaultValues) {
++        const auto End = IR->GetCode(BlockNode).end();
++        for (auto It = IR->at(CodeNode); It != End; ++It) {
++          auto [Node, IROp] = It();
++          if (IROp->Op == OP_GUESTOPCODE && IROp->C<IROp_GuestOpcode>()->GuestEntryOffset != Op->GuestEntryOffset) {
++            break;
++          }
++          if (MayFault(IROp->Op)) {
++            Marked.LastAccess = IROp;
++          }
++        }
++      }
++    }
++    Marked.CFInverted = Op->CFInverted;
++    Marked.Nodes = Op->FaultValues;
++    Marked.Places = Op->FaultValues = FindPlaces();
++    PlacesChanged = false;
++  }
++
++  bool KeepUntilLastAccess(Ref Node) {
++    if (!Marked.LastAccess || !Marked.Nodes) {
++      return false;
++    }
++    const auto Values = IREmit->FaultNodes.Get(Marked.Nodes);
++    if (std::ranges::find(Values, Node, &FaultValue::Node) == Values.end()) {
++      return false;
++    }
++    Kept.push_back(Node);
++    return true;
++  }
++
+   bool IsValidArg(OrderedNodeWrapper Arg) const {
+     if (Arg.IsInvalid()) {
+       return false;
+@@ -347,6 +435,7 @@ private:
+ 
+     // Now that we've spilled the value, take it out of the register file
+     FreeReg(Reg);
++    PlacesChanged = true;
+     AnySpilled = true;
+   }
+ 
+@@ -536,7 +625,8 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header*
+   // arm64 is 3-address code, we can optimize these out.
+   //
+   // Note we rely on the short-circuiting here.
+-  if (PhysicalRegister(LastNode) == PhysicalRegister(CodeNode) && KillMove(LastOp, IROp, LastNode, CodeNode)) {
++  // Not into an access that can fault: a handler sees the register, and the access may run again with it.
++  if (PhysicalRegister(LastNode) == PhysicalRegister(CodeNode) && !MayFault(IROp->Op) && KillMove(LastOp, IROp, LastNode, CodeNode)) {
+     LOGMAN_THROW_A_FMT(!PhysicalRegister(CodeNode).IsInvalid(), "invariant");
+ 
+     int NumArgs = IR::GetRAArgs(IROp->Op);
+@@ -636,6 +726,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+     // NextUses currently contains first use distances, the exact initialization
+     // assumed by the forward pass. Do not reset it.
+ 
++    Marked = {};
++
+     // Last nontrivial instruction, for merging as we go.
+     Ref LastNode = nullptr;
+ 
+@@ -646,7 +738,11 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+       // These do not read or write registers, and must be skipped for merging.
+       // Since we'd be doing this check anyway for merging, do the check now so
+       // we can skip the rest of the logic too.
+-      if (IROp->Op == OP_GUESTOPCODE || IROp->Op == OP_INLINECONSTANT) {
++      if (IROp->Op == OP_GUESTOPCODE) {
++        MarkGuestOpcode(BlockNode, CodeNode, IROp->CW<IROp_GuestOpcode>());
++        continue;
++      }
++      if (IROp->Op == OP_INLINECONSTANT) {
+         continue;
+       }
+ 
+@@ -678,6 +774,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+             FreeReg(Reg);
+             AssignReg(IR->GetOp<IROp_Header>(Copy), BlockIROp, Copy, IROp);
+             RemapReg(Old, PhysicalRegister(Copy));
++            PlacesChanged = true;
+           }
+         }
+       }
+@@ -713,6 +810,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+ 
+             AssignReg(IR->GetOp<IROp_Header>(Fill), BlockIROp, Fill, IROp);
+             RemapReg(Old, PhysicalRegister(Fill));
++            PlacesChanged = true;
+           }
+         }
+       }
+@@ -731,7 +829,10 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+         if (!Reg.IsInvalid()) {
+           if (Kill) {
+             LOGMAN_THROW_A_FMT(IsInRegisterFile(Node), "sources in file");
+-            FreeReg(Reg);
++            const bool Overwritten = IROp == Marked.LastAccess && s == IR::TiedSource(IROp->Op);
++            if (Overwritten || !KeepUntilLastAccess(Node)) {
++              FreeReg(Reg);
++            }
+           }
+ 
+           IROp->Args[s].SetImmediate(Reg.Raw);
+@@ -743,6 +844,25 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+         AssignReg(IROp, BlockIROp, CodeNode, IROp);
+       }
+ 
++      if (PlacesChanged && Marked.Nodes) {
++        if (const uint32_t Places = FindPlaces(); Places != Marked.Places) {
++          IREmit->SetWriteCursorBefore(CodeNode);
++          IREmit->_GuestOpcode(*Marked.Offset, Marked.CFInverted, Places);
++          Marked.Places = Places;
++        }
++      }
++      PlacesChanged = false;
++
++      if (IROp == Marked.LastAccess) {
++        for (Ref Node : Kept) {
++          if (IsInRegisterFile(Node)) {
++            FreeReg(SSAToReg[IR->GetID(Node).Value]);
++          }
++        }
++        Kept.clear();
++        Marked.LastAccess = nullptr;
++      }
++
+       if (IsTrivial(CodeNode, IROp)) {
+         // Delete instructions that only exist for RA
+         IREmit->RemovePostRA(CodeNode);
+diff --git a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+index f205097..ae7a677 100644
+--- a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+@@ -10,6 +10,7 @@
+ #include "FEXCore/Core/HostFeatures.h"
+ #include "Interface/Core/Addressing.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
+@@ -340,6 +341,21 @@ private:
+   bool FlushValidPending = false;
+   void FlushCachedRegs();
+ 
++  // How far TopOffsetCache[0] is below the top in the context.
++  int PendingTop {};
++
++  // For the fault handling: the current instruction, and what only host registers held when it started.
++  struct {
++    std::optional<uint32_t> Offset;
++    bool CFInverted;
++    uint32_t OtherValues;
++    uint32_t Values;
++  } Marked {};
++  bool ContextWritten {};
++  void MarkGuestOpcode(IROp_GuestOpcode* Op);
++  // After the instruction wrote those values to the context.
++  void NoteContextWritten();
++
+   Ref GetFTW();
+ 
+   Ref FTWCached {};
+@@ -380,6 +396,61 @@ inline void X87StackOptimization::Reset() {
+   SlowPath = false;
+   StackData.clear();
+   InvalidateCaches();
++  Marked = {};
++  ContextWritten = false;
++}
++
++void X87StackOptimization::MarkGuestOpcode(IROp_GuestOpcode* Op) {
++  Marked.CFInverted = Op->CFInverted;
++  if (Marked.Offset == Op->GuestEntryOffset) {
++    Op->FaultValues = Marked.Values;
++    return;
++  }
++
++  std::array<FaultValue, FaultValue::MaxValues> Values;
++  const auto Other = IREmit->FaultNodes.Get(Op->FaultValues);
++  auto End = std::ranges::copy(Other, Values.begin()).out;
++
++  const auto AddConstant = [&End](uint8_t Guest, uint8_t Value) {
++    if (Value) {
++      *End++ = {Guest, FaultValue::Place::Constant, Value, nullptr};
++    }
++  };
++  AddConstant(FaultValue::X87TopDown, (PendingTop + StackData.TopOffset) & 7);
++  uint8_t Valid = StackData.getValidMask();
++  uint8_t Empty = StackData.getInvalidMask();
++  for (size_t i = 0; i < StackData.size; i++) {
++    if (StackData.isValid(i)) {
++      const auto& Info = StackData.top(i).Value;
++      if (Info.Source && Info.Source->Node != Info.StackDataNode) {
++        const uint8_t From = Info.Source->Size == OpSize::i32Bit ? FaultValue::X87From32 : FaultValue::X87FromOther;
++        *End++ = {static_cast<uint8_t>(From + i), FaultValue::Place::Value, 0, Info.Source->Node};
++      }
++    }
++    if (StackData.isValid(i) || FlushValuesPending[i]) {
++      Ref Value = StackData.isValid(i) ? StackData.top(i).Value.StackDataNode : TopValueCache[i];
++      *End++ = {static_cast<uint8_t>(FaultValue::X87 + i), FaultValue::Place::Value, 0, Value};
++    }
++    if (FlushValidPending) {
++      Valid |= (TopValidCache[i] == StackSlot::VALID) << i;
++      Empty |= (TopValidCache[i] == StackSlot::INVALID) << i;
++    }
++  }
++  AddConstant(FaultValue::X87Valid, Valid);
++  AddConstant(FaultValue::X87Empty, Empty);
++
++  Marked.Offset = Op->GuestEntryOffset;
++  Marked.OtherValues = Op->FaultValues;
++  Marked.Values = Op->FaultValues = IREmit->FaultNodes.Add({Values.begin(), End});
++  ContextWritten = false;
++}
++
++void X87StackOptimization::NoteContextWritten() {
++  if (ContextWritten && Marked.Offset && Marked.Values != Marked.OtherValues) {
++    IREmit->_GuestOpcode(*Marked.Offset, Marked.CFInverted, Marked.OtherValues);
++    Marked.Values = Marked.OtherValues;
++  }
++  ContextWritten = false;
+ }
+ 
+ inline Ref X87StackOptimization::GetConstant(ssize_t Offset) {
+@@ -591,6 +662,7 @@ inline void X87StackOptimization::UpdateTopForPop_Slow(bool InvalidateTag) {
+   PopContainer(FlushValuesPending);
+   PopContainer(TopValidCache);
+   FlushTopPending = true;
++  --PendingTop;
+ }
+ 
+ inline void X87StackOptimization::UpdateTopForPush_Slow() {
+@@ -607,12 +679,15 @@ inline void X87StackOptimization::UpdateTopForPush_Slow() {
+   PushContainer(FlushValuesPending);
+   PushContainer(TopValidCache);
+   FlushTopPending = true;
++  ++PendingTop;
+ }
+ 
+ void X87StackOptimization::FlushCachedRegs() {
++  ContextWritten |= FlushTopPending || FlushValidPending || std::ranges::count(FlushValuesPending, true) != 0;
+   if (FlushTopPending) {
+     IREmit->_StoreContextGPR(OpSize::i8Bit, TopOffsetCache[0], offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC);
+     FlushTopPending = false;
++    PendingTop = 0;
+   }
+ 
+   auto Size = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
+@@ -693,6 +768,7 @@ Ref X87StackOptimization::SynchronizeStackValues() {
+   if (TopOffset != 0) {
+     Ref NewTop = GetOffsetTopWithCache_Slow(TopOffset, true);
+     SetTopWithCache_Slow(NewTop);
++    PendingTop = TopOffset;
+   }
+   StackData.TopOffset = 0;
+ 
+@@ -746,6 +822,10 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+ 
+     IREmit->SetCurrentCodeBlock(BlockNode);
+     for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
++      if (IROp->Op == OP_GUESTOPCODE) {
++        MarkGuestOpcode(IROp->CW<IROp_GuestOpcode>());
++        continue;
++      }
+       if (!LoweredX87(IROp->Op)) {
+         continue;
+       }
+@@ -1221,6 +1301,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+ 
+       default: LOGMAN_THROW_A_FMT(false, "IROp was expected to be lowered");
+       }
++      NoteContextWritten();
+       IREmit->Remove(CodeNode);
+     }
+ 
+@@ -1231,6 +1312,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+     IREmit->SetWriteCursorBefore(LastCodeNode);
+     SynchronizeStackValues();
+     FlushCachedRegs();
++    NoteContextWritten();
+   }
+ }
+ 
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 4daab9e..1779958 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ #include <functional>
+ #include <stdint.h>
++#include <optional>
+ 
+ #include <FEXCore/Core/SignalDelegator.h>
+ #include <FEXCore/Core/CodeCache.h>
+@@ -81,15 +82,23 @@ public:
+ 
+   FEX_DEFAULT_VISIBILITY virtual bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) = 0;
+   FEX_DEFAULT_VISIBILITY virtual bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) = 0;
+-  ///< Call before dropping the code in Page because of a store at HostPC, with the code invalidation mutex locked. If that
+-  ///< store is in Page too, the block is left at it. State that is only in host registers is lost then, so from now on code
+-  ///< in this page saves all of it before every store.
+-  FEX_DEFAULT_VISIBILITY virtual void NoteInlineSMC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Page) = 0;
+   FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) = 0;
+ 
+   ///< State reconstruction helpers
+   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
+   FEX_DEFAULT_VISIBILITY virtual uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
++  struct GuestPosition {
++    uint64_t RIP;
++    // The form of the carry in NZCV.
++    bool CFInverted {true};
++    // The RIP entry of the block it's from.
++    std::optional<uint32_t> Entry {};
++  };
++  FEX_DEFAULT_VISIBILITY virtual GuestPosition FindGuestPosition(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
++  ///< Writes the guest values that are only in vector registers or spill slots there to the thread's state. Not for code that
++  ///< goes on from the host context with that state.
++  FEX_DEFAULT_VISIBILITY virtual void RestoreFaultValues(FEXCore::Core::InternalThreadState* Thread, const GuestPosition& Position,
++                                                         const void* HostFPRs, uint64_t HostSP) = 0;
+   /**
+    * @brief Reconstructs a compacted EFLAGS from FEX's internal EFLAG representation.
+    *
+@@ -97,16 +106,16 @@ public:
+    * @param WasInJIT If the code was in the JIT at the time.
+    * @param HostGPRs The host Arm64 GPRs at the point of state inside the JIT.
+    * @param PSTATE The Arm64 PState value.
+-   * @param HostPC The host PC, which tells the form of the carry in PSTATE.
++   * @param CFInverted The form of the carry in PSTATE, see GuestPosition.
+    *
+-   * If WasInJIT is false then HostGPRs, PSTATE and HostPC are ignored, with the assumption that the FEX JIT has already stored all state in to the
++   * If WasInJIT is false then HostGPRs, PSTATE and CFInverted are ignored, with the assumption that the FEX JIT has already stored all state in to the
+    * ThreadState object.
+    *
+    * @return x86 EFLAGS reconstructed
+    */
+   FEX_DEFAULT_VISIBILITY virtual uint32_t
+   ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE,
+-                             uint64_t HostPC = 0) = 0;
++                             bool CFInverted = true) = 0;
+   ///< Sets FEX's internal EFLAGS representation to the passed in compacted form.
+   FEX_DEFAULT_VISIBILITY virtual void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) = 0;
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 3dbaf6e..a5e171a 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -103,9 +103,10 @@ void SignalDelegator::RegisterHostSignalHandler(int Signal, HostSignalDelegatorF
+   FrontendRegisterHostSignalHandler(Signal, Required);
+ }
+ 
+-void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask) {
++FEXCore::Context::Context::GuestPosition SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask) {
+ #ifdef ARCHITECTURE_arm64
+-  Thread->CurrentFrame->State.rip = CTX->RestoreRIPFromHostPC(Thread, ArchHelpers::Context::GetPc(ucontext));
++  const auto Position = CTX->FindGuestPosition(Thread, ArchHelpers::Context::GetPc(ucontext));
++  Thread->CurrentFrame->State.rip = Position.RIP;
+ 
+   for (size_t i = 0; i < Config.SRAGPRCount; i++) {
+     const uint8_t SRAIdxMap = Config.SRAGPRMapping[i];
+@@ -132,8 +133,11 @@ void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void*
+ 
+   uint32_t EFlags =
+     CTX->ReconstructCompactedEFLAGS(Thread, true, ArchHelpers::Context::GetArmGPRs(ucontext), ArchHelpers::Context::GetArmPState(ucontext),
+-                                    ArchHelpers::Context::GetPc(ucontext));
++                                    Position.CFInverted);
+   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
++  return Position;
++#else
++  return {};
+ #endif
+ }
+ 
+@@ -284,6 +288,7 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
+ 
+ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext,
+                                                   GuestSigAction* GuestAction, stack_t* GuestStack) {
++  const uint64_t OldSP = ArchHelpers::Context::GetSp(ucontext);
+   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
+ 
+   auto Frame = Thread->CurrentFrame;
+@@ -314,7 +319,9 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+ #endif
+ 
+     // We are in jit, SRA must be spilled
+-    SpillSRA(Thread, ucontext, IgnoreMask);
++    const auto Position = SpillSRA(Thread, ucontext, IgnoreMask);
++    // ContextBackup has the state to go on with.
++    CTX->RestoreFaultValues(Thread, Position, ArchHelpers::Context::GetArmFPRs(ucontext), OldSP);
+ 
+     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT;
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+index c37d82c..5aa1fcf 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+@@ -24,13 +24,11 @@ $end_info$
+ #include <functional>
+ #include <mutex>
+ 
++#include <FEXCore/Core/Context.h>
+ #include <FEXCore/Core/SignalDelegator.h>
+ #include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ #include <FEXCore/Utils/Telemetry.h>
+ 
+-namespace FEXCore::Context {
+-class Context;
+-}
+ namespace FEXCore::Core {
+ struct InternalThreadState;
+ }
+@@ -144,7 +142,7 @@ public:
+ 
+   void SaveTelemetry();
+ 
+-  void SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask);
++  FEXCore::Context::Context::GuestPosition SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask);
+ 
+ private:
+   enum DefaultBehaviourType {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 127d422..ec13c97 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -86,7 +86,6 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread,
+     auto FaultBase = FEXCore::AlignDown(FaultAddress, FEXCore::Utils::FEX_PAGE_SIZE);
+ 
+     auto UnprotectRegionCallback = [&](uintptr_t Start, uintptr_t Length) {
+-      Thread->CTX->NoteInlineSMC(Thread, ArchHelpers::Context::GetPc(ucontext), FaultBase);
+       auto rv = mprotect((void*)Start, Length, PROT_READ | PROT_WRITE);
+       LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", Start, Length);
+     };
+@@ -123,7 +122,8 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread,
+       // If we are not in a single-instruction block, and the SMC write address could intersect with the current block,
+       // reconstruct the context and repeat the faulting instruction as a single-instruction block so any SMC it performs
+       // is immediately picked up.
+-      ThreadObject->SignalInfo.Delegator->SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo & 0xFFFF);
++      const auto Position = ThreadObject->SignalInfo.Delegator->SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo & 0xFFFF);
++      CTX->RestoreFaultValues(Thread, Position, ArchHelpers::Context::GetArmFPRs(ucontext), ArchHelpers::Context::GetSp(ucontext));
+ 
+       // Adjust context to return to the dispatcher, reloading SRA from thread state
+       const auto& Config = ThreadObject->SignalInfo.Delegator->GetConfig();

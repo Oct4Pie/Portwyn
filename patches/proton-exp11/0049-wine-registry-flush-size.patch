@@ -1,0 +1,40 @@
+Subject: ntdll: Remember the size of the last registry flush
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0040
+Upstream: WineHQ master saves the registry in the server
+
+The first request always failed for lack of a buffer and made the wineserver
+walk the registry a third time.
+
+diff --git a/dlls/ntdll/unix/registry.c b/dlls/ntdll/unix/registry.c
+index 6b4457d..91c684f 100644
+--- a/dlls/ntdll/unix/registry.c
++++ b/dlls/ntdll/unix/registry.c
+@@ -1020,8 +1020,9 @@ done:
+  */
+ NTSTATUS WINAPI NtFlushKey( HANDLE key )
+ {
++    static data_size_t last_size;
+     abstime_t timestamp_counter;
+-    data_size_t size = 0;
++    data_size_t size = last_size;
+     unsigned int ret;
+     char *data = NULL, *curr_data;
+     HANDLE mutex;
+@@ -1030,6 +1031,7 @@ NTSTATUS WINAPI NtFlushKey( HANDLE key )
+     TRACE( "key=%p\n", key );
+ 
+     mutex = get_key_flush_mutex();
++    if (size && !(data = malloc( size ))) size = 0;
+ 
+     while (1)
+     {
+@@ -1054,6 +1056,8 @@ NTSTATUS WINAPI NtFlushKey( HANDLE key )
+         }
+     }
+     if (ret) goto done;
++    /* leave room so that the next flush needs one pass over the registry */
++    if (size) last_size = size + size / 8;
+ 
+     curr_data = data;
+     for (i = 0; i < branch_count; ++i)

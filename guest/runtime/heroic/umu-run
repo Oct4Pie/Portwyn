@@ -1,0 +1,3 @@
+#!/bin/sh
+# Heroic finds umu-run on PATH first (utils/compatibility_layers.ts getUmuPath).
+exec /usr/bin/python3 -I /usr/local/bin/portwyn-heroic umu-run "$@"

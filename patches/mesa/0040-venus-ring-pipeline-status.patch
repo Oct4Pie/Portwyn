@@ -1,0 +1,75 @@
+Subject: venus: read pipeline failure from the ring status word
+
+Base: Mesa 26.2.4 7b5c29eef7a7508d368153b5cc187ac9f73e5f7b after 0037.
+Upstream: none. Needs virglrenderer/0070; an older renderer keeps the call.
+
+0025 asked the renderer for the status fence after every submit and wait,
+which waits for all queued commands. The renderer now sets a bit in the
+shared ring status, before it moves the ring head past the failing
+command. The guest asks only when that bit or the fatal bit is set, so a
+failed submit can return success and the next call reports the loss.
+
+diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+index be7bf0410cb4..c31123d9beea 100644
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -29,6 +29,7 @@ struct vn_device {
+    struct vn_ring *primary_ring;
+    struct vn_fence *portwyn_status_fence;
+    int portwyn_status_lost;
++   bool portwyn_status_in_ring;
+    VkSemaphore portwyn_draw_frame_semaphore;
+    uint64_t portwyn_draw_frame_count;
+ 
+diff --git a/src/virtio/vulkan/vn_ring.h b/src/virtio/vulkan/vn_ring.h
+index 9e21bc14a1f1..060468c96335 100644
+--- a/src/virtio/vulkan/vn_ring.h
++++ b/src/virtio/vulkan/vn_ring.h
+@@ -56,6 +56,10 @@ vn_ring_destroy(struct vn_ring *ring);
+ uint64_t
+ vn_ring_get_id(struct vn_ring *ring);
+ 
++/* Portwyn bits in the ring status word; keep in step with vkr_ring.h. */
++#define VN_RING_STATUS_PORTWYN_REPORTS_LOSS (1u << 30)
++#define VN_RING_STATUS_PORTWYN_DEVICE_LOST (1u << 31)
++
+ uint32_t
+ vn_ring_load_status(const struct vn_ring *ring);
+ 
+diff --git a/src/virtio/vulkan/vn_sync.c b/src/virtio/vulkan/vn_sync.c
+index 371eeb0db8c6..0013d29f6beb 100644
+--- a/src/virtio/vulkan/vn_sync.c
++++ b/src/virtio/vulkan/vn_sync.c
+@@ -15,6 +15,7 @@
+ #include "vn_device.h"
+ #include "vn_physical_device.h"
+ #include "vn_queue.h"
++#include "vn_ring.h"
+ #include "vn_renderer.h"
+ #include "vn_wsi.h"
+ 
+@@ -73,7 +74,11 @@ vn_portwyn_status_init(struct vn_device *dev)
+       return result;
+    }
+    dev->portwyn_status_fence = fence;
+-   vn_log(dev->instance, "PORTWYN_VENUS_PIPELINE_STATUS:enabled=1");
++   /* The reply above came after the renderer set up the ring. */
++   dev->portwyn_status_in_ring = vn_ring_load_status(dev->primary_ring) &
++                                 VN_RING_STATUS_PORTWYN_REPORTS_LOSS;
++   vn_log(dev->instance, "PORTWYN_VENUS_PIPELINE_STATUS:enabled=1 ring=%d",
++          dev->portwyn_status_in_ring);
+    return VK_SUCCESS;
+ }
+ 
+@@ -97,6 +102,11 @@ vn_portwyn_status_probe(struct vn_device *dev)
+       return VK_SUCCESS;
+    if (p_atomic_read(&dev->portwyn_status_lost))
+       return VK_ERROR_DEVICE_LOST;
++   /* The bit covers every device of the instance: ask only when it is set. */
++   if (dev->portwyn_status_in_ring &&
++       !(vn_ring_load_status(dev->primary_ring) &
++         (VN_RING_STATUS_PORTWYN_DEVICE_LOST | VK_RING_STATUS_FATAL_BIT_MESA)))
++      return VK_SUCCESS;
+    VkResult result = vn_call_vkGetFenceStatus(dev->primary_ring,
+       vn_device_to_handle(dev), vn_fence_to_handle(dev->portwyn_status_fence));
+    if (result == VK_ERROR_DEVICE_LOST)

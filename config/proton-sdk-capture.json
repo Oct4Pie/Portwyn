@@ -1,0 +1,22 @@
+{
+  "id": "proton-sysprof-capture",
+  "version": "48.0-2",
+  "source_package": "sysprof",
+  "binary_package": "libsysprof-capture-4-dev:arm64",
+  "sdk_image": "registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:3a8199ffdd54c51f47e1b0d059e6fe583745214043f1f8c2e2e18377e72a3776",
+  "library": "files/lib/aarch64-linux-gnu/libsoup-3.0.so.0.7.4",
+  "static_input": "/usr/lib/aarch64-linux-gnu/libsysprof-capture-4.a",
+  "static_input_sha256": "b2370e749cc080ab450f4492073d8150c67697f5b1d7927d3240afea52380964",
+  "license": "BSD-2-Clause-Patent",
+  "notice": "tools/containers/sysprof-capture-copyright",
+  "notice_sha256": "72b439abd213b4943a336994b94c097013b4c984be3da0e9b0a3f01b17b0867f",
+  "base_url": "https://deb.debian.org/debian/pool/main/s/sysprof/",
+  "files": {
+    "sysprof_48.0-2.dsc": "8e67bfd77ba5d6405dd373625553fedb2d2147aa29268c5639e459727a787e8e",
+    "sysprof_48.0.orig.tar.xz": "1b0f0380f2f30708ba87829321a06fee1db36dfa87797bbf07f0a7acf4498d18",
+    "sysprof_48.0-2.debian.tar.xz": "212e0fb593e6d23ae74ebeca99d73bb9cc5c4bc23607dd384b7e5552a9cd6da6"
+  },
+  "archive": "portwyn-steamrt4-sysprof-48.0-2.tar",
+  "archive_sha256": "edc241af0d0f88d69e6f2646ac0c5ce0168c1cc28f94ea97843b72f44ed56e8d",
+  "archive_size": 1249280
+}

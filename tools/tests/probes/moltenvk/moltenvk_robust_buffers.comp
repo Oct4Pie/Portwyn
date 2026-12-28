@@ -1,0 +1,49 @@
+#version 450
+// CASE picks the way the buffers are declared. Results: see moltenvk_robust_buffers.c.
+#extension GL_EXT_nonuniform_qualifier : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) writeonly buffer Results { uint results[]; };
+layout(set = 0, binding = 1) readonly buffer Lanes { uvec2 lanes[]; }; // buffer, element
+
+#if CASE == 0 // std140 stride and an offset, uniform buffers
+layout(set = 1, binding = 0, std140) uniform Input { uint header; uint words[12]; } inputs[4];
+#define READ(b, i) inputs[b].words[i]
+#elif CASE == 1 // storage buffers and their length
+layout(set = 1, binding = 0, std430) buffer Input { uint words[]; } inputs[4];
+#define READ(b, i) inputs[b].words[i]
+#define LENGTH(b) inputs[b].words.length()
+#elif CASE == 2 // the same without a declared count
+layout(set = 1, binding = 0, std430) buffer Input { uint words[]; } inputs[];
+#define READ(b, i) inputs[nonuniformEXT(b)].words[i]
+#define LENGTH(b) inputs[nonuniformEXT(b)].words.length()
+#elif CASE == 3 // uniform buffers without a declared count
+layout(set = 1, binding = 0, std140) uniform Input { uvec4 header; uvec4 words[4]; } inputs[];
+#define READ(b, i) inputs[nonuniformEXT(b)].words[i].x
+#elif CASE == 4 // structures: a part of the last one can be in range
+struct Element { uvec4 first; uint parts[3]; uint after; uvec2 last; };
+layout(set = 1, binding = 0, std430) buffer Input { uint header; Element elements[]; } inputs[4];
+#define READ(b, i) inputs[b].elements[(i) >> 2].parts[(i) & 3u]
+#elif CASE == 5 // one buffer: matrices in structures, and a member behind them
+struct Element { mat4 m; uint tail; };
+layout(set = 1, binding = 0, std430) buffer Input { Element elements[]; } inputs;
+#define READ(b, i) (floatBitsToUint(inputs.elements[i].m[1].y) | inputs.elements[i].tail)
+#elif CASE == 6 // writes
+layout(set = 1, binding = 0, std430) buffer Input { uint words[]; } inputs[];
+#endif
+
+void main()
+{
+	uint lane = gl_GlobalInvocationID.x;
+	uvec2 at = lanes[lane];
+#if CASE == 6
+	inputs[nonuniformEXT(at.x)].words[at.y] = 7u;
+	atomicAdd(inputs[nonuniformEXT(at.x)].words[at.y], 1u);
+	inputs[nonuniformEXT(at.x)].words[at.y] += 1u;
+	results[lane] = 0u;
+#else
+	results[lane * 2u] = READ(at.x, at.y);
+#ifdef LENGTH
+	results[lane * 2u + 1u] = uint(LENGTH(at.x));
+#endif
+#endif
+}

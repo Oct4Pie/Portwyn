@@ -1,0 +1,39 @@
+From fb453fb92282aa8cc59ed1693eb86308cb44f36a Mon Sep 17 00:00:00 2001
+From: Mike Blumenkrantz <michael.blumenkrantz@gmail.com>
+Date: Fri, 30 Oct 2026 11:48:32 -0400
+Subject: [PATCH] zink: copy the spirv when compiling injected tcs
+
+reusing the in-place version can trigger a race if multiple threads
+are compiling different tcs shaders simultaneously
+
+should fix flakiness with KHR-GL46.tessellation_shader.tessellation_control_to_tessellation_evaluation.gl_PatchVerticesIn
+
+cc: mesa-stable
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45781>
+Base: Mesa 26.2.3 31e9a6b2e95e and 26.2.4 7b5c29eef7a7, after 0050. Upstream diff unchanged.
+Upstream: merged 2026-10-30, in 26.2.7 as 55b52697.
+
+diff --git a/src/gallium/drivers/zink/zink_compiler.c b/src/gallium/drivers/zink/zink_compiler.c
+index 0f7a28a..0b0e3fe 100644
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -6014,9 +6014,15 @@ struct zink_shader_object
+ zink_shader_tcs_compile(struct zink_screen *screen, struct zink_shader *zs, unsigned patch_vertices, bool can_shobj, struct zink_program *pg)
+ {
+    assert(zs->info.stage == MESA_SHADER_TESS_CTRL);
+-   /* shortcut all the nir passes since we just have to change this one word */
+-   zs->spirv->words[zs->spirv->tcs_vertices_out_word] = patch_vertices;
+-   return zink_shader_spirv_compile(screen, zs, NULL, can_shobj, pg);
++   /* shortcut all the nir passes since we just have to change this one word;
++    * patch a private copy since variants can be compiled from multiple threads
++    */
++   struct spirv_shader spirv = *zs->spirv;
++   spirv.words = mem_dup(zs->spirv->words, zs->spirv->num_words * sizeof(uint32_t));
++   spirv.words[spirv.tcs_vertices_out_word] = patch_vertices;
++   struct zink_shader_object obj = zink_shader_spirv_compile(screen, zs, &spirv, can_shobj, pg);
++   free(spirv.words);
++   return obj;
+ }
+ 
+ /* creating a passthrough tcs shader that's roughly:

@@ -1,0 +1,30 @@
+Subject: kk: avoid unsafe sparse mappings in Jurassic World Evolution 2
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 after Portwyn 0258.
+Upstream: https://github.com/fxgl/steamac/blob/583e05872e907cdaa342edb4bdb1b44c71a0b779/host/kosmickrisp/patches/0034-kk-residency-of-sparse-loads-through-texel-buffer-vi.patch
+          https://github.com/fxgl/steamac/issues/28
+          https://github.com/fxgl/steamac/issues/118
+          https://github.com/HansKristian-Work/vkd3d-proton/issues/2071
+This Metal 4 path is downstream of Mesa.
+Its mixed sparse binds aren't safe with Metal's sparse mappings.
+Limit the capability change to the affected executable.
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index cca300e..53de7e1 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1237,4 +1237,13 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+    kk_parse_environment_options(pdev);
+ 
++   /* Cobra maps mip tails and tiles in one sparse bind. Metal can fault on
++    * the first tile, and tier 1 alone still loses terrain. Let this game
++    * choose its ordinary resource path before it queries any capabilities. */
++   const char *app = instance->vk.app_info.app_name;
++   if (pdev->info.placement_sparse && app && !strcasecmp(app, "JWE2.exe")) {
++      pdev->info.placement_sparse = false;
++      fprintf(stderr, "PORTWYN_SPARSE_BINDING:app=JWE2.exe enabled=0\n");
++   }
++
+    struct vk_physical_device_dispatch_table dispatch_table;
+    vk_physical_device_dispatch_table_from_entrypoints(

@@ -1,0 +1,154 @@
+winegstreamer fixes made after our pin, and AV1 threads on ARM64.
+Base: ValveSoftware/wine 4c5e47d409a8 after 0021. 
+
+Valve: 1ac6851b, 12c16745, 2b0706d8, 92004637, 003a443e, 9766e4c4, fcb90cb0
+(leaks per stream). WineHQ: 774cb470c50 (uninitialised count), 63d79461bff
+and a9df023466b (video sticks after a seek).
+Local: dav1d gets the four threads on ARM64 that it already gets on x86-64.
+https://github.com/ValveSoftware/wine/commits/experimental_11.0
+https://gitlab.winehq.org/wine/wine/-/commits/master
+
+diff --git a/dlls/winegstreamer/media-converter/audioconvbin.c b/dlls/winegstreamer/media-converter/audioconvbin.c
+index 9857a0f..3d50a35 100644
+--- a/dlls/winegstreamer/media-converter/audioconvbin.c
++++ b/dlls/winegstreamer/media-converter/audioconvbin.c
+@@ -79,6 +79,7 @@ static gboolean audio_conv_bin_sink_event(GstPad *pad, GstObject *parent, GstEve
+         {
+             rate_caps = gst_caps_new_simple("audio/x-raw", "rate", G_TYPE_INT, override_rate, NULL);
+             g_object_set(bin->caps_setter, "caps", rate_caps, NULL);
++            gst_caps_unref(rate_caps);
+         }
+         else
+         {
+diff --git a/dlls/winegstreamer/media_source.c b/dlls/winegstreamer/media_source.c
+index 3dcb181..665407b 100644
+--- a/dlls/winegstreamer/media_source.c
++++ b/dlls/winegstreamer/media_source.c
+@@ -607,7 +607,11 @@ static HRESULT media_source_start(struct media_source *source, IMFPresentationDe
+         return E_OUTOFMEMORY;
+ 
+     if (FAILED(hr = IMFPresentationDescriptor_GetStreamDescriptorCount(descriptor, &count)))
++    {
+         WARN("Failed to get presentation descriptor stream count, hr %#lx\n", hr);
++        free(descriptors);
++        return hr;
++    }
+ 
+     for (i = 0; i < count; i++)
+     {
+diff --git a/dlls/winegstreamer/quartz_parser.c b/dlls/winegstreamer/quartz_parser.c
+index 0b77b97..50671bb 100644
+--- a/dlls/winegstreamer/quartz_parser.c
++++ b/dlls/winegstreamer/quartz_parser.c
+@@ -2331,7 +2331,7 @@ static HRESULT WINAPI GSTOutPin_DecideBufferSize(struct strmbase_source *iface,
+     {
+         MPEG1VIDEOINFO *format = (MPEG1VIDEOINFO *)pin->pin.pin.mt.pbFormat;
+         buffer_size = format->hdr.bmiHeader.biSizeImage;
+-        buffer_count = 8;
++        buffer_count = 30;
+     }
+     else if (IsEqualGUID(&pin->pin.pin.mt.formattype, &FORMAT_WaveFormatEx)
+             && (IsEqualGUID(&pin->pin.pin.mt.subtype, &MEDIASUBTYPE_PCM)
+diff --git a/dlls/winegstreamer/quartz_transform.c b/dlls/winegstreamer/quartz_transform.c
+index 5b4b9e7..63451f5 100644
+--- a/dlls/winegstreamer/quartz_transform.c
++++ b/dlls/winegstreamer/quartz_transform.c
+@@ -413,11 +413,29 @@ static HRESULT WINAPI transform_sink_receive(struct strmbase_sink *pin, IMediaSa
+     return S_OK;
+ }
+ 
++static HRESULT transform_sink_begin_flush(struct strmbase_sink *pin)
++{
++    struct transform *filter = impl_from_strmbase_filter(pin->pin.filter);
++    HRESULT hr;
++
++    TRACE("(%p)\n", pin);
++
++    hr = wg_transform_flush(filter->transform);
++
++    wg_sample_queue_flush(filter->sample_queue, true);
++
++    if (filter->source.pin.peer)
++        IPin_BeginFlush(filter->source.pin.peer);
++
++    return hr;
++}
++
+ static const struct strmbase_sink_ops sink_ops =
+ {
+     .base.pin_query_accept = transform_sink_query_accept,
+     .base.pin_query_interface = transform_sink_query_interface,
+     .pfnReceive = transform_sink_receive,
++    .sink_begin_flush = transform_sink_begin_flush,
+ };
+ 
+ static HRESULT transform_source_query_accept(struct strmbase_pin *pin, const AM_MEDIA_TYPE *mt)
+diff --git a/dlls/winegstreamer/wg_parser.c b/dlls/winegstreamer/wg_parser.c
+index 6f7920e..f27bae9 100644
+--- a/dlls/winegstreamer/wg_parser.c
++++ b/dlls/winegstreamer/wg_parser.c
+@@ -274,6 +274,8 @@ static NTSTATUS wg_parser_stream_enable(void *args)
+ 
+     pthread_mutex_lock(&parser->mutex);
+ 
++    if (stream->desired_caps)
++        gst_caps_unref(stream->desired_caps);
+     stream->desired_caps = wg_format_to_caps(format);
+     stream->enabled = true;
+ 
+@@ -619,6 +621,7 @@ static gboolean autoplug_query_cb(GstElement *bin, GstPad *child,
+ 
+         GST_INFO("Result %"GST_PTR_FORMAT, result);
+         gst_query_set_caps_result(query, result);
++        gst_caps_unref(result);
+ 
+         return TRUE;
+     }
+@@ -682,7 +685,7 @@ static void set_element_properties(GstElement *element)
+ 
+     if (strstr(name, "Dav1d"))
+     {
+-#if defined(__x86_64__)
++#if defined(__x86_64__) || defined(__aarch64__)
+         GST_DEBUG("%s found, setting n-threads to 4.", name);
+         g_object_set(element, "n-threads", G_GINT64_CONSTANT(4), NULL);
+ #else
+@@ -824,6 +827,8 @@ static gboolean sink_event_cb(GstPad *pad, GstObject *parent, GstEvent *event)
+             }
+ 
+             pthread_mutex_lock(&parser->mutex);
++            if (stream->current_caps)
++                gst_caps_unref(stream->current_caps);
+             stream->current_caps = gst_caps_ref(caps);
+             stream->fix_align = fix_nv12 || fix_yv12;
+             pthread_mutex_unlock(&parser->mutex);
+@@ -1123,6 +1128,14 @@ static void free_stream(struct wg_parser_stream *stream)
+         if (stream->tags[i])
+             g_free(stream->tags[i]);
+     }
++
++    if (stream->codec_caps)
++        gst_caps_unref(stream->codec_caps);
++    if (stream->current_caps)
++        gst_caps_unref(stream->current_caps);
++    if (stream->desired_caps)
++        gst_caps_unref(stream->desired_caps);
++
+     free(stream);
+ }
+ 
+diff --git a/dlls/winegstreamer/wm_reader.c b/dlls/winegstreamer/wm_reader.c
+index d305ae3..0b5d747 100644
+--- a/dlls/winegstreamer/wm_reader.c
++++ b/dlls/winegstreamer/wm_reader.c
+@@ -128,7 +128,10 @@ static ULONG WINAPI output_props_Release(IWMOutputMediaProps *iface)
+     TRACE("%p decreasing refcount to %lu.\n", props, refcount);
+ 
+     if (!refcount)
++    {
++        CoTaskMemFree(props->mt.pbFormat);
+         free(props);
++    }
+ 
+     return refcount;
+ }

@@ -1,0 +1,50 @@
+Subject: kk: keep the vertex order of unrolled geometry input
+
+The unroll puts the provoking vertex of each primitive first. A converted
+geometry shader reads the vertices in order, so with the last vertex provoking
+it got fans, strips with restarts and strips with adjacency rotated.
+
+A draw without indices kept the restart index of an earlier draw, or 0. With
+restart enabled, the unroll then dropped a vertex.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0351.
+Upstream: main leaves the restart index too. It has no shader converter path.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -4204,8 +4204,21 @@ rewrite:
+ static bool
+ kk_unroll_msc_input(struct kk_cmd_buffer *cmd, struct kk_draw_command *data, bool patches)
+ {
+-   if (!patches)
+-      return kk_unroll_geometry(cmd, data);
++   if (!patches) {
++      /* A geometry shader reads these vertices in order, but with the last one
++       * provoking the unroll rotates each primitive. Fans and strips with
++       * adjacency have another order then, and three rotations undo it. */
++      const bool rotated = !data->flatshade_first &&
++                           (data->prim == MESA_PRIM_TRIANGLE_FAN ||
++                            data->prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY);
++      for (unsigned i = 0; i < (rotated ? 3 : 1); i++) {
++         data->flatshade_first = !rotated;
++         if (!kk_unroll_geometry(cmd, data))
++            return false;
++      }
++      data->flatshade_first = true;
++      return true;
++   }
+ 
+    /* Widen a patch list one index at a time. Patch lists do not restart. */
+    data->prim = MESA_PRIM_POINTS;
+@@ -4363,7 +4376,8 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    kk_fit_render_target(cmd);
+    kk_flush_gfx_state_without_root(cmd);
+ 
+-   data->restart = dyn->ia.primitive_restart_enable;
++   /* The restart index is left from another draw or 0 without an index buffer. */
++   data->restart = dyn->ia.primitive_restart_enable && data->indexed;
+    data->restart_index = dyn->ia.primitive_restart_index;
+    data->flatshade_first =
+       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;

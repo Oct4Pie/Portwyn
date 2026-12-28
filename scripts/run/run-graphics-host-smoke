@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/../.." && pwd)
+export VIRGL_VULKAN_LIBRARY="$project_dir/build/runtime/moltenvk/libMoltenVK.dylib"
+build_dir="$project_dir/build/upstream/virglrenderer/build-portwyn"
+lib_dir="$build_dir/src"
+server="$build_dir/server/virgl_render_server"
+dxmt="$project_dir/build/runtime/dxmt/lib/libdxmt-native.dylib"
+
+cd "$project_dir"
+scripts/build/host/build-dxmt-host
+scripts/build/host/build-venus-host
+PORTWYN_VIRGL_LIB_DIR="$lib_dir" \
+    cargo build -p portwyn-vmm -p portwyn-cli --features portwyn-vmm/venus
+NPT_BACKEND=dxmt \
+NPT_D3D11_LIBRARY_PATH="$dxmt" \
+NPT_DXGI_LIBRARY_PATH="$dxmt" \
+RENDER_SERVER_EXEC_PATH="$server" \
+DYLD_LIBRARY_PATH="$project_dir/build/runtime/epoxy/lib:$project_dir/build/runtime/moltenvk:$lib_dir:$project_dir/build/runtime/dxmt/lib:/opt/homebrew/lib" \
+    target/debug/portwyn-vmm venus-host-smoke
+target/debug/portwyn host audit \
+    target/debug/portwyn-vmm \
+    "$lib_dir/libvirglrenderer.1.dylib" \
+    "$server" \
+    "$dxmt" \
+    "$project_dir/build/runtime/moltenvk/libMoltenVK.dylib" \
+    "$project_dir/build/runtime/epoxy/lib/libepoxy.0.dylib"

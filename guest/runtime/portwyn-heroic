@@ -1,0 +1,378 @@
+#!/usr/bin/python3 -I
+"""Start Heroic (Epic, GOG and Amazon games) on Portwyn's routed Proton.
+
+  portwyn-heroic start [URL]   seed missing defaults, get Heroic ready, run it
+  portwyn-heroic seed          only seed missing defaults
+  portwyn-heroic library       installed Windows games as JSON
+  portwyn-heroic umu-run ...   Heroic's umu launcher, served by Portwyn's Proton
+
+Heroic isn't in the image: the first start asks the Mac for the pinned
+package and the root service installs it (portwyn-heroic-package).
+Seeding writes only keys the player hasn't set, so their own choices win,
+and lists Portwyn Proton as a folder in Heroic's tools/proton, so Heroic
+finds a Proton and never downloads its own.
+Heroic 2.22 defaults to launching Proton games through umu-run; the adapter on
+Heroic's PATH maps umu's verbs to the same Proton entry point Steam uses,
+so umu and the Steam Runtime are never downloaded.
+"""
+import fcntl
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+import threading
+import time
+
+PROTON = '/opt/portwyn/steam-compat/proton'
+PROTON_NAME = 'Portwyn Proton'
+ADAPTER_DIR = '/usr/local/lib/portwyn/heroic'
+# PROTON_VERB values umu accepts (umu_run.py); anything else is its default.
+PROTON_VERBS = ('waitforexitandrun', 'run', 'runinprefix', 'destroyprefix', 'getcompatpath', 'getnativepath')
+READY = 'Getting Heroic ready…'
+INSTALLING = 'Installing Heroic…'
+# The progress window's title; labwc-rc.xml centres windows with it.
+WINDOW_TITLE = 'Getting Heroic Ready'
+# Heroic's Electron takes its Wayland app_id from this, and the dock pin,
+# the desktop entry and the progress window all use the same `heroic`.
+APP_ID = 'heroic'
+OFFLINE = 'Heroic needs an internet connection the first time.'
+FAILED = 'Heroic couldn’t be downloaded. Try again later.'
+
+
+def proton_entry(home):
+    # Heroic names a tools/proton folder after itself; it would list a
+    # customWinePaths entry as "Custom Proton - <path>" and rename the choice.
+    return Path(home) / '.config/heroic/tools/proton' / PROTON_NAME
+
+
+def defaults(home):
+    return {
+        'wineVersion': {'bin': str(proton_entry(home) / 'proton'), 'name': PROTON_NAME, 'type': 'proton'},
+        'checkForUpdatesOnStartup': False,
+        'analyticsOptIn': False,
+        'hideChangelogsOnStartup': True,
+        # Portwyn's Proton routes graphics itself and has no anti-cheat runtimes.
+        'autoInstallDxvk': False,
+        'autoInstallVkd3d': False,
+        'autoInstallDxvkNvapi': False,
+        'eacRuntime': False,
+        'battlEyeRuntime': False,
+        'showValveProton': False,
+        'downloadProtonToSteam': False,
+        'defaultWinePrefixDir': str(Path(home) / 'Games/Heroic/Prefixes'),
+    }
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile('w', dir=path.parent, prefix='.portwyn-', delete=False) as stream:
+        json.dump(value, stream, indent=2)
+        stream.write('\n')
+    os.replace(stream.name, path)
+
+
+def link_proton(home):
+    """Add Portwyn Proton to Heroic's Proton folders unless that name is taken."""
+    entry = proton_entry(home)
+    if os.path.lexists(entry):
+        return False
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(Path(PROTON).parent, entry)
+    return True
+
+
+def seed(home):
+    """Add missing defaults to Heroic's global config; never overwrite."""
+    link_proton(home)
+    # Heroic's default install folder; it warns "might not be writable" until it exists.
+    (Path(home) / 'Games/Heroic').mkdir(parents=True, exist_ok=True)
+    path = Path(home) / '.config/heroic/config.json'
+    # A no-follow, capped read; a damaged or linked file stays Heroic's.
+    current = store_adapter()['read_json'](path) if os.path.lexists(path) else {}
+    if not isinstance(current, dict):
+        return False
+    settings = current.setdefault('defaultSettings', {})
+    if not isinstance(settings, dict):
+        return False
+    current.setdefault('version', 'v0')
+    missing = {k: v for k, v in defaults(home).items() if k not in settings}
+    if not missing and path.exists():
+        return False
+    settings.update(missing)
+    write_json(path, current)
+    return True
+
+
+def identity():
+    return runpy.run_path(str(Path(__file__).resolve().with_name('portwyn-title-key')))
+
+
+def store_adapter():
+    return runpy.run_path(str(Path(__file__).resolve().with_name('portwyn-store-heroic')))
+
+
+def library(home):
+    keys = identity()
+    games = store_adapter()['installed_games'](home, lambda store, app: keys['make'](store, app) is not None)
+    for game in games:
+        game['title_id'] = keys['make'](game['store'], game['app'])
+        game['art'] = str(game['art']) if game['art'] else None
+    return games
+
+
+def package():
+    return runpy.run_path(str(Path(__file__).resolve().with_name('portwyn-heroic-package')))
+
+
+class ConsoleProgress:
+    def show(self, text):
+        print('PORTWYN_HEROIC_PROGRESS:' + text, file=sys.stderr, flush=True)
+
+    def fail(self, text):
+        print('PORTWYN_HEROIC_FAILED:' + text, file=sys.stderr, flush=True)
+
+
+def prepare(home, ui, pkg=None, settings=None, control=None, root=None, service=None, pin=None,
+            clock=time.monotonic, sleep=time.sleep, first_reply=30, stall=600):
+    """The Heroic program to run, getting it ready first if needed.
+
+    Returns None after telling the player why it can't start, or quietly
+    when another start is already getting Heroic ready."""
+    pkg = pkg or package()
+    settings = settings or pkg['SETTINGS']
+    control = control or pkg['CONTROL']
+    root = root or pkg['ROOT']
+    service = service or pkg['ask_install']
+    try:
+        pin = pin or pkg['read_pin']()
+    except (OSError, ValueError):
+        ui.fail(FAILED)
+        return None
+    ready = pkg['installed'](root, pin)
+    if ready:
+        return ready
+    deb = pkg['package_path'](pin, settings)
+    older = pkg['current'](root)
+    if older and not deb.is_file():
+        # An update is on its way; play with the installed version.
+        try:
+            pkg['request'](control)
+        except OSError:
+            pass
+        return older
+    try:
+        state = Path(home) / '.local/share/portwyn'
+        state.mkdir(parents=True, exist_ok=True)
+        lock = open(state / '.heroic-prepare', 'a')
+    except OSError:
+        ui.fail(FAILED)
+        return None
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        if not deb.is_file():
+            ui.show(f'{READY} 0%')
+            try:
+                nonce = pkg['request'](control)
+            except OSError:
+                ui.fail(FAILED)
+                return None
+            deadline = clock() + first_reply
+            last = None
+            while True:
+                if getattr(ui, 'cancelled', False):
+                    return None
+                status = pkg['read_status'](nonce, settings)
+                if status and status != last:
+                    # Only progress extends the wait; a status file the Mac
+                    # stopped updating must still time out.
+                    deadline = clock() + stall
+                    last = status
+                if status:
+                    phase, done, total = status
+                    if phase == 'downloading':
+                        ui.show(f'{READY} {done * 100 // total}%')
+                    elif phase == 'ready':
+                        break
+                    else:
+                        ui.fail(OFFLINE if phase == 'offline' else FAILED)
+                        return None
+                if clock() > deadline:
+                    ui.fail(FAILED)
+                    return None
+                sleep(0.5)
+        ui.show(f'{INSTALLING} 0%')
+        try:
+            reply = service(progress=lambda percent: ui.show(f'{INSTALLING} {percent}%'))
+        except OSError as error:
+            reply = 'unreachable:' + type(error).__name__
+        if getattr(ui, 'cancelled', False):
+            return None
+        program = pkg['installed'](root, pin) if reply == 'ready' else None
+        if program is None:
+            print('PORTWYN_HEROIC_INSTALL_FAILED:' + reply, file=sys.stderr)
+            ui.fail(FAILED)
+        return program
+
+
+def with_window(work):
+    """Run `work(ui)` while a small window shows its progress text.
+
+    The window appears only if `work` shows something, so an installed
+    Heroic starts without it."""
+    try:
+        import gi
+        gi.require_version('Gtk', '3.0')
+        from gi.repository import GLib, Gtk
+    except (ImportError, ValueError):
+        return work(ConsoleProgress())
+    # The dock shows the window under Heroic's own entry.
+    GLib.set_prgname(APP_ID)
+    if not Gtk.init_check()[0]:
+        return work(ConsoleProgress())
+    window = Gtk.Window(title=WINDOW_TITLE)
+    window.set_resizable(False)
+    window.set_position(Gtk.WindowPosition.CENTER)
+    label = Gtk.Label()
+    label.set_margin_top(24)
+    label.set_margin_bottom(24)
+    label.set_margin_start(32)
+    label.set_margin_end(32)
+    label.set_width_chars(30)
+    window.add(label)
+    outcome = {}
+
+    def update(text):
+        if not progress.cancelled:
+            label.set_text(text)
+            window.show_all()
+        return False
+
+    class Window:
+        cancelled = False
+
+        def show(self, text):
+            GLib.idle_add(update, text)
+
+        def fail(self, text):
+            outcome['message'] = text
+
+    def finish():
+        window.destroy()
+        if not progress.cancelled and outcome.get('message'):
+            dialog = Gtk.MessageDialog(text=outcome['message'], message_type=Gtk.MessageType.INFO,
+                                       buttons=Gtk.ButtonsType.OK, title='Heroic')
+            dialog.run()
+            dialog.destroy()
+        Gtk.main_quit()
+        return False
+
+    progress = Window()
+
+    def close(*_args):
+        # Closing the window cancels; clicking Heroic again starts over.
+        progress.cancelled = True
+        window.hide()
+        return True
+
+    window.connect('delete-event', close)
+
+    def run():
+        try:
+            outcome['program'] = work(progress)
+        except Exception as error:
+            print('PORTWYN_HEROIC_PREPARE_FAILED:' + type(error).__name__, file=sys.stderr)
+            outcome['message'] = FAILED
+        GLib.idle_add(finish)
+
+    threading.Thread(target=run, daemon=True).start()
+    Gtk.main()
+    return None if progress.cancelled else outcome.get('program')
+
+
+def umu_run(argv, env):
+    """umu-run EXE [ARGS] with PROTON_VERB; `createprefix` makes the prefix."""
+    if not argv:
+        print('usage: umu-run PROGRAM [ARGUMENTS]', file=sys.stderr)
+        return 2
+    if argv[0] == 'winetricks':
+        print('Winetricks is not available in Portwyn.', file=sys.stderr)
+        return 1
+    env = dict(env, PORTWYN_HEROIC='1')
+    proton = Path(PROTON)
+    selected = env.get('PROTONPATH')
+    if selected and Path(selected).resolve() != proton.parent.resolve():
+        print('Choose Portwyn Proton in Heroic’s game settings.', file=sys.stderr)
+        return 2
+    prefix = env.get('STEAM_COMPAT_DATA_PATH') or env.get('WINEPREFIX')
+    if not prefix or not Path(prefix).is_absolute():
+        print('PORTWYN_HEROIC: an absolute game prefix is required', file=sys.stderr)
+        return 2
+    env['STEAM_COMPAT_DATA_PATH'] = prefix
+    # The store runners omit PROTON_VERB. runWineCommand sets it explicitly,
+    # including waitforexitandrun for a sideloaded game.
+    verb = env.get('PROTON_VERB', 'waitforexitandrun')
+    verb = verb if verb in PROTON_VERBS else 'waitforexitandrun'
+    if argv in (['createprefix'], ['']):
+        command = [str(proton), 'prepareprefix']
+    else:
+        command = [str(proton), verb, *argv]
+    os.execve(command[0], command, env)
+    return 127
+
+
+def start(argv, env, ready=None):
+    home = env.get('HOME') or str(Path.home())
+    try:
+        seed(home)
+    except OSError as error:
+        print('PORTWYN_HEROIC_SEED_FAILED:' + type(error).__name__, file=sys.stderr)
+    program = (ready or (lambda: with_window(lambda ui: prepare(home, ui))))()
+    if program is None:
+        return 1
+    env = dict(env)
+    env['CHROME_DESKTOP'] = APP_ID + '.desktop'
+    env['PORTWYN_HEROIC'] = '1'
+    env['PATH'] = ADAPTER_DIR + os.pathsep + env.get('PATH', '/usr/bin:/bin')
+    env.pop('GTK_THEME', None)
+    command = [str(program), *argv]
+    if ready is None:
+        share = Path('/mnt/mac/Shared/PortwynLogs')
+        log = share / 'launcher/heroic.log' if os.path.ismount(share.parent) else (
+            Path(home) / '.local/state/portwyn/heroic.log')
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        else:
+            command = ['/usr/bin/python3', '-I', '/usr/local/bin/portwyn-run-logged',
+                       '--startup-error-dialog', '/usr/local/bin/portwyn-quick-settings',
+                       'Couldn’t Start Heroic', str(log), *command]
+    os.execve(command[0], command, env)
+    return 127
+
+
+def main(argv):
+    command, rest = (argv[1], argv[2:]) if len(argv) > 1 else ('', [])
+    home = os.environ.get('HOME') or str(Path.home())
+    if command == 'start':
+        return start(rest, os.environ)
+    if command == 'seed' and not rest:
+        seed(home)
+        return 0
+    if command == 'library' and not rest:
+        json.dump(dict(schema_version=1, games=library(home)), sys.stdout)
+        sys.stdout.write('\n')
+        return 0
+    if command == 'umu-run':
+        return umu_run(rest, dict(os.environ))
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

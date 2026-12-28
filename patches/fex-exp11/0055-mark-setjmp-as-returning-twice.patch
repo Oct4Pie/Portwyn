@@ -1,0 +1,21 @@
+Subject: Mark SetJump as returning twice
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0054
+Upstream: https://github.com/FEX-Emu/FEX/issues/6254 (open, same cause and fix)
+
+Clang reused stack slots that EmitJITCode reads again after a restart.
+
+diff --git a/FEXCore/include/FEXCore/Utils/LongJump.h b/FEXCore/include/FEXCore/Utils/LongJump.h
+index df8e4b7..54685b2 100644
+--- a/FEXCore/include/FEXCore/Utils/LongJump.h
++++ b/FEXCore/include/FEXCore/Utils/LongJump.h
+@@ -33,7 +33,8 @@ struct JumpBuf {
+ };
+ #endif
+ 
+-[[nodiscard]] FEX_DEFAULT_VISIBILITY uint64_t SetJump(JumpBuf& Buffer);
++// returns_twice keeps the compiler from reusing the stack slots of values that are read again after a jump.
++[[nodiscard, gnu::returns_twice]] FEX_DEFAULT_VISIBILITY uint64_t SetJump(JumpBuf& Buffer);
+ [[noreturn]] FEX_DEFAULT_VISIBILITY void LongJump(const JumpBuf& Buffer, uint64_t Value);
+ FEX_DEFAULT_VISIBILITY void ManuallyLoadJumpBuf(const JumpBuf& Buffer, uint64_t Value, uint64_t* GPRs, __uint128_t* FPRs, uint64_t* PC);
+ } // namespace FEXCore::UncheckedLongJump

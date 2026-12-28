@@ -1,0 +1,663 @@
+#!/bin/sh
+set -eu
+
+if test "$#" -lt 1; then
+    echo "usage: proton-run /path/to/program.exe [arguments...]" >&2
+    exit 2
+fi
+
+proton=/opt/portwyn/proton
+launcher_dir=${PORTWYN_STEAM_TOOL_ROOT:-/usr/local/bin}
+profile_env=/usr/local/lib/portwyn/graphics-profile-env
+test -z "${PORTWYN_STEAM_TOOL_ROOT:-}" || profile_env="$PORTWYN_STEAM_TOOL_ROOT/graphics-profile-env"
+# Runs a helper from its compiled copy when the runtime has one.
+run_helper='python3 -I'
+test ! -f "$launcher_dir/portwyn-py" || run_helper="python3 -I $launcher_dir/portwyn-py"
+# Seconds since boot, beside the boot phases in the session log.
+launch_phase() {
+    if { read -r uptime _ < /proc/uptime; } 2>/dev/null; then echo "PORTWYN_LAUNCH_PHASE:$1:$uptime" >&2; fi
+}
+# Notices go to the log share together: each write starts a Python process.
+portwyn_pending_notices=
+flush_notices() {
+    test -n "$portwyn_pending_notices" || return 0
+    if test -f "$launcher_dir/portwyn-game-diagnostics"; then
+        $run_helper "$launcher_dir/portwyn-game-diagnostics" publish-route "$portwyn_pending_notices"
+    fi
+    portwyn_pending_notices=
+}
+route_notice() {
+    printf '%s\n' "$*" >&2
+    portwyn_pending_notices="$portwyn_pending_notices$*
+"
+}
+route_rejected() {
+    route_notice "$@"
+    flush_notices
+    exit 2
+}
+launch_phase start
+steam_verb=
+shader_replay=0
+if test "$1" = --heroic-helper; then
+    shift
+    verb=${1:?Heroic verb required}
+    shift
+    export PROTON_USE_ARM64=1
+    : "${STEAM_COMPAT_DATA_PATH:?Heroic must pass the compatdata path}"
+    mkdir -p "$STEAM_COMPAT_DATA_PATH"
+    # winepath and registry queries return data to Heroic over stdout.
+    export PROTON_LOG=0
+    unset WINEPREFIX
+    case "$verb" in
+        prepareprefix|destroyprefix|getcompatpath|getnativepath)
+            exec python3 "$proton/proton" "$verb" "$@" ;;
+        run|runinprefix|waitforexitandrun)
+            if ! test -f "$STEAM_COMPAT_DATA_PATH/pfx/system.reg"; then
+                python3 "$proton/proton" prepareprefix >&2
+            fi
+            if test -f "${1:-}"; then
+                exec $run_helper "$launcher_dir/portwyn-game-diagnostics" proton-helper "$proton/proton" runinprefix "$@"
+            fi
+            exec python3 "$proton/proton" runinprefix "$@" ;;
+        *) exit 2 ;;
+    esac
+fi
+if test "$1" = --shader-replay; then
+    shader_replay=1
+    export STEAM_COMPAT_APP_ID=${2:?replay requires title ID}
+    shift 2
+    # Reuse the Steam settings/title resolver below, without entering Wine.
+    steam_verb=shader-replay
+fi
+if test "$1" = --steam; then
+    shift
+    steam_verb=${1:?Steam verb required}
+    shift
+    case "$steam_verb" in
+        run|waitforexitandrun|runinprefix) ;;
+        *) exec python3 "$proton/proton" "$steam_verb" "$@" ;;
+    esac
+fi
+program=$1
+shift
+
+# Heroic and umu prepare a prefix with Wine's own programs by bare name
+# (`run wineboot --init`, `runinprefix cmd /c winepath -u ...`). They get
+# the base environment below but no game route, cache or session.
+wine_builtin=0
+case "$steam_verb:$program" in
+    run:*/*|waitforexitandrun:*/*|runinprefix:*/*) ;;
+    run:*|waitforexitandrun:*|runinprefix:*)
+        if ! test -e "$program"; then
+            case "$(printf '%s' "$program" | tr '[:upper:]' '[:lower:]')" in
+                wineboot|wineboot.exe|reg|reg.exe|regedit|regedit.exe|sc|sc.exe|cmd|cmd.exe|\
+                winepath|winepath.exe|winecfg|winecfg.exe|explorer|explorer.exe|start|start.exe|\
+                msiexec|msiexec.exe|rundll32|rundll32.exe|taskkill|taskkill.exe|tasklist|tasklist.exe|\
+                control|control.exe|wineconsole|wineconsole.exe|notepad|notepad.exe|\
+                taskmgr|taskmgr.exe|uninstaller|uninstaller.exe) wine_builtin=1 ;;
+            esac
+        fi ;;
+esac
+test "$steam_verb" != runinprefix || test "$wine_builtin" = 1 || {
+    # A real program through runinprefix skips Proton's prefix update; keep
+    # it on the routed path instead.
+    steam_verb=run
+}
+
+if test "$wine_builtin" = 0; then
+case "$program" in
+    /*) ;;
+    *) program="$(pwd)/$program" ;;
+esac
+
+# Steam's observer shows why a Steam game was refused. Nothing watches a
+# program opened from the desktop, so its refusal opens the dialog itself.
+if test -z "$steam_verb" && test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}"; then
+    unset PORTWYN_STEAM_ROUTE_NOTICE_ID
+    launch_id=$(tr -d - 2>/dev/null </proc/sys/kernel/random/uuid) || launch_id=
+    test -z "$launch_id" || export PORTWYN_STEAM_ROUTE_NOTICE_ID="$launch_id"
+    export PORTWYN_STEAM_ROUTE_NOTICE_DIRECT=1
+    export PORTWYN_STEAM_ROUTE_NOTICE_PROGRAM="${program##*/}"
+else
+    unset PORTWYN_STEAM_ROUTE_NOTICE_DIRECT
+fi
+# Proton replaces this shell, so an exit here means that nothing started.
+launch_ended() {
+    launch_status=$?
+    trap - EXIT
+    # 130 and 143: the player stopped it.
+    if test "$launch_status" != 0 && test "$launch_status" != 130 && test "$launch_status" != 143 &&
+       test -f "$launcher_dir/portwyn-game-diagnostics"; then
+        $run_helper "$launcher_dir/portwyn-game-diagnostics" launch-failed || :
+    fi
+    exit "$launch_status"
+}
+test "$shader_replay" = 1 || trap launch_ended EXIT
+
+test -f "$program" || {
+    echo "program not found: $program" >&2
+    exit 1
+}
+fi
+
+# Steam uses these small Windows programs to discover shader-cache buckets.
+# They aren't games: their caller-owned Mesa output must stay in Steam's
+# temporary discovery directory, and they must not run a game warm-up.
+steam_driver_probe=0
+unset PORTWYN_STEAM_DRIVER_PROBE
+case "${program##*/}" in
+    d3ddriverquery.exe|d3ddriverquery32.exe|d3ddriverquery64.exe)
+        if test -n "$steam_verb"; then
+            steam_driver_probe=1
+            export PORTWYN_STEAM_DRIVER_PROBE=1
+            # Steam parses this program's stdout. Proton logging captures that
+            # stream, so even optional game diagnostics must stay off here.
+            export PORTWYN_CRASH_DIAGNOSTICS=0 PROTON_LOG=0 WINEDEBUG=-all
+        fi
+        ;;
+esac
+
+# The measurement harness runs as root and therefore retains its historical
+# location. A desktop or Steam launch arrives with HOME=/home/portwyn; do
+# not replace it, or prefixes, Steam discovery and shader caches become
+# root-owned halfway through an otherwise unprivileged session.
+export HOME="${HOME:-/root}"
+# Desktop launches set a per-game prefix so one game's installer cannot
+# corrupt another's. An unset value keeps the original shared prefix, which
+# the host measurement harness still relies on.
+export STEAM_COMPAT_DATA_PATH="${STEAM_COMPAT_DATA_PATH:-/var/lib/portwyn/proton-prefix}"
+# Steam supplies its own client directory for library launches. Preserve it:
+# replacing it with the historical empty stub breaks Steam's compatibility-tool
+# contract. Standalone portable executables retain the stub as a deliberately
+# offline client directory until the real Steam workflow owns the prefix.
+if test -z "${STEAM_COMPAT_CLIENT_INSTALL_PATH:-}"; then
+    if test -d "$HOME/.local/share/Steam"; then
+        export STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.local/share/Steam"
+    else
+        export STEAM_COMPAT_CLIENT_INSTALL_PATH=/opt/portwyn/steam-stub
+    fi
+fi
+# One identity for every store (portwyn-title-key): steam-<id>, epic-<appName>,
+# gog-<id>, amazon-<id>, or exe-<sha256> for a program with no store.
+title_id= title_storage_id=
+if test "$wine_builtin" = 0 && test -f "$launcher_dir/portwyn-title-key"; then
+    # A replay names its app; the replayer is not the app whose pipelines are prepared.
+    replay_title=
+    test "$shader_replay" = 0 || replay_title=$STEAM_COMPAT_APP_ID
+    title_shell=$($run_helper "$launcher_dir/portwyn-title-key" shell "$replay_title" "$program") || exit 2
+    eval "$title_shell"
+fi
+test "${PORTWYN_STEAM_ROUTE_NOTICE_DIRECT:-}" != 1 ||
+    export PORTWYN_STEAM_ROUTE_NOTICE_APPID="$title_storage_id"
+# Heroic points Proton logs at home. Use the same shared log directory as Steam.
+if test "${PORTWYN_HEROIC:-0}" = 1; then
+    export PROTON_LOG_DIR=/mnt/mac/Shared/PortwynLogs/proton
+    # Only Steam assigns Steam IDs, including when Heroic opened via Steam.
+    export SteamAppId=0 SteamGameId=0 STEAM_COMPAT_APP_ID=0
+fi
+# Steam names the game to the game alone; its setup helpers, installers and
+# probes get neither ID. Adding one makes Proton's steam.exe register the
+# helper as the running game, and Steam then won't start the game itself.
+steam_helper=$steam_driver_probe
+unset PORTWYN_STEAM_HELPER
+if test -n "$steam_verb" && test "$shader_replay" = 0 &&
+   test -n "${PORTWYN_STEAM_TOOL_ROOT:-}" && test -z "${SteamAppId:-}${SteamGameId:-}"; then
+    steam_helper=1
+fi
+if test "$steam_helper" = 1; then
+    export PORTWYN_STEAM_HELPER=1
+else
+    export SteamAppId="${SteamAppId:-480}"
+    export SteamGameId="${SteamGameId:-$SteamAppId}"
+fi
+export PROTON_USE_ARM64=1
+# Xalia lets a controller drive launcher windows. It starts beside every game.
+if test -z "${PROTON_USE_XALIA+set}"; then
+    export PROTON_USE_XALIA=0
+    for pad in /dev/input/js*; do
+        if test -e "$pad"; then unset PROTON_USE_XALIA; fi
+    done
+fi
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
+export WINEDLLOVERRIDES='d3d11=n;dxgi=n'
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+# FEX's disk cache stays off unless a launch selects a namespace: the
+# persistent per-title namespace below (portwyn.fex_cache=persistent) or the
+# root-owned validator's bounded tmpfs namespace.
+export FEX_DISKCACHE="${FEX_DISKCACHE:-0}"
+if test "$wine_builtin" = 1; then
+    exec python3 "$proton/proton" "$steam_verb" "$program" "$@"
+fi
+# A launch consumes one complete host policy generation. The old env file is
+# only a fallback for hosts that have not published a snapshot yet.
+live_routes=/mnt/mac/Shared/PortwynSettings/graphics-routes.env
+policy_snapshot=/mnt/mac/Shared/PortwynSettings/graphics-title-routes.json
+boot_cmdline=$(cat /proc/cmdline 2>/dev/null || true)
+settings_reported_gpu= settings_shader_model= settings_feature_level=
+# These are outputs from this launch's validated title snapshot, never inputs
+# inherited from a different launcher or game process.
+unset title_reported_gpu program_apis
+unset PORTWYN_TITLE_REPORTED_GPU PORTWYN_TITLE_D3D12_SHADER_MODEL PORTWYN_TITLE_D3D12_FEATURE_LEVEL PORTWYN_FRAME_RATE_LIMIT PORTWYN_FRAME_RATE_AUTO PORTWYN_DXGI_FRAME_RATE
+unset PORTWYN_GRAPHICS_POLICY_GENERATION PORTWYN_RETINA_RESOLUTION PORTWYN_UPSCALING PORTWYN_DIRECT_SCANOUT
+unset PORTWYN_ROUTE_TITLE_ID PORTWYN_ROUTE_LAUNCH_TOKEN PORTWYN_ROUTE_KEEP_D3D10 PORTWYN_ROUTE_KEEP_D3D11
+# A shader replay is not a launch of its game: no route identity or window class.
+if test "$shader_replay" = 0; then
+    export PORTWYN_ROUTE_TITLE_ID="$title_id" PORTWYN_GAME_WINDOW_CLASS="${title_window_class:-}"
+else
+    unset PORTWYN_GAME_WINDOW_CLASS
+fi
+for api in VULKAN OPENGL D3D8 D3D9 D3D10 D3D11 D3D12; do
+    unset "PORTWYN_API_${api}_STATE"
+    unset "PORTWYN_API_${api}_REQUESTED" "PORTWYN_ACK_${api}"
+done
+# Steam's policy sanitizes renderer variables. Restore the trusted boot lane
+# here too, so direct desktop launches survive an equally sparse environment.
+for word in $boot_cmdline; do
+    case "$word" in
+        portwyn.vulkan_lane=*) export PORTWYN_VULKAN_LANE="${PORTWYN_VULKAN_LANE:-${word#*=}}" ;;
+        portwyn.desktop_profile=*) export PORTWYN_DESKTOP_PROFILE="${PORTWYN_DESKTOP_PROFILE:-${word#*=}}" ;;
+        portwyn.vulkan_lane_qualified=*) export PORTWYN_VULKAN_LANE_QUALIFIED="${PORTWYN_VULKAN_LANE_QUALIFIED:-${word#*=}}" ;;
+        # Validate session defaults now; apply them after the title snapshot
+        # so an explicit title choice can override or disable a session spoof.
+        portwyn.reported_gpu=*)
+            ids=${word#*=}
+            case "$ids" in
+                [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+                *) route_rejected "PORTWYN_GAME_PROFILE_REJECTED:requested=reported-gpu-$ids:actual=none:reason=invalid-settings-gpu-identity" ;;
+            esac
+            settings_reported_gpu=$ids ;;
+        portwyn.d3d12_shader_model=*)
+            model=${word#*=}
+            case "$model" in
+                6_6) ;;
+                *) route_rejected "PORTWYN_GAME_PROFILE_REJECTED:requested=shader-model-$model:actual=none:reason=invalid-settings-shader-model" ;;
+            esac
+            settings_shader_model=$model ;;
+        portwyn.d3d12_feature_level=*)
+            level=${word#*=}
+            case "$level" in
+                12_0|12_1) ;;
+                *) route_rejected "PORTWYN_GAME_PROFILE_REJECTED:requested=feature-level-$level:actual=none:reason=invalid-settings-feature-level" ;;
+            esac
+            settings_feature_level=$level ;;
+    esac
+done
+# Explicit standalone launch choices win over the saved policy; inherited
+# boot choices do not. Steam routes come exclusively from the host snapshot.
+portwyn_launch_overrides_route() {
+    test -z "$steam_verb" || return 1
+    key=$1
+    eval "current_set=\${$key+x}"
+    test "$current_set" = x || return 1
+    api=${key#PORTWYN_API_}
+    api=$(printf '%s' "${api%_PROFILE}" | tr '[:upper:]' '[:lower:]')
+    boot=
+    for word in $boot_cmdline; do
+        case "$word" in "portwyn.api_profile_$api="*) boot=${word#*=} ;; esac
+    done
+    test "$api" != d3d11 || boot=${boot:-${PORTWYN_GAME_GRAPHICS_PROFILE:-}}
+    eval "current=\${$key-}"
+    test "$current" != "$boot"
+}
+if test -e "$policy_snapshot"; then
+    policy_title_id=$title_id
+    if test "$shader_replay" = 1; then
+        # The replay executable is not the app whose pipelines we prepare.
+        # Select that app's saved policy without observing or gating the helper.
+        policy_exports=$($run_helper "$launcher_dir/portwyn-title-routes" \
+            "$policy_snapshot" "$policy_title_id") || route_rejected 'PORTWYN_GAME_PROFILE_REJECTED:requested=host-policy:actual=none:reason=policy-reader-failed'
+    else
+        policy_exports=$($run_helper "$launcher_dir/portwyn-title-routes" \
+            "$policy_snapshot" "$policy_title_id" "$program" "$@") || route_rejected 'PORTWYN_GAME_PROFILE_REJECTED:requested=host-policy:actual=none:reason=policy-reader-failed'
+    fi
+    test -n "$policy_exports" || route_rejected 'PORTWYN_GAME_PROFILE_REJECTED:requested=host-policy:actual=none:reason=empty-host-policy'
+    manual_profile_keys=' '
+    while IFS= read -r assignment; do
+        case "$assignment" in
+            'export PORTWYN_API_'*'_PROFILE='*)
+                key=${assignment#export }
+                key=${key%%=*}
+                if portwyn_launch_overrides_route "$key"; then
+                    manual_profile_keys="$manual_profile_keys$key "
+                    continue
+                fi ;;
+            'export PORTWYN_API_'*'_STATE='*)
+                key=${assignment#export }
+                key=${key%%=*}
+                case "$manual_profile_keys" in
+                    *" ${key%_STATE}_PROFILE "*) export "$key=selected"; continue ;;
+                esac ;;
+        esac
+        # The bounded reader emits only validated names and shell-quoted data.
+        eval "$assignment"
+    done <<EOF
+$policy_exports
+EOF
+elif test -r "$live_routes"; then
+    while IFS='=' read -r key value; do
+        case "$key" in
+            PORTWYN_VULKAN_LANE|\#\ lane)
+                case "$value" in
+                    moltenvk|kosmickrisp) export PORTWYN_VULKAN_LANE="$value" ;;
+                    *) route_rejected "PORTWYN_GAME_PROFILE_REJECTED:requested=lane-$value:actual=none:reason=invalid-settings-lane" ;;
+                esac
+                continue ;;
+            PORTWYN_API_VULKAN_PROFILE|PORTWYN_API_OPENGL_PROFILE|PORTWYN_API_D3D8_PROFILE|PORTWYN_API_D3D9_PROFILE|PORTWYN_API_D3D10_PROFILE|PORTWYN_API_D3D11_PROFILE|PORTWYN_API_D3D12_PROFILE) ;;
+            *) continue ;;
+        esac
+        case "$value" in
+            *[!a-z0-9-]*) route_rejected "PORTWYN_GAME_PROFILE_REJECTED:requested=$key:actual=none:reason=invalid-settings-profile" ;;
+        esac
+        portwyn_launch_overrides_route "$key" && continue
+        # An explicit empty route is a denial, not permission to use a default.
+        export "$key=$value"
+    done < "$live_routes"
+fi
+# Only VKD3D-Proton reads these two. Wine's vkd3d has no such settings.
+case "${PORTWYN_API_D3D12_PROFILE:-}" in
+    wine-vkd3d-*)
+        settings_shader_model= settings_feature_level=
+        unset PORTWYN_TITLE_D3D12_SHADER_MODEL PORTWYN_TITLE_D3D12_FEATURE_LEVEL ;;
+esac
+# Player launch options (including an explicit empty value) win. A present but
+# empty title value means actual/off; an absent title value inherits Settings.
+ids=${PORTWYN_TITLE_REPORTED_GPU-$settings_reported_gpu}
+model=${PORTWYN_TITLE_D3D12_SHADER_MODEL-$settings_shader_model}
+level=${PORTWYN_TITLE_D3D12_FEATURE_LEVEL-$settings_feature_level}
+notice_reported_gpu= notice_shader_model= notice_feature_level=
+if test "${title_reported_gpu+x}" = x; then
+    notice_reported_gpu=$title_reported_gpu
+elif test -n "$ids" || test "${PORTWYN_TITLE_REPORTED_GPU+x}" = x; then
+    # The policy reader may already have supplied GPL/compute configuration.
+    # Merge IDs per key with that value; presence alone isn't a user override.
+    gpu_exports=$($run_helper "$launcher_dir/portwyn-title-routes" --reported-gpu-config "$ids" "$program") || \
+        route_rejected 'PORTWYN_GAME_PROFILE_REJECTED:requested=reported-gpu:actual=none:reason=config-merge-failed'
+    eval "$gpu_exports"
+fi
+# The setting wasn't applied: a launch option has the IDs or blanks the config.
+if test -z "$notice_reported_gpu"; then
+    case "$ids:${DXVK_CONFIG-}" in
+        *dxgi.customVendorId*|*dxgi.customDeviceId*|?*:) notice_reported_gpu=player ;;
+    esac
+fi
+if test "${VKD3D_SHADER_MODEL+x}" = x; then
+    notice_shader_model=player
+else
+    if test -n "$model"; then
+        export VKD3D_SHADER_MODEL="$model"
+        notice_shader_model=$model
+    elif test "${PORTWYN_TITLE_D3D12_SHADER_MODEL+x}" = x; then
+        notice_shader_model=off
+    fi
+fi
+if test "${VKD3D_FEATURE_LEVEL+x}" = x; then
+    notice_feature_level=player
+else
+    if test -n "$level"; then
+        export VKD3D_FEATURE_LEVEL="$level"
+        notice_feature_level=$level
+    elif test "${PORTWYN_TITLE_D3D12_FEATURE_LEVEL+x}" = x; then
+        notice_feature_level=actual
+    fi
+fi
+unset PORTWYN_TITLE_REPORTED_GPU PORTWYN_TITLE_D3D12_SHADER_MODEL PORTWYN_TITLE_D3D12_FEATURE_LEVEL
+# Settings > Frame rate. Drawing faster than the display only wastes power
+# and heat. The launch-only Vulkan layer paces native Vulkan and GL on Zink;
+# DXVK and vkd3d instances bypass it and keep their translator limiters.
+# Never export its path or enable flag in the Steam/desktop session.
+if test "$steam_driver_probe" = 0 && test "$shader_replay" = 0; then
+    if test -r /opt/portwyn/frame-limiter/frame-rate-env; then
+        . /opt/portwyn/frame-limiter/frame-rate-env
+    else
+        # A partial/manual install mustn't stop a game. Report the missing payload.
+        # The signed runtime's frame-limiter component prevents this in a refresh.
+        route_notice "PORTWYN_GRAPHICS_COMPATIBILITY:option=frame-rate-limit:value=${PORTWYN_FRAME_RATE_LIMIT:-0}:vulkan=unavailable"
+    fi
+fi
+unset PORTWYN_FRAME_RATE_LIMIT
+# A compatibility option must never be invisible in a bug report or an A/B.
+test -z "$notice_reported_gpu" || \
+    route_notice "PORTWYN_GRAPHICS_COMPATIBILITY:option=reported-gpu:value=$notice_reported_gpu"
+test -z "$notice_shader_model" || \
+    route_notice "PORTWYN_GRAPHICS_COMPATIBILITY:option=d3d12-shader-model:value=$notice_shader_model"
+test -z "$notice_feature_level" || \
+    route_notice "PORTWYN_GRAPHICS_COMPATIBILITY:option=d3d12-claimed-feature-level:value=$notice_feature_level"
+cache_helper="$launcher_dir/portwyn-shader-cache"
+if test "$shader_replay" = 1; then
+    replay_apis=$($run_helper "$cache_helper" replay-apis "$title_id") || exit 2
+    export PORTWYN_PROCESS_APIS="$replay_apis"
+fi
+# API metadata comes from the launch resolver, not a new per-title setting.
+# A desktop or Steam launch doesn't know the program's API: on a Venus
+# or VirGL desktop it composes every per-API route (process graphics routing);
+# the VirGL renderer imports Venus and Neptune frames.
+case "${PORTWYN_GAME_API:-auto}" in
+    auto)
+        case "${PORTWYN_DESKTOP_PROFILE:-}" in
+            opengl-zink-*|opengl-virgl)
+                profile=composed
+                if test -z "${PORTWYN_PROCESS_APIS:-}"; then
+                    if test "${program_apis+x}" = x; then
+                        PORTWYN_PROCESS_APIS=$(printf '%s' "$program_apis" | tr ' ' '\n')
+                    else
+                        PORTWYN_PROCESS_APIS=$($run_helper "$launcher_dir/portwyn-pe-apis" "$program" "$@" || true)
+                    fi
+                fi
+                export PORTWYN_PROCESS_APIS
+                ;;
+            *) profile=${PORTWYN_API_D3D11_PROFILE-${PORTWYN_GAME_GRAPHICS_PROFILE:-dxvk-${PORTWYN_VULKAN_LANE:-}}} ;;
+        esac
+        ;;
+    vulkan) profile=${PORTWYN_API_VULKAN_PROFILE:-} ;;
+    opengl|open-gl) profile=${PORTWYN_API_OPENGL_PROFILE:-} ;;
+    d3d8) profile=${PORTWYN_API_D3D8_PROFILE:-} ;;
+    d3d9) profile=${PORTWYN_API_D3D9_PROFILE:-} ;;
+    d3d10) profile=${PORTWYN_API_D3D10_PROFILE:-} ;;
+    d3d11) profile=${PORTWYN_API_D3D11_PROFILE-${PORTWYN_GAME_GRAPHICS_PROFILE:-dxvk-${PORTWYN_VULKAN_LANE:-}}} ;;
+    d3d12) profile=${PORTWYN_API_D3D12_PROFILE:-} ;;
+    *) route_rejected "PORTWYN_GAME_PROFILE_REJECTED:requested=${PORTWYN_GAME_API:-auto}:actual=none:reason=unknown-api" ;;
+esac
+test -n "$profile" || route_rejected "PORTWYN_GAME_PROFILE_REJECTED:requested=${PORTWYN_GAME_API:-auto}:actual=none:reason=no-policy-for-api"
+# A known D3D/Vulkan API still starts Wine helpers that can use OpenGL.
+# Keep the desktop's selected GL route when composing these hardware routes;
+# a single-API environment reset otherwise silently sends those helpers to
+# Debian VirGL, which cannot export its textures to a Zink XWayland.
+case "${PORTWYN_GAME_API:-auto}:${PORTWYN_DESKTOP_PROFILE:-}" in
+    auto:*) ;;
+    *:opengl-zink-*|*:opengl-virgl)
+        case "$profile" in
+            dxvk-moltenvk|dxvk-kosmickrisp|vkd3d-proton-moltenvk|vkd3d-proton-kosmickrisp|wine-vkd3d-moltenvk|wine-vkd3d-kosmickrisp|venus-moltenvk|venus-kosmickrisp)
+                # Use the caller's known API instead of inherited desktop
+                # metadata when choosing this process's Vulkan device.
+                export PORTWYN_PROCESS_APIS="$PORTWYN_GAME_API"
+                # D3D11 also accepts the older single-game policy variable.
+                if test "$PORTWYN_GAME_API" = d3d11; then
+                    export PORTWYN_API_D3D11_PROFILE="$profile"
+                fi
+                profile=composed
+                ;;
+        esac
+        ;;
+esac
+export PORTWYN_GRAPHICS_PROFILE="$profile"
+export PORTWYN_VULKAN_LANE="${PORTWYN_VULKAN_LANE:-}"
+export PORTWYN_VULKAN_LANE_QUALIFIED="${PORTWYN_VULKAN_LANE_QUALIFIED:-0}"
+portwyn_defer_notices=1
+if test "$steam_driver_probe" = 1; then
+    . "$profile_env" >&2
+else
+    . "$profile_env"
+fi
+unset portwyn_defer_notices
+flush_notices
+launch_phase routes
+# Steam Runtime owns /usr, so the tool carries the exact same pinned Venus
+# driver/manifest in its own read-only /opt payload. Preserve explicit CPU
+# ICD selections; unavailable routes fail rather than changing translators.
+if test -n "${PORTWYN_STEAM_TOOL_ROOT:-}" &&
+   test "$VK_DRIVER_FILES" = /usr/share/vulkan/icd.d/virtio_icd.json; then
+    export VK_DRIVER_FILES="$PORTWYN_STEAM_TOOL_ROOT/virtio_icd.json"
+    export PORTWYN_D3D_HARDWARE_ICD="$VK_DRIVER_FILES"
+fi
+if test "$shader_replay" = 0 && test -z "${PORTWYN_ROUTE_TITLE_ID:-}"; then
+    export PORTWYN_ROUTE_TITLE_ID="$title_id"
+fi
+if test -f "$cache_helper"; then
+    cache_environment=$($run_helper "$cache_helper" launch-environment "$title_id" "$program" "$shader_replay") || exit 2
+    eval "$cache_environment"
+fi
+cache_exec() {
+    if test -n "${PORTWYN_SHADER_CACHE_ROOT:-}" || test -n "${PORTWYN_FEX_CACHE_ROOT:-}"; then
+        exec $run_helper "$cache_helper" execute "$@"
+    fi
+    exec "$@"
+}
+if test "$shader_replay" = 1; then
+    cache_exec $run_helper "$cache_helper" replay "$program" "$@"
+fi
+# The game replays and records its own shaders; a helper would only delay it.
+test "$steam_helper" = 0 || unset PORTWYN_SHADER_CAPTURE_APPLICATION
+if test "$steam_helper" = 0 && test -n "${PORTWYN_SHADER_CACHE_ROOT:-}"; then
+    # The existing recording opt-in also prepares closed recordings on the
+    # next launch. An explicit off remains off; first launch has no inputs.
+    if test -n "${PORTWYN_SHADER_CAPTURE_APPLICATION:-}" && test -z "${PORTWYN_SHADER_PRECOMPILE+x}"; then
+        export PORTWYN_SHADER_PRECOMPILE=recorded
+        export PORTWYN_SHADER_PRECOMPILE_EXACT_ONLY=1
+    fi
+    # An explicit per-game launch option waits for available recorded/downloaded
+    # pipelines before Wine starts. The replay uses the same saved route/lease.
+    case "${PORTWYN_SHADER_PRECOMPILE:-off}" in
+        off) ;;
+        *)
+            if $run_helper "$cache_helper" precompile "$shader_title_id"; then
+                :
+            else
+                case "$?" in
+                    # The collector already logged one skipped marker. Do not
+                    # retry capture or log the same failure again in Proton.
+                    75) unset PORTWYN_SHADER_CAPTURE_APPLICATION ;;
+                    # Preparation is optional; the game compiles what is missing.
+                    *) echo 'PORTWYN_SHADER_PRECOMPILE:failed:launching-without-preparation' >&2 ;;
+                esac
+            fi
+            ;;
+    esac
+fi
+# A crashing game otherwise starts winedbg. Under FEX its crash handler can
+# crash too and leave the game's dead fullscreen window over the desktop, so
+# let the process exit; the launcher still reports its failure and log.
+if test -z "$steam_verb"; then
+    diagnostic_env=$($run_helper "$launcher_dir/portwyn-game-diagnostics" environment "$program")
+else
+    diagnostic_env=$($run_helper "$launcher_dir/portwyn-game-diagnostics" environment)
+fi
+eval "$diagnostic_env"
+launch_phase shaders
+test -z "${PROTON_LOG_DIR:-}" || mkdir -p "$PROTON_LOG_DIR" || true
+# Heaven.exe does not match Mesa's lowercase, case-sensitive drirc entry.
+# Select the existing upstream application profile, rather than relaxing GLSL
+# validation for every game. Preserve an explicit diagnostic/user override.
+heaven_gl=$profile
+test "$profile" != composed || heaven_gl=${PORTWYN_API_OPENGL_PROFILE:-}
+case "$heaven_gl:$(basename "$program")" in
+    wined3d-zink-*:Heaven.exe|wined3d-zink-*:heaven.exe|wined3d-gl:Heaven.exe|wined3d-gl:heaven.exe|virgl-cgl:Heaven.exe|virgl-cgl:heaven.exe)
+        if test -z "${MESA_DRICONF_EXECUTABLE_OVERRIDE:-}"; then
+            export MESA_DRICONF_EXECUTABLE_OVERRIDE=heaven.exe
+            echo 'PORTWYN_MESA_APPLICATION_PROFILE:heaven.exe' >&2
+        fi
+        ;;
+esac
+mkdir -p "$STEAM_COMPAT_DATA_PATH" "$STEAM_COMPAT_CLIENT_INSTALL_PATH" "$XDG_CACHE_HOME"
+
+# The desktop reads this when the game's window gets focus.
+case "${PORTWYN_GAME_WINDOW_CLASS:-}" in
+    steam_app_*)
+        scanout_note=/run/portwyn/launch/direct-scanout-$PORTWYN_GAME_WINDOW_CLASS
+        if test "${PORTWYN_DIRECT_SCANOUT:-}" = 1; then
+            (: > "$scanout_note") 2>/dev/null || echo 'PORTWYN_DIRECT_SCANOUT:unavailable' >&2
+        elif test -e "$scanout_note"; then
+            rm -f "$scanout_note"
+        fi ;;
+esac
+
+# The dock looks up the actual WM_CLASS. NoDisplay entries supply no icon.
+icon_helper=$launcher_dir/portwyn-exe-icon
+if test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" && test -f "$icon_helper"; then
+    case "${PORTWYN_GAME_WINDOW_CLASS:-}" in
+        steam_app_portwyn-*) $run_helper "$icon_helper" "$program" "$PORTWYN_GAME_WINDOW_CLASS" || true ;;
+        steam_app_*) test -n "$steam_verb" ||
+            $run_helper "$icon_helper" "$program" "$PORTWYN_GAME_WINDOW_CLASS" || true ;;
+    esac
+fi
+
+# Steam's iscriptevaluator and tool probes retain Valve's own install-script
+# path. Only game EXEs are scanned; never select dependencies for an installer.
+program_lower=$(printf '%s' "${program##*/}" | tr '[:upper:]' '[:lower:]')
+case "$program_lower" in
+    iscriptevaluator.exe|steam.exe|wineboot.exe|*setup*.exe|*install*.exe) ;;
+    *.exe)
+        if test "$steam_helper" = 0 && test "${PORTWYN_DEPS_RELAUNCH:-0}" != 1 && test -x "$launcher_dir/portwyn-deps"; then
+            if $run_helper "$launcher_dir/portwyn-deps" "$STEAM_COMPAT_DATA_PATH" \
+                --offer --program "$program" --title "$title_id"; then
+                :
+            else
+                deps_status=$?
+                test "$deps_status" = 10 || exit "$deps_status"
+            fi
+        fi
+        ;;
+esac
+
+launch_phase dependencies
+# Installer transactions take an exclusive lock; launches retain a shared
+# lock until Proton exits. A second title cannot mutate this active prefix.
+exec 9>"$STEAM_COMPAT_DATA_PATH/portwyn-dependencies.lock"
+flock -s -n 9 || { echo 'PORTWYN_DEPS:prefix installer in progress; launch stopped' >&2; exit 1; }
+
+if test -n "$steam_verb"; then
+    # Steam's verbs update the prefix on every invocation. Restore the selected
+    # graphics DLLs after that update, before starting Wine.
+    cache_exec $run_helper "$launcher_dir/portwyn-proton-steam" "$steam_verb" "$program" "$@"
+fi
+# The adapter's note that this launch uses the prefix; held like fd 9.
+exec 8>>"$STEAM_COMPAT_DATA_PATH/portwyn-graphics.use"
+$run_helper "$launcher_dir/portwyn-proton-steam" prepareprefix
+# Prints exports only when crash records fell back to a debugger-off launch.
+if ! prefix_env=$($run_helper "$launcher_dir/portwyn-game-diagnostics" prefix "$proton/files/bin-arm64/wine" "$program"); then
+    echo 'PORTWYN_CRASH_DIAGNOSTICS:unavailable:prefix-setup-failed' >&2
+    prefix_env="$(PORTWYN_CRASH_DIAGNOSTICS=0 $run_helper "$launcher_dir/portwyn-game-diagnostics" environment)
+export PORTWYN_CRASH_DIAGNOSTICS=0"
+fi
+eval "$prefix_env"
+if test "$profile" = dxmt || test "${PORTWYN_COMPOSED_D3D11:-}" = dxmt; then portwyn_dxmt_overrides; fi
+launch_phase prefix
+cd "$(dirname "$program")"
+case "$program" in
+    *.[Ee][Xx][Ee])
+        # Keep loader-lock diagnostics for closed-game recovery even when
+        # optional verbose game logging is off. Window ownership gates it.
+        log_env=$($run_helper "$launcher_dir/portwyn-game-diagnostics" log-levels) &&
+            eval "$log_env"
+        export PROTON_LOG_DIR="${PROTON_LOG_DIR:-$XDG_CACHE_HOME/portwyn/game-recovery-$$}"
+        mkdir -p "$PROTON_LOG_DIR" || true
+        case "${PORTWYN_WORKER_GOVERNOR:-}:$program_lower" in
+            *:iscriptevaluator.exe|*:wineboot.exe|*:steam.exe|*:*setup*.exe|*:*install*.exe) ;;
+            shadow:*|apply:*)
+                cache_exec /usr/local/bin/portwyn-worker-governor "$proton/files/bin-arm64/wineserver" \
+                    $run_helper /usr/local/bin/proton-loader-watch \
+                    $run_helper "$launcher_dir/portwyn-game-diagnostics" proton "$proton/proton" runinprefix "$program" "$@"
+                ;;
+        esac
+        cache_exec $run_helper /usr/local/bin/proton-loader-watch \
+            $run_helper "$launcher_dir/portwyn-game-diagnostics" proton "$proton/proton" runinprefix "$program" "$@"
+        ;;
+esac
+case "$program" in
+    *.[Mm][Ss][Ii])
+        cache_exec $run_helper "$launcher_dir/portwyn-game-diagnostics" proton "$proton/proton" runinprefix msiexec /i "$program" "$@"
+        ;;
+    *)
+        cache_exec $run_helper "$launcher_dir/portwyn-game-diagnostics" proton "$proton/proton" runinprefix "$program" "$@"
+        ;;
+esac

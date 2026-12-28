@@ -1,0 +1,71 @@
+Subject: Keep L1 lookup entries when the table grows
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0043
+Upstream: https://github.com/FEX-Emu/FEX/pull/5856 (merged, in our base) clears the
+table. No other change found.
+
+Growing cleared the table. Move the entries that belong in the new half
+instead, and shrink only after 30 quiet seconds. Read the clock on every 64th
+miss, since that is a system call on Windows.
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index eaa70f8..53c8cd7 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -244,7 +244,10 @@ public:
+   void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
+     // If host pointer was found in L2 or L3, then add it to the counter.
+     // Keeping track not L1 misses, but specifically L2/L3 hits.
+-    ++L2L3CacheHits;
++    // Reading the clock is a system call on Windows.
++    if (++L2L3CacheHits % ClockReadInterval) {
++      return;
++    }
+ 
+     const auto CurrentTime = std::chrono::system_clock::now();
+     const auto Period = CurrentTime - LastPeriod;
+@@ -255,8 +258,15 @@ public:
+ 
+       if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
+         if (CurrentL1Entries < MAX_L1_ENTRIES) {
+-          // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
+-          FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
++          // InvalidateCache wouldn't find an entry whose address has the new mask bit set, so move those up. A displaced
++          // entry stays next to its own slot.
++          auto Entries = reinterpret_cast<LookupCacheEntry*>(L1Pointer);
++          for (size_t i = 0; i < CurrentL1Entries; ++i) {
++            if (Entries[i].GuestCode && ((L1Hash(Entries[i].GuestCode) >> 4) & CurrentL1Entries)) {
++              Entries[i + CurrentL1Entries] = Entries[i];
++              Entries[i] = {};
++            }
++          }
+ 
+           CurrentL1Entries <<= 1;
+           L1PointerMask = CurrentL1Entries - 1;
+@@ -268,7 +278,11 @@ public:
+           // If L1 was just shrunk, then we just removed our cached entry. Add it back.
+           AddL1Entry(GuestAddress, HostCode);
+         }
+-      } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
++        LastBusy = CurrentTime;
++      } else if (AveragePerSecond >= DynamicL1CacheDecreaseCountHeuristic()) {
++        LastBusy = CurrentTime;
++      } else if (CurrentTime - LastBusy >= ShrinkDelay) {
++        LastBusy = CurrentTime;
+         if (CurrentL1Entries > MIN_L1_ENTRIES) {
+           CurrentL1Entries >>= 1;
+           L1PointerMask = CurrentL1Entries - 1;
+@@ -505,9 +519,13 @@ private:
+   size_t CurrentL1Entries = MIN_L1_ENTRIES;
+   uint64_t L2L3CacheHits {};
+   std::chrono::time_point<std::chrono::system_clock> LastPeriod {};
++  std::chrono::time_point<std::chrono::system_clock> LastBusy {};
+   constexpr static std::chrono::seconds SamplePeriod {1};
++  // Shrinking drops half of the entries. Don't do it in a short pause.
++  constexpr static std::chrono::seconds ShrinkDelay {30};
+   // Don't wait for the sample period when the cache is clearly too small.
+   constexpr static uint64_t EarlyGrowthHits = 4096;
++  constexpr static uint64_t ClockReadInterval = 64;
+   FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
+   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
+ 

@@ -1,0 +1,31 @@
+Subject: cgl: check the row pitch and size of imported frames
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0006.
+Local file, so there is no upstream version.
+
+A guest could give a row shorter than the frame's width. Metal then stopped
+the VM. Check the row, and check the real size of the shared memory.
+
+diff --git a/src/vrend/vrend_cgl.m b/src/vrend/vrend_cgl.m
+--- a/src/vrend/vrend_cgl.m
++++ b/src/vrend/vrend_cgl.m
+@@ -9,6 +9,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <time.h>
+ #include <unistd.h>
+ #include "vrend_cgl.h"
+@@ -183,7 +184,10 @@
+       fprintf(stderr, "CGL: shared-memory frame format %u is not imported\n", format);
+       return -1;
+    }
+-   if (!stride || (uint64_t)offset + (uint64_t)stride * height > size) {
++   struct stat info;
++   if (!width || !height || stride < (uint64_t)width * 4 ||
++       (uint64_t)offset + (uint64_t)stride * height > size ||
++       fstat(fd, &info) || info.st_size < 0 || (uint64_t)info.st_size < size) {
+       fprintf(stderr, "CGL: shared-memory frame layout exceeds its blob\n");
+       return -1;
+    }

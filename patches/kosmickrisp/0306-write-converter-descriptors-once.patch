@@ -1,0 +1,45 @@
+Subject: kk: write the converter's entry of a descriptor once
+
+write_desc() wrote the converter's entry with the type of the binding, and its
+callers wrote it again with the type of the descriptor. For a mutable binding
+the first write stored an empty entry. Only the callers write it now.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0305.
+
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -68,6 +68,8 @@ desc_ubo_data(struct kk_descriptor_set *set, uint32_t binding, uint32_t elem,
+    return (char *)set->mapped_ptr + offset;
+ }
+ 
++/* The caller writes the converter's entry: a mutable binding's own type doesn't
++ * say what is written. */
+ static void
+ write_desc(struct kk_descriptor_set *set, uint32_t binding, uint32_t elem,
+            const void *desc_data, size_t desc_size)
+@@ -76,7 +78,6 @@ write_desc(struct kk_descriptor_set *set, uint32_t binding, uint32_t elem,
+       return;
+    void *dst = desc_ubo_data(set, binding, elem, NULL);
+    memcpy(dst, desc_data, desc_size);
+-   kk_msc_write(set, binding, elem, set->layout->binding[binding].type);
+ }
+ 
+ static void
+@@ -332,6 +333,7 @@ write_inline_uniform_data(struct kk_descriptor_set *set,
+ {
+    assert(set->layout->binding[binding].stride == 1);
+    write_desc(set, binding, offset, info->pData, info->dataSize);
++   kk_msc_write(set, binding, 0, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -966,6 +968,8 @@ kk_descriptor_set_write_template(
+       case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+          write_desc(set, entry->binding, entry->array_element,
+                     data + entry->offset, entry->array_count);
++         kk_msc_write(set, entry->binding, 0,
++                      VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK);
+          break;
+ 
+       default:

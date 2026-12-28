@@ -1,0 +1,26 @@
+#!/bin/sh
+# Colours carried by each kind of geometry shader output. Offscreen, no timing.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+cd "$root"
+out=${1:?supply a fresh result directory}
+runtime=$(cd "${PORTWYN_MOLTENVK_RUNTIME_DIR:?supply the MoltenVK runtime directory}" && pwd)
+probe=tools/tests/probes/moltenvk/moltenvk_geometry_outputs
+mkdir -p "$out"
+test ! -e "$out/probe"
+xcrun clang -std=c11 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+  -Ibuild/upstream/moltenvk-utm/External/Vulkan-Headers/include \
+  $probe.c -L"$runtime" -lMoltenVK -Wl,-rpath,"$runtime" -o "$out/probe"
+glslangValidator -V $probe.vert -o "$out/vertex.spv"
+status=0
+number=0
+for name in block array matrix block-array-matrix clip-distance helper-emit helper-returns; do
+  glslangValidator -V -DTEST_CASE=$number $probe.geom -o "$out/$name.geom.spv" > /dev/null
+  glslangValidator -V -DTEST_CASE=$number $probe.frag -o "$out/$name.frag.spv" > /dev/null
+  result=$(DYLD_PRINT_LIBRARIES=1 "$out/probe" "$out/vertex.spv" "$out/$name.geom.spv" \
+    "$out/$name.frag.spv" 2> "$out/$name.log") || { result="FAIL, exit $?: $result"; status=1; }
+  grep -F "$runtime/libMoltenVK.dylib" "$out/$name.log" > /dev/null
+  echo "$name: $result"
+  number=$((number + 1))
+done
+exit $status

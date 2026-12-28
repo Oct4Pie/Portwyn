@@ -1,0 +1,575 @@
+Subject: vkr: share a Metal memory ceiling across Portwyn renderer processes
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0066.
+Checked against utmapp dd0652b1 and upstream 3103c75c.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1067
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1706
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46368
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45725
+
+The desktop, Xwayland and game can each be below their own driver limit
+but exceed the recommendation together. Charge pending and live device
+memory, sample the actual Metal device and return allocation failures to
+Venus, Neptune D3D11 and VirGL. Leave desktop recovery space under
+the same cap. Never hold the file lock across the call into the driver.
+
+diff --git a/src/meson.build b/src/meson.build
+index 8b448a6..2132126 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -243,6 +243,9 @@ if metal_dep.found()
+ endif
+ 
+ if with_venus
++   if with_host_darwin
++      virgl_sources += files('portwyn_metal_budget.m')
++   endif
+    virgl_sources += venus_sources
+    virgl_sources += venus_codegen
+    virgl_depends += [venus_dep]
+diff --git a/src/neptune/npt_overrides_shared_handle.c b/src/neptune/npt_overrides_shared_handle.c
+index e5999e1..d0f8b3a 100644
+--- a/src/neptune/npt_overrides_shared_handle.c
++++ b/src/neptune/npt_overrides_shared_handle.c
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include "npt_overrides.h"
++#include "../portwyn_metal_budget.h"
+ 
+ #include "neptune-protocol/npt_protocol_defs.h"
+ #include "neptune-protocol/npt_protocol_host_id3d11device.h"
+@@ -130,7 +131,101 @@ struct npt_dispatch_idxgiresource1_overrides npt_idxgiresource1_overrides = {
+    .CreateSharedHandle = reject_IDXGIResource1_CreateSharedHandle,
+ };
+ 
++/* Reserve the D3D resource during creation. DXMT owns its lifetime, so
++ * reconcile to Metal's allocation count on return, including failed calls. */
++static uint64_t
++texture_bytes(uint64_t w, uint64_t h, uint64_t depth, unsigned samples,
++              unsigned format, unsigned levels)
++{
++   /* DXGI 1..4 are 128-bit, 5..8 are 96-bit, 9..22 are 64-bit.
++    * Round up smaller and compressed formats for the in-flight estimate. */
++   unsigned bpp = format <= 8 ? 16 : (format <= 22 || format >= 100 ? 8 : 4);
++   uint64_t size = portwyn_multiply(portwyn_multiply(w, h), depth);
++   size = portwyn_multiply(size, samples);
++   size = portwyn_multiply(size, bpp);
++   return levels == 1 ? size : portwyn_multiply(size, 2);
++}
++
++static HRESULT
++budget_CreateBuffer(UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateBuffer *args,
++   PFN_ID3D11Device_CreateBuffer original)
++{
++   const D3D11_BUFFER_DESC *d = args->pDesc;
++   if (!d || !args->ppBuffer)
++      return original(args->_self, d, args->pInitialData, args->ppBuffer);
++   uint64_t bytes = d->ByteWidth;
++   if (!portwyn_metal_reserve(bytes)) {
++      *args->ppBuffer = NULL;
++      return NPT_E_OUTOFMEMORY;
++   }
++   HRESULT hr = original(args->_self, d, args->pInitialData, args->ppBuffer);
++   portwyn_metal_finish(bytes, false);
++   return hr;
++}
++
++static HRESULT
++budget_CreateTexture1D(UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateTexture1D *args,
++   PFN_ID3D11Device_CreateTexture1D original)
++{
++   const D3D11_TEXTURE1D_DESC *d = args->pDesc;
++   if (!d || !args->ppTexture1D)
++      return original(args->_self, d, args->pInitialData, args->ppTexture1D);
++   uint64_t bytes = texture_bytes(d->Width, 1, d->ArraySize,
++                                  1, d->Format, d->MipLevels);
++   if (!portwyn_metal_reserve(bytes)) {
++      *args->ppTexture1D = NULL;
++      return NPT_E_OUTOFMEMORY;
++   }
++   HRESULT hr = original(args->_self, d, args->pInitialData, args->ppTexture1D);
++   portwyn_metal_finish(bytes, false);
++   return hr;
++}
++
++static HRESULT
++budget_CreateTexture2D(UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateTexture2D *args,
++   PFN_ID3D11Device_CreateTexture2D original)
++{
++   const D3D11_TEXTURE2D_DESC *d = args->pDesc;
++   if (!d || !args->ppTexture2D)
++      return original(args->_self, d, args->pInitialData, args->ppTexture2D);
++   uint64_t bytes = texture_bytes(d->Width, d->Height, d->ArraySize,
++                                  d->SampleDesc.Count, d->Format, d->MipLevels);
++   if (!portwyn_metal_reserve(bytes)) {
++      *args->ppTexture2D = NULL;
++      return NPT_E_OUTOFMEMORY;
++   }
++   HRESULT hr = original(args->_self, d, args->pInitialData, args->ppTexture2D);
++   portwyn_metal_finish(bytes, false);
++   return hr;
++}
++
++static HRESULT
++budget_CreateTexture3D(UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateTexture3D *args,
++   PFN_ID3D11Device_CreateTexture3D original)
++{
++   const D3D11_TEXTURE3D_DESC *d = args->pDesc;
++   if (!d || !args->ppTexture3D)
++      return original(args->_self, d, args->pInitialData, args->ppTexture3D);
++   uint64_t bytes = texture_bytes(d->Width, d->Height, d->Depth,
++                                  1, d->Format, d->MipLevels);
++   if (!portwyn_metal_reserve(bytes)) {
++      *args->ppTexture3D = NULL;
++      return NPT_E_OUTOFMEMORY;
++   }
++   HRESULT hr = original(args->_self, d, args->pInitialData, args->ppTexture3D);
++   portwyn_metal_finish(bytes, false);
++   return hr;
++}
++
+ struct npt_dispatch_id3d11device_overrides npt_id3d11device_overrides = {
++   .CreateBuffer = budget_CreateBuffer,
++   .CreateTexture1D = budget_CreateTexture1D,
++   .CreateTexture2D = budget_CreateTexture2D,
++   .CreateTexture3D = budget_CreateTexture3D,
+    .OpenSharedResource = reject_ID3D11Device_OpenSharedResource,
+ };
+ 
+diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
+index ac97d90..a5ba40d 100644
+--- a/src/neptune/npt_ring.c
++++ b/src/neptune/npt_ring.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "npt_ring.h"
++#include "../portwyn_metal_budget.h"
+ 
+ #include <errno.h>
+ #include <inttypes.h>
+@@ -336,6 +337,7 @@ npt_ring_submit_cmd(struct npt_ring *ring,
+       return false;
+    }
+ 
++   portwyn_metal_sample();
+    npt_cs_decoder_set_buffer_stream(dec, buffer, size);
+    const bool prof_enabled = npt_profile_enabled();
+    npt_profile_record_read(&ring->profile, (uint32_t)size);
+diff --git a/src/portwyn_metal_budget.h b/src/portwyn_metal_budget.h
+new file mode 100644
+index 0000000..77d0ca0
+--- /dev/null
++++ b/src/portwyn_metal_budget.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++/* Only the compositor can spend the last 256 MiB. Context names come from
++ * the guest, so the absolute limit must be independent of this hint. */
++static inline bool
++portwyn_desktop(const char *context)
++{
++   const char *name = context ? strrchr(context, ':') : NULL;
++   name = name ? name + 1 : context;
++   return name && (!strcmp(name, "labwc") || !strcmp(name, "Xwayland"));
++}
++
++#if defined(__APPLE__) && defined(ENABLE_VENUS)
++bool portwyn_metal_reserve_for(uint64_t bytes, bool desktop);
++void portwyn_metal_finish(uint64_t bytes, bool success);
++void portwyn_metal_release(uint64_t bytes);
++void portwyn_metal_sample(void);
++#else
++static inline bool portwyn_metal_reserve_for(uint64_t bytes, bool desktop)
++{ (void)bytes; (void)desktop; return true; }
++static inline void portwyn_metal_finish(uint64_t bytes, bool success)
++{ (void)bytes; (void)success; }
++static inline void portwyn_metal_release(uint64_t bytes) { (void)bytes; }
++static inline void portwyn_metal_sample(void) {}
++#endif
++
++static inline bool portwyn_metal_reserve(uint64_t bytes)
++{ return portwyn_metal_reserve_for(bytes, false); }
++
++static inline uint64_t
++portwyn_multiply(uint64_t a, uint64_t b)
++{
++   return b && a > UINT64_MAX / b ? UINT64_MAX : a * b;
++}
+diff --git a/src/portwyn_metal_budget.m b/src/portwyn_metal_budget.m
+new file mode 100644
+index 0000000..50727c4
+--- /dev/null
++++ b/src/portwyn_metal_budget.m
+@@ -0,0 +1,223 @@
++/* SPDX-License-Identifier: MIT */
++#include "portwyn_metal_budget.h"
++
++#import <Metal/Metal.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++/* Every renderer has its own MTLDevice. A byte-range lock leases one row
++ * until process exit, even after a crash. Only the sum and reservation
++ * need serializing across processes. Never hold a lock across allocation. */
++enum { slot_count = 256 };
++static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_once_t once = PTHREAD_ONCE_INIT;
++static int fd = -1, slot = -1;
++static uint64_t limit, committed, pending, last_refusal;
++static _Atomic uint64_t next_sample;
++static bool enabled, trace;
++static id<MTLDevice> device;
++
++static uint64_t
++lesser(uint64_t a, uint64_t b)
++{
++   return a < b ? a : b;
++}
++
++static uint64_t
++budget_limit(uint64_t ram, uint64_t recommended)
++{
++   /* Protect the OS and the guest even if the system recommendation is higher. */
++   const uint64_t allowance = ram <= (UINT64_C(8) << 30) ? ram / 2 : ram / 4 * 3;
++   const uint64_t safe = recommended / 100 * 95;
++   return lesser(allowance, safe);
++}
++
++static void
++initialize(void)
++{
++   const char *file = getenv("PORTWYN_METAL_BUDGET_FILE");
++   if (!file)
++      return; /* Standalone renderer outside the app. */
++   enabled = true;
++   const char *debug = getenv("PORTWYN_KK_MEMORY_TRACE");
++   trace = debug && !strcmp(debug, "1");
++   device = MTLCreateSystemDefaultDevice();
++   uint64_t ram = NSProcessInfo.processInfo.physicalMemory;
++   uint64_t recommended = device.recommendedMaxWorkingSetSize;
++   /* The app forwards this switch only from a developer fault-injection run. */
++   const char *sim = getenv("PORTWYN_KK_TEST_WORKING_SET_MIB");
++   if (sim) {
++      char *end = NULL;
++      uint64_t mib = strtoull(sim, &end, 10);
++      if (*sim && !*end && mib && mib <= UINT32_MAX) {
++         recommended = lesser(recommended, mib << 20);
++         if (mib <= 6144)
++            ram = lesser(ram, UINT64_C(8) << 30);
++      }
++   }
++   limit = budget_limit(ram, recommended);
++   if (!limit || file[0] != '/')
++      return;
++   int file_fd = open(file, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++   struct stat st;
++   if (file_fd < 0)
++      return;
++   if (fstat(file_fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
++       st.st_uid != geteuid() || st.st_size != slot_count * sizeof(uint64_t)) {
++      close(file_fd);
++      return;
++   }
++   fd = file_fd;
++}
++
++static bool
++lock_byte(off_t start, short type)
++{
++   struct flock lk = { .l_type = type, .l_whence = SEEK_SET,
++                       .l_start = start, .l_len = 1 };
++   return fcntl(fd, F_SETLK, &lk) == 0;
++}
++
++static bool
++write_row(int i, uint64_t amount)
++{
++   return pwrite(fd, &amount, sizeof(amount), (off_t)i * 8) == sizeof(amount);
++}
++
++static bool
++publish(uint64_t own, uint64_t request, bool desktop)
++{
++   if (fd < 0)
++      return false;
++   /* A wedged sibling must not hang the desktop. */
++   const uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + 20000000;
++   while (!lock_byte(0, F_WRLCK)) {
++      if ((errno != EACCES && errno != EAGAIN && errno != EINTR) ||
++          clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) >= deadline)
++         return false;
++      usleep(50);
++   }
++
++   bool ok = false;
++   uint64_t rows[slot_count];
++   uint64_t others = 0;
++   if (pread(fd, rows, sizeof(rows), 0) != sizeof(rows))
++      goto unlock;
++   if (slot < 0) {
++      for (int i = 0; i < slot_count; ++i) {
++         if (lock_byte(i + 1, F_WRLCK)) {
++            slot = i;
++            break;
++         }
++      }
++      if (slot < 0)
++         goto unlock;
++   }
++   for (int i = 0; i < slot_count; ++i) {
++      if (!rows[i] || i == slot)
++         continue;
++      /* A dead worker cannot still hold a conflicting lease. */
++      struct flock lk = { .l_type = F_WRLCK, .l_whence = SEEK_SET,
++                          .l_start = i + 1, .l_len = 1 };
++      if (fcntl(fd, F_GETLK, &lk) < 0)
++         goto unlock;
++      if (lk.l_type == F_UNLCK) {
++         if (!write_row(i, 0))
++            goto unlock;
++      } else {
++         others += lesser(rows[i], limit - others);
++      }
++   }
++   uint64_t available = limit - others;
++   if (!desktop)
++      available -= lesser(available, lesser(limit / 8, UINT64_C(256) << 20));
++   ok = !request || (own < available && request <= available - own);
++   uint64_t charge = own + (ok ? request : 0);
++   if (rows[slot] != charge && !write_row(slot, charge))
++      ok = false;
++   if (trace && (request || rows[slot] != charge))
++      fprintf(stderr, "PORTWYN_METAL_GROUP pid=%d own=%" PRIu64
++              " other=%" PRIu64 " request=%" PRIu64 " limit=%" PRIu64 " ok=%d\n",
++              getpid(), own, others, request, limit, ok);
++unlock:
++   if (!lock_byte(0, F_UNLCK))
++      return false;
++   return ok;
++}
++
++static uint64_t
++charge(void)
++{
++   /* Metal can retain freed objects until a command buffer finishes.
++    * Count live allocations at least once, including lazy device memory. */
++   uint64_t current = device.currentAllocatedSize;
++   uint64_t used = committed > current ? committed : current;
++   return used + lesser(pending, UINT64_MAX - used);
++}
++
++bool
++portwyn_metal_reserve_for(uint64_t bytes, bool desktop)
++{
++   pthread_once(&once, initialize);
++   if (!enabled)
++      return true;
++   pthread_mutex_lock(&mutex);
++   bool ok = bytes && publish(charge(), bytes, desktop);
++   if (ok) {
++      pending += bytes;
++   } else {
++      uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++      if (!last_refusal || now - last_refusal >= 1000000000) {
++         last_refusal = now;
++         fprintf(stderr, "PORTWYN_METAL_BUDGET_REFUSED:%d\n", getpid());
++      }
++   }
++   pthread_mutex_unlock(&mutex);
++   return ok;
++}
++
++void
++portwyn_metal_finish(uint64_t bytes, bool success)
++{
++   if (!enabled)
++      return;
++   pthread_mutex_lock(&mutex);
++   pending -= bytes;
++   if (success)
++      committed += bytes;
++   publish(charge(), 0, false);
++   pthread_mutex_unlock(&mutex);
++}
++
++void
++portwyn_metal_release(uint64_t bytes)
++{
++   pthread_once(&once, initialize);
++   if (!enabled)
++      return;
++   pthread_mutex_lock(&mutex);
++   committed -= lesser(committed, bytes);
++   publish(charge(), 0, false);
++   pthread_mutex_unlock(&mutex);
++}
++
++void
++portwyn_metal_sample(void)
++{
++   pthread_once(&once, initialize);
++   if (!enabled)
++      return;
++   uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++   uint64_t due = atomic_load_explicit(&next_sample, memory_order_relaxed);
++   if (now < due || !atomic_compare_exchange_strong(&next_sample, &due, now + 250000000))
++      return;
++   portwyn_metal_release(0);
++}
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 980efaf..777024b 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vkr_device.h"
++#include "../portwyn_metal_budget.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_device.h"
+ 
+@@ -399,8 +400,19 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    atomic_init(&dev->pipeline_failed, false);
+ 
+    vn_replace_vkCreateDevice_args_handle(args);
+-   args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+-                                &dev->base.handle.device);
++   /* MSC's descriptor mapping (Mesa patches 0162, 0193) counts toward
++    * currentAllocatedSize before the first vkAllocateMemory. Reserve it
++    * during device creation, then replace the estimate with the live size. */
++   const bool kk = !ctx->debug_name ||
++      strncmp(ctx->debug_name, "portwyn-lane=moltenvk:", sizeof("portwyn-lane=moltenvk:") - 1);
++   const uint64_t startup = (kk ? 450ull : 2ull) << 20;
++   if (portwyn_metal_reserve_for(startup, portwyn_desktop(ctx->debug_name))) {
++      args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
++                                   &dev->base.handle.device);
++      portwyn_metal_finish(startup, false);
++   } else {
++      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
+    if (args->ret != VK_SUCCESS) {
+       free(exts);
+       free(dev);
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 1dd1403..84f40a2 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vkr_device_memory.h"
++#include "../portwyn_metal_budget.h"
+ 
+ #include <math.h>
+ 
+@@ -452,7 +453,14 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+          valid_fd_types |= 1 << VIRGL_RESOURCE_FD_DMABUF;
+    }
+ 
+-   struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
++   const uint64_t bytes = alloc_info->allocationSize;
++   struct vkr_device_memory *mem = NULL;
++   if (portwyn_metal_reserve_for(bytes, portwyn_desktop(ctx->debug_name))) {
++      mem = vkr_device_memory_create_and_add(ctx, args);
++      portwyn_metal_finish(bytes, mem != NULL);
++   } else {
++      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
+    if (!mem) {
+       if (local_import_info.fd >= 0)
+          close(local_import_info.fd);
+@@ -607,6 +615,7 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++   portwyn_metal_release(mem->allocation_size);
+    vkr_shm_free(mem->shm);
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index 335991a..6ed5ae4 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -6,6 +6,7 @@
+ #define LFT_STREAM "host-queue"
+ #include "portwyn_frame_timeline.h"
+ #include "vkr_queue.h"
++#include "../portwyn_metal_budget.h"
+ #ifdef __APPLE__
+ #include "../portwyn_thread_qos.h"
+ #endif
+@@ -433,6 +434,7 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+    lft_emit(LFT_RECEIVE,0,0,dec->portwyn_ring_id,dec->portwyn_ring_pos,
+       queue->base.id,(uintptr_t)args->fence,queue->context->ctx_id);
+    vn_replace_vkQueueSubmit_args_handle(args);
++   portwyn_metal_sample();
+ 
+    if (vkr_pipeline_failure_result(dispatch, queue->device, &args->ret))
+       return;
+@@ -489,6 +491,7 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+    lft_emit(LFT_RECEIVE,0,0,dec->portwyn_ring_id,dec->portwyn_ring_pos,
+       queue->base.id,(uintptr_t)args->fence,queue->context->ctx_id);
+    vn_replace_vkQueueSubmit2_args_handle(args);
++   portwyn_metal_sample();
+ 
+    if (vkr_pipeline_failure_result(dispatch, queue->device, &args->ret))
+       return;
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index d4828a3..19a941c 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -46,6 +46,7 @@
+ #include "tgsi/tgsi_dump.h"
+ #include "tgsi/tgsi_parse.h"
+ 
++#include "../portwyn_metal_budget.h"
+ #include "vrend_object.h"
+ #include "vrend_shader.h"
+ 
+@@ -9112,12 +9113,27 @@ vrend_renderer_resource_create(const struct vrend_renderer_resource_create_args
+    if (!gr)
+       return NULL;
+ 
++   uint64_t bytes = args->width;
++   if (args->target != PIPE_BUFFER) {
++      bytes = portwyn_multiply(bytes, args->height);
++      bytes = portwyn_multiply(bytes, MAX2(args->depth, 1));
++      bytes = portwyn_multiply(bytes, MAX2(args->array_size, 1));
++      bytes = portwyn_multiply(bytes, MAX2(args->nr_samples, 1));
++      bytes = portwyn_multiply(bytes, util_format_get_blocksize(gr->base.format));
++      if (args->last_level)
++         bytes = portwyn_multiply(bytes, 2);
++   }
++   if (!portwyn_metal_reserve(bytes)) {
++      FREE(gr);
++      return NULL;
++   }
+    if (args->target == PIPE_BUFFER) {
+       ret = vrend_resource_alloc_buffer(gr, args->flags);
+    } else {
+       const enum virgl_formats format = gr->base.format;
+       ret = vrend_resource_alloc_texture(gr, format, image_oes);
+    }
++   portwyn_metal_finish(bytes, false);
+ 
+    if (ret) {
+       FREE(gr);

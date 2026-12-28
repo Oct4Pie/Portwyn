@@ -1,0 +1,25 @@
+Subject: ntdll: Free the emulator stack when a thread exits
+
+Base: ValveSoftware/wine 4c5e47d409a8, after proton-exp11/0040
+Upstream: no fix found on WineHQ master
+
+The CPU area starts one guard page above the start of the stack, so the
+release failed and each x64 thread left 1 MB of address space mapped.
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 3efac71..9c492e7 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4379,8 +4379,11 @@ void virtual_free_teb( TEB *teb )
+ #ifdef __aarch64__
+     if (teb->ChpeV2CpuAreaInfo)
+     {
++        /* init_thread_stack() places the CPU area above the guard page */
++        ptr = (char *)teb->ChpeV2CpuAreaInfo - kernel_stack_guard_size;
+         size = 0;
+-        NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
++        NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
++        teb->ChpeV2CpuAreaInfo = NULL;
+     }
+ #endif
+     if (thread_data->kernel_stack)

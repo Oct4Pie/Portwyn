@@ -1,0 +1,135 @@
+Subject: proxy: give the worker sockets room for submits
+
+A Unix socket on macOS holds 8 KiB. About 30 submits filled it, and the next
+send held the client's device thread until the worker read. Ask for 1 MiB on
+both ends, and log sends over 1 ms at powers of two.
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0081.
+Upstream: not present in virglrenderer main, 2026-12-23.
+
+diff --git a/server/render_socket.c b/server/render_socket.c
+index 6c4f405..5d6d161 100644
+--- a/server/render_socket.c
++++ b/server/render_socket.c
+@@ -47,6 +47,13 @@ render_socket_pair(int out_fds[static 2])
+       return false;
+    }
+ 
++   /* The default 8 KiB on macOS stops the client after about 30 submits. */
++   const int size = 1024 * 1024;
++   for (int i = 0; i < 2; i++) {
++      if (setsockopt(out_fds[i], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)))
++         render_log("failed to size socket buffer: %s", strerror(errno));
++   }
++
+    return true;
+ }
+ 
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index 0ef701d..371b123 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -237,6 +237,7 @@ proxy_context_fence_socket_attach(struct proxy_context *ctx)
+       proxy_log("fence channel: socketpair failed");
+       return false;
+    }
++   proxy_socket_size_buffers(fds);
+    for (int i = 0; i < 2; i++) {
+       const int flags = fcntl(fds[i], F_GETFD);
+       if (flags >= 0)
+diff --git a/src/proxy/proxy_socket.c b/src/proxy/proxy_socket.c
+index 8ceeb59..f605aef 100644
+--- a/src/proxy/proxy_socket.c
++++ b/src/proxy/proxy_socket.c
+@@ -7,6 +7,7 @@
+ #include "server/render_protocol.h"
+ 
+ #include <poll.h>
++#include <stdio.h>
+ #include <sys/socket.h>
+ #include <sys/types.h>
+ #include <sys/uio.h>
+@@ -21,6 +22,17 @@
+ #endif /* MSG_CMSG_CLOEXEC */
+ #endif /* __APPLE__ */
+ 
++/* The default 8 KiB on macOS stops the sender after about 30 submits. */
++void
++proxy_socket_size_buffers(const int fds[static 2])
++{
++   const int size = 1024 * 1024;
++   for (int i = 0; i < 2; i++) {
++      if (setsockopt(fds[i], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)))
++         proxy_log("failed to size socket buffer: %s", strerror(errno));
++   }
++}
++
+ /* this is only used when the render server is started on demand */
+ bool
+ proxy_socket_pair(int out_fds[static 2])
+@@ -34,6 +46,7 @@ proxy_socket_pair(int out_fds[static 2])
+       proxy_log("failed to create socket pair");
+       return false;
+    }
++   proxy_socket_size_buffers(out_fds);
+ 
+    return true;
+ }
+@@ -516,6 +529,31 @@ proxy_socket_sendmsg(struct proxy_socket *socket, const struct msghdr *msg)
+ #endif
+ }
+ 
++static uint64_t
++proxy_socket_now_ns(void)
++{
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
++}
++
++/* A send that waits stops every device of the VM. Log powers of two. */
++static void
++proxy_socket_note_send(uint64_t ns)
++{
++   static atomic_uint_fast64_t count, longest;
++   if (ns < 1000000)
++      return;
++
++   uint64_t max = atomic_load(&longest);
++   while (ns > max && !atomic_compare_exchange_weak(&longest, &max, ns))
++      ;
++   const uint64_t n = atomic_fetch_add(&count, 1) + 1;
++   if (!(n & (n - 1)))
++      fprintf(stderr, "renderer socket: %" PRIu64 " sends took over 1 ms, longest %" PRIu64
++              " us\n", n, (uint64_t)atomic_load(&longest) / 1000);
++}
++
+ static bool
+ proxy_socket_send_request_internal(struct proxy_socket *socket,
+                                    const void *data,
+@@ -546,7 +584,10 @@ proxy_socket_send_request_internal(struct proxy_socket *socket,
+       memcpy(CMSG_DATA(cmsg), fds, sizeof(*fds) * fd_count);
+    }
+ 
+-   return proxy_socket_sendmsg(socket, &msg);
++   const uint64_t start = proxy_socket_now_ns();
++   const bool ok = proxy_socket_sendmsg(socket, &msg);
++   proxy_socket_note_send(proxy_socket_now_ns() - start);
++   return ok;
+ }
+ 
+ bool
+diff --git a/src/proxy/proxy_socket.h b/src/proxy/proxy_socket.h
+index 280578b..2b1bb5b 100644
+--- a/src/proxy/proxy_socket.h
++++ b/src/proxy/proxy_socket.h
+@@ -15,6 +15,9 @@ struct proxy_socket {
+ bool
+ proxy_socket_pair(int out_fds[static 2]);
+ 
++void
++proxy_socket_size_buffers(const int fds[static 2]);
++
+ bool
+ proxy_socket_is_valid(int fd);
+ 

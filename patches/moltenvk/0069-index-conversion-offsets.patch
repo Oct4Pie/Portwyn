@@ -1,0 +1,100 @@
+Convert 8-bit indices and fans at the right offset.
+
+8-bit indices were converted into the start of a shared buffer, not into their
+part of it, and a second submit converted the converted ones. A fan with a
+restart drew leftover indices, and one with fewer than 3 indices a huge count.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0068.
+Upstream: main converts 8-bit indices when drawing since https://github.com/KhronosGroup/MoltenVK/pull/2737,
+which needs its new command encoder.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index 4345b7f..37d1b9a 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -102,15 +102,17 @@ VkResult MVKCmdBindIndexBuffer::setContent(MVKCommandBuffer* cmdBuff,
+ }
+ 
+ void MVKCmdBindIndexBuffer::encode(MVKCommandEncoder* cmdEncoder) {
+-    if (_binding.mtlBuffer == nullptr) {
++    // The command can be encoded again, so its own binding must not change.
++    MVKIndexMTLBufferBinding binding = _binding;
++    if (binding.mtlBuffer == nullptr) {
+         // In the null buffer case, offset must be 0, and since we don't support nullDescriptor, the indices are undefined.
+         // Thus, we can use a simple temporary buffer to stand in for the index buffer here.
+-        const auto* placeholderBuffer = cmdEncoder->getTempMTLBuffer(_binding.size);
+-        _binding.mtlBuffer = placeholderBuffer->_mtlBuffer;
+-        _binding.offset = placeholderBuffer->_offset;
+-    } else if (_binding.vkIndexType == VK_INDEX_TYPE_UINT8) {
++        const auto* placeholderBuffer = cmdEncoder->getTempMTLBuffer(binding.size);
++        binding.mtlBuffer = placeholderBuffer->_mtlBuffer;
++        binding.offset = placeholderBuffer->_offset;
++    } else if (binding.vkIndexType == VK_INDEX_TYPE_UINT8) {
+         // Copy 8-bit indices into 16-bit index buffer compatible with Metal.
+-        const auto numIndices = _binding.size;
++        const auto numIndices = binding.size;
+         auto* uint16Buf = cmdEncoder->getTempMTLBuffer(numIndices * 2);
+ 
+         cmdEncoder->encodeStoreActions(true);
+@@ -125,8 +127,8 @@ void MVKCmdBindIndexBuffer::encode(MVKCommandEncoder* cmdEncoder) {
+         MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+         id<MTLComputeCommandEncoder> mtlComputeEnc = cmdEncoder->getMTLComputeEncoder(kMVKCommandConvertUint8Indices);
+         state.bindPipeline(mtlComputeEnc, cps);
+-        state.bindBuffer(mtlComputeEnc, _binding.mtlBuffer, _binding.offset, 0);
+-        state.bindBuffer(mtlComputeEnc, uint16Buf->_mtlBuffer, 0, 1);
++        state.bindBuffer(mtlComputeEnc, binding.mtlBuffer, binding.offset, 0);
++        state.bindBuffer(mtlComputeEnc, uint16Buf->_mtlBuffer, uint16Buf->_offset, 1);
+ 
+         // Run as many full threadgroups as will fit into the buffer content.
+         if (tgCount > 0) {
+@@ -140,8 +142,8 @@ void MVKCmdBindIndexBuffer::encode(MVKCommandEncoder* cmdEncoder) {
+         if (remainderIndexCount > 0) {
+             if (tgCount > 0) {
+                 const auto indicesConverted = tgCount * tgWidth;
+-                state.bindBuffer(mtlComputeEnc, _binding.mtlBuffer, _binding.offset + indicesConverted, 0);
+-                state.bindBuffer(mtlComputeEnc, uint16Buf->_mtlBuffer, indicesConverted * 2, 1);
++                state.bindBuffer(mtlComputeEnc, binding.mtlBuffer, binding.offset + indicesConverted, 0);
++                state.bindBuffer(mtlComputeEnc, uint16Buf->_mtlBuffer, uint16Buf->_offset + indicesConverted * 2, 1);
+             }
+             [mtlComputeEnc dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+                            threadsPerThreadgroup: MTLSizeMake(remainderIndexCount, 1, 1)];
+@@ -150,11 +152,12 @@ void MVKCmdBindIndexBuffer::encode(MVKCommandEncoder* cmdEncoder) {
+         // Running this stage prematurely ended the render pass, so we have to start it up again.
+         cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
+ 
+-        _binding.mtlBuffer = uint16Buf->_mtlBuffer;
+-        _binding.offset = uint16Buf->_offset;
++        binding.mtlBuffer = uint16Buf->_mtlBuffer;
++        binding.offset = uint16Buf->_offset;
++        binding.size = numIndices * 2;
+     }
+ 
+-    cmdEncoder->getState().bindIndexBuffer(_binding);
++    cmdEncoder->getState().bindIndexBuffer(binding);
+ }
+ 
+ #pragma mark -
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+index da84eb1..8edc491 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+@@ -264,6 +264,8 @@ static inline void populateTriIndxsFromTriFan(device T* triIdxs,
+ 			triFanIdxIdx++;
+ 		}
+ 	}
++	// A restart leaves fewer triangles than the draw's index count. Make the rest empty.
++	while (triIdxIdx < (triFanIdxCnt - 2) * 3) triIdxs[triIdxIdx++] = triFanIdxs[0];
+ }
+ 
+ kernel void cmdDrawIndirectPopulateIndexes(const device char* srcBuff [[buffer(0)]],
+@@ -329,7 +331,9 @@ kernel void cmdDrawIndexedIndirectConvertBuffers(const device char* srcBuff [[bu
+ 	if (vtxAdj.isMultiView) {
+ 		dst.instanceCount *= viewCount;
+ 	}
+-	if (vtxAdj.isTriFan) {
++	if (vtxAdj.isTriFan && src.indexCount < 3) {
++		dst.indexCount = 0;
++	} else if (vtxAdj.isTriFan) {
+ 		dst.indexCount = (src.indexCount - 2) * 3;
+ 		switch (vtxAdj.idxType) {
+ 			case MTLIndexTypeUInt16:

@@ -1,0 +1,64 @@
+Subject: [LOCAL] winewayland: Keep Vulkan parents and scale via wp_viewporter
+
+Base: ValveSoftware/wine 4c5e47d409a8012da3c678f09650acef4a7a27a1 after 0029.
+
+Proton can omit a window's GDI surface after a client surface attaches.
+Keep the parent of a visible toplevel client in this case. An unparented
+Vulkan surface receives buffers but never appears in the compositor.
+
+Wayland supplies a variable swapchain extent. Proton's DPI scaler uses
+the minimum (1x1 on Venus) as its output size. Let Wine's Wayland
+viewport scale the client image instead, both at creation and acquire.
+Leave X11 scaling and driver selection unchanged.
+
+Valve experimental_11.0 9e1b158b and
+bleeding-edge 7f082c6b retain both paths. WineHQ a2dbe4e6 lacks the
+Proton-specific optimization and scaler.
+https://github.com/ValveSoftware/wine/commit/454e0dcddc9eb15d908039188e26d038b97e9f3f
+https://github.com/ValveSoftware/Proton/issues/9860
+https://gitlab.winehq.org/wine/wine/-/merge_requests/11354
+https://gitlab.winehq.org/wine/wine/-/merge_requests/8718
+https://gitlab.winehq.org/wine/wine/-/merge_requests/12793
+
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -460,7 +460,9 @@
+     data->is_fullscreen = fullscreen;
+     data->managed = managed;
+ 
+-    if (!surface)
++    /* Proton omits the GDI backing store for client-rendered windows.
++     * A Vulkan subsurface still needs its visible parent. */
++    if (!surface && !(toplevel == hwnd && data->client_surface && NtUserIsWindowVisible(hwnd)))
+     {
+         if ((client = data->client_surface))
+         {
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -146,6 +146,7 @@
+     struct vulkan_surface obj;
+     struct client_surface *client;
+     HWND hwnd;
++    BOOL use_viewporter;
+ };
+ 
+ static struct surface *surface_from_handle( VkSurfaceKHR handle )
+@@ -2266,6 +2267,9 @@
+         free( surface );
+         return res;
+     }
++    /* Wine maps the enabled Win32 surface extension to the active driver.
++     * Wayland scales via wp_viewporter. Its minimum extent can be 1x1. */
++    surface->use_viewporter = instance->extensions.has_VK_KHR_wayland_surface;
+     add_window_client_surface( surface->hwnd, surface->client );
+     set_window_pixel_format( surface->hwnd, -1, TRUE );
+ 
+@@ -3068,7 +3072,7 @@
+ static BOOL surface_get_fshack_dpi( struct surface *surface )
+ {
+     UINT dpi = NtUserGetDpiForWindow( surface->hwnd ), raw = NtUserGetWinMonitorDpi( surface->hwnd, MDT_RAW_DPI );
+-    return fshack_enabled && dpi != raw ? raw : 0;
++    return fshack_enabled && !surface->use_viewporter && dpi != raw ? raw : 0;
+ }
+ 
+ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchainCreateInfoKHR *create_info,

@@ -1,0 +1,496 @@
+Subject: kk: search for a buffer address once in converter shaders
+
+Shaders that read through buffer addresses search a sorted table for the
+buffer. Each access had a fast path from a shared search and a second search
+as its fallback, so most of a D3D12 shader could be copies of the search.
+
+Search once per address and 64 KiB window, starting from the lowest offset
+used. Each record now names the buffer that ends last among those starting at
+or before it, so the search result is enough for every access: loads outside
+it return zero, stores and atomics are skipped. An access whose lowest
+neighbour lies before the start of the buffer also reads as outside.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 after Portwyn 0263.
+Upstream has no converter path.
+https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/kosmickrisp
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -639,7 +639,7 @@ msc_cache_log(const char *kind, const char *result, const uint8_t key[32])
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+    struct blob b;
+    blob_init(&b);
+-   const char abi[] = "portwyn-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1-minlodv3-samplerorder-texelmirrorv2-customborderv2";
++   const char abi[] = "portwyn-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav2-coherentv1-sparsestatusv1-minlodv3-samplerorder-texelmirrorv2-customborderv2";
+    blob_write_bytes(&b, abi, sizeof(abi));
+    blob_write_uint32(&b, debug_get_option_msc_address_share() ? 2u : 1u);
+    blob_write_uint32(&b, msc_coherent_mode());
+--- a/src/kosmickrisp/vulkan/kk_msc_address_nir.h
++++ b/src/kosmickrisp/vulkan/kk_msc_address_nir.h
+@@ -13,13 +13,14 @@ msc_address_heap_descriptor(nir_builder *b, nir_def *index,
+ }
+ 
+ static nir_def *
+-msc_address_record_load(nir_builder *b, nir_def *directory,
+-                         nir_def *index, unsigned field)
++msc_address_record_load(nir_builder *b, nir_def *directory, nir_def *index,
++                        unsigned field, unsigned components)
+ {
+-   return nir_load_ssbo(b, 4, 32, directory,
++   return nir_load_ssbo(b, components, 32, directory,
+       nir_iadd_imm(b, nir_imul_imm(b, index, sizeof(struct msc_address_record)),
+          MSC_ADDRESS_RECORD_OFFSET + field),
+-      .align_mul = 16, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++      .align_mul = 16, .align_offset = field % 16,
++      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+ }
+ 
+ static nir_def *
+@@ -29,9 +30,15 @@ msc_address_u64(nir_builder *b, nir_def *words, unsigned component)
+       nir_channel(b, words, component + 1));
+ }
+ 
+-static nir_def *
+-msc_address_lookup(nir_builder *b, nir_def *address, unsigned bytes,
+-                      nir_def **offset, nir_def **avail)
++struct msc_address_result {
++   nir_def *descriptor, *offset, *avail;
++};
++
++/* Finds the buffer holding `address` that reaches furthest past it: its heap
++ * descriptor, the address's offset in it and the bytes left from there. When
++ * no buffer holds it the descriptor is the device's zero table, with 0 left. */
++static struct msc_address_result
++msc_address_lookup(nir_builder *b, nir_def *address)
+ {
+    nir_def *runtime_index = nir_vulkan_resource_index(b, 2, 32,
+       nir_imm_int(b, 0), .desc_set = 31, .binding = 0,
+@@ -48,59 +55,67 @@ msc_address_lookup(nir_builder *b, nir_def *address, unsigned bytes,
+    nir_def *count = nir_channel(b, header, 0);
+    nir_def *directory = msc_address_heap_descriptor(b,
+       nir_channel(b, header, 1), nir_descriptor_type_storage_buffer);
+-   nir_def *needed_end = nir_iadd_imm(b, address, bytes);
+    nir_variable *lo = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_lo");
+    nir_variable *hi = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_hi");
+-   nir_variable *result = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_heap");
+-   nir_variable *result_offset = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_offset");
+-   nir_variable *result_avail = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_avail");
+    nir_store_var(b, lo, nir_imm_int(b, 0), 1);
+    nir_store_var(b, hi, count, 1);
+-   nir_store_var(b, result, nir_imm_int(b, 0), 1);
+-   nir_store_var(b, result_offset, nir_imm_int(b, 0), 1);
+-   nir_store_var(b, result_avail, nir_imm_int(b, 0), 1);
+    nir_push_loop(b);
+    nir_def *low = nir_load_var(b, lo), *high = nir_load_var(b, hi);
+    nir_push_if(b, nir_uge(b, low, high));
+    nir_jump(b, nir_jump_break);
+    nir_pop_if(b, NULL);
+    nir_def *mid = nir_iadd(b, low, nir_ushr_imm(b, nir_isub(b, high, low), 1));
+-   nir_def *tail = msc_address_record_load(b, directory, mid, 16);
+-   nir_push_if(b, nir_uge(b, msc_address_u64(b, tail, 0), needed_end));
+-   nir_store_var(b, hi, mid, 1);
+-   nir_push_else(b, NULL);
+-   nir_store_var(b, lo, nir_iadd_imm(b, mid, 1), 1);
+-   nir_pop_if(b, NULL);
++   nir_def *base = msc_address_record_load(b, directory, mid,
++      offsetof(struct msc_address_record, base), 2);
++   nir_def *below = nir_uge(b, address, msc_address_u64(b, base, 0));
++   nir_store_var(b, lo, nir_bcsel(b, below, nir_iadd_imm(b, mid, 1), low), 1);
++   nir_store_var(b, hi, nir_bcsel(b, below, high, mid), 1);
+    nir_pop_loop(b, NULL);
+ 
+    nir_def *index = nir_load_var(b, lo);
+-   nir_push_if(b, nir_ult(b, index, count));
+-   nir_def *record = msc_address_record_load(b, directory, index, 0);
+-   nir_def *base = msc_address_u64(b, record, 0);
+-   nir_def *end = msc_address_u64(b, record, 2);
+-   nir_def *fits = nir_iand(b, nir_uge(b, address, base),
+-      nir_iand(b, nir_uge(b, end, needed_end), nir_uge(b, needed_end, address)));
+-   nir_push_if(b, fits);
+-   tail = msc_address_record_load(b, directory, index, 16);
+-   nir_store_var(b, result, nir_channel(b, tail, 2), 1);
+-   nir_store_var(b, result_offset, nir_u2u32(b, nir_isub(b, address, base)), 1);
+-   nir_store_var(b, result_avail, nir_u2u32(b, nir_umin(b, nir_isub(b, end, address),
+-      nir_imm_int64(b, UINT32_MAX))), 1);
+-   nir_pop_if(b, NULL);
+-   nir_pop_if(b, NULL);
+-   *offset = nir_load_var(b, result_offset);
+-   if (avail) *avail = nir_load_var(b, result_avail);
+-   return msc_address_heap_descriptor(b, nir_load_var(b, result),
+-      nir_descriptor_type_storage_buffer);
++   index = nir_isub(b, index, nir_b2i32(b, nir_ine_imm(b, index, 0)));
++   nir_def *owner = msc_address_record_load(b, directory, index,
++      offsetof(struct msc_address_record, owner_base), 2);
++   nir_def *tail = msc_address_record_load(b, directory, index,
++      offsetof(struct msc_address_record, owner_end), 3);
++   nir_def *owner_base = msc_address_u64(b, owner, 0);
++   nir_def *owner_end = msc_address_u64(b, tail, 0);
++   nir_def *held = nir_iand(b, nir_uge(b, address, owner_base),
++                            nir_ult(b, address, owner_end));
++   nir_def *zero = nir_imm_int(b, 0);
++   return (struct msc_address_result) {
++      .descriptor = msc_address_heap_descriptor(b,
++         nir_bcsel(b, held, nir_channel(b, tail, 2), zero),
++         nir_descriptor_type_storage_buffer),
++      .offset = nir_bcsel(b, held,
++         nir_u2u32(b, nir_isub(b, address, owner_base)), zero),
++      .avail = nir_bcsel(b, held,
++         nir_u2u32(b, nir_isub(b, owner_end, address)), zero),
++   };
+ }
+ 
++/* Accesses at constant offsets from one address, close enough together for one
++ * lookup to serve them all. */
++struct msc_address_group {
++   nir_def *base;
++   struct msc_address_group *next;
++   uint64_t first;
++   unsigned accesses;
++   bool resolved;
++   struct msc_address_result found;
++};
++
++struct msc_address_access {
++   nir_intrinsic_instr *intr;
++   struct msc_address_group *group;
++   uint64_t constant;
++   unsigned bytes;
++};
++
+ struct msc_address_state {
+    unsigned lookups, shared;
+    struct hash_table *bases;
+-};
+-
+-struct msc_address_base {
+-   nir_def *descriptor, *offset, *avail;
++   void *mem_ctx;
+ };
+ 
+ static nir_def *
+@@ -131,21 +146,25 @@ msc_address_split(nir_def *address, uint64_t *constant)
+    return s.def;
+ }
+ 
+-static struct msc_address_base *
+-msc_address_base_lookup(nir_builder *b, struct msc_address_state *state,
+-                        nir_def *base)
++static struct msc_address_group *
++msc_address_group_for(struct msc_address_state *state, nir_def *base,
++                      uint64_t constant)
+ {
+    struct hash_entry *entry = _mesa_hash_table_search(state->bases, base);
+-   if (entry) return entry->data;
+-   struct msc_address_base *result = ralloc(state->bases, struct msc_address_base);
+-   nir_instr *parent = nir_def_instr(base);
+-   b->cursor = parent->type == nir_instr_type_phi ?
+-      nir_after_phis(parent->block) : nir_after_instr(parent);
+-   ++state->lookups;
+-   result->descriptor = msc_address_lookup(b, base, 1, &result->offset,
+-                                           &result->avail);
+-   _mesa_hash_table_insert(state->bases, base, result);
+-   return result;
++   struct msc_address_group *head = entry ? entry->data : NULL;
++   for (struct msc_address_group *g = head; g; g = g->next) {
++      if (g->first >> MSC_ADDRESS_WINDOW_SHIFT ==
++          constant >> MSC_ADDRESS_WINDOW_SHIFT) {
++         g->first = MIN2(g->first, constant);
++         return g;
++      }
++   }
++   struct msc_address_group *g = rzalloc(state->mem_ctx, struct msc_address_group);
++   g->base = base;
++   g->first = constant;
++   g->next = head;
++   _mesa_hash_table_insert(state->bases, base, g);
++   return g;
+ }
+ 
+ static nir_def *
+@@ -179,68 +198,115 @@ msc_address_emit(nir_builder *b, nir_intrinsic_instr *intr, nir_def *descriptor,
+ }
+ 
+ static bool
+-msc_lower_global_address(nir_builder *b, nir_intrinsic_instr *intr,
+-                         struct msc_address_state *state)
++msc_address_collect(nir_intrinsic_instr *intr, struct msc_address_state *state,
++                    struct msc_address_access *out)
+ {
+-   if (intr->intrinsic == nir_intrinsic_barrier) {
+-      nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+-      if (!(modes & nir_var_mem_global)) return false;
+-      nir_intrinsic_set_memory_modes(intr,
+-         (modes & ~nir_var_mem_global) | nir_var_mem_ssbo);
+-      return true;
+-   }
+-   unsigned addr_src, bytes;
++   nir_def *address;
++   unsigned bytes;
+    switch (intr->intrinsic) {
+    case nir_intrinsic_load_global:
+    case nir_intrinsic_load_global_constant:
+-      addr_src = 0;
++      address = intr->src[0].ssa;
+       bytes = intr->def.num_components * intr->def.bit_size / 8;
+       break;
+    case nir_intrinsic_store_global:
+-      addr_src = 1;
++      address = intr->src[1].ssa;
+       bytes = intr->src[0].ssa->num_components * intr->src[0].ssa->bit_size / 8;
+       break;
+    case nir_intrinsic_global_atomic:
+    case nir_intrinsic_global_atomic_swap:
+-      addr_src = 0;
++      address = intr->src[0].ssa;
+       bytes = intr->def.bit_size / 8;
+       break;
+    default:
+       return false;
+    }
+-   assert(bytes <= MSC_ADDRESS_CHUNK_OVERLAP);
+-   enum gl_access_qualifier access = ACCESS_NON_UNIFORM;
+-   if (nir_intrinsic_has_access(intr)) access |= nir_intrinsic_access(intr);
+-   if (access & ACCESS_VOLATILE) access |= ACCESS_COHERENT;
+-   nir_def *address = intr->src[addr_src].ssa;
+-   uint64_t constant;
+-   nir_def *base = state->bases ? msc_address_split(address, &constant) : address;
+-   nir_def *replacement;
+-   if (base != address) {
+-      struct msc_address_base *shared = msc_address_base_lookup(b, state, base);
++   uint64_t constant = 0;
++   nir_def *base = address;
++   struct msc_address_group *group;
++   if (state->bases) {
++      base = msc_address_split(address, &constant);
++      group = msc_address_group_for(state, base, constant);
++   } else {
++      group = rzalloc(state->mem_ctx, struct msc_address_group);
++      group->base = base;
++   }
++   ++group->accesses;
++   *out = (struct msc_address_access) { intr, group, constant, bytes };
++   return true;
++}
++
++static void
++msc_lower_global_address(nir_builder *b, struct msc_address_state *state,
++                         const struct msc_address_access *access)
++{
++   nir_intrinsic_instr *intr = access->intr;
++   struct msc_address_group *group = access->group;
++   if (!group->resolved) {
++      /* Where the base is defined, so the result reaches every access; a lone
++       * access keeps its lookup behind whatever branch it is in. */
++      nir_instr *parent = nir_def_instr(group->base);
++      if (group->accesses == 1)
++         b->cursor = nir_before_instr(&intr->instr);
++      else
++         b->cursor = parent->type == nir_instr_type_phi ?
++            nir_after_phis(parent->block) : nir_after_instr(parent);
++      group->found = msc_address_lookup(b,
++         nir_iadd_imm(b, group->base, group->first));
++      group->resolved = true;
++      ++state->lookups;
++   } else {
+       ++state->shared;
+-      b->cursor = nir_before_instr(&intr->instr);
+-      nir_def *fits = nir_uge(b, shared->avail,
+-         nir_imm_int(b, (uint32_t)(constant + bytes)));
++   }
++
++   enum gl_access_qualifier flags = ACCESS_NON_UNIFORM;
++   if (nir_intrinsic_has_access(intr)) flags |= nir_intrinsic_access(intr);
++   if (flags & ACCESS_VOLATILE) flags |= ACCESS_COHERENT;
++
++   const uint32_t delta = access->constant - group->first;
++   assert(delta + access->bytes <= MSC_ADDRESS_CHUNK_OVERLAP);
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *fits = nir_uge_imm(b, group->found.avail, delta + access->bytes);
++   nir_def *offset = nir_iadd_imm(b, group->found.offset, delta);
++   nir_def *replacement;
++   if ((intr->intrinsic == nir_intrinsic_load_global ||
++        intr->intrinsic == nir_intrinsic_load_global_constant) &&
++       access->bytes <= KK_BUFFER_TAIL_PAD) {
++      /* As msc_lower_ssbo_select_bounds: offset 0 is always readable. */
++      nir_def *value = msc_address_emit(b, intr, group->found.descriptor,
++         nir_bcsel(b, fits, offset, nir_imm_int(b, 0)), flags);
++      replacement = nir_bcsel(b, fits, value,
++         nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
++   } else {
++      nir_def *zero = nir_intrinsic_infos[intr->intrinsic].has_dest ?
++         nir_imm_zero(b, intr->def.num_components, intr->def.bit_size) : NULL;
+       nir_push_if(b, fits);
+-      nir_def *fast = msc_address_emit(b, intr, shared->descriptor,
+-         nir_iadd_imm(b, shared->offset, constant), access);
+-      nir_push_else(b, NULL);
+-      nir_def *offset;
+-      ++state->lookups;
+-      nir_def *descriptor = msc_address_lookup(b, address, bytes, &offset, NULL);
+-      nir_def *slow = msc_address_emit(b, intr, descriptor, offset, access);
++      nir_def *value =
++         msc_address_emit(b, intr, group->found.descriptor, offset, flags);
+       nir_pop_if(b, NULL);
+-      replacement = fast ? nir_if_phi(b, fast, slow) : NULL;
+-   } else {
+-      b->cursor = nir_before_instr(&intr->instr);
+-      nir_def *offset;
+-      ++state->lookups;
+-      nir_def *descriptor = msc_address_lookup(b, address, bytes, &offset, NULL);
+-      replacement = msc_address_emit(b, intr, descriptor, offset, access);
++      replacement = zero ? nir_if_phi(b, value, zero) : NULL;
++   }
++   if (replacement) {
++      /* A loaded pointer can be the base of later accesses. */
++      struct hash_entry *entry = state->bases ?
++         _mesa_hash_table_search(state->bases, &intr->def) : NULL;
++      if (entry) {
++         for (struct msc_address_group *g = entry->data; g; g = g->next)
++            g->base = replacement;
++      }
++      nir_def_rewrite_uses(&intr->def, replacement);
+    }
+-   if (replacement) nir_def_rewrite_uses(&intr->def, replacement);
+    nir_instr_remove(&intr->instr);
++}
++
++static bool
++msc_lower_global_barrier(nir_intrinsic_instr *intr)
++{
++   if (intr->intrinsic != nir_intrinsic_barrier) return false;
++   nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
++   if (!(modes & nir_var_mem_global)) return false;
++   nir_intrinsic_set_memory_modes(intr,
++      (modes & ~nir_var_mem_global) | nir_var_mem_ssbo);
+    return true;
+ }
+ 
+@@ -267,29 +333,35 @@ msc_lower_buffer_addresses(nir_shader *nir)
+       NIR_PASS(_, nir, nir_opt_algebraic);
+       NIR_PASS(_, nir, nir_opt_cse);
+    }
+-   struct msc_address_state state = {0};
++   struct msc_address_state state = { .mem_ctx = ralloc_context(NULL) };
+    if (debug_get_option_msc_address_share())
+-      state.bases = _mesa_pointer_hash_table_create(NULL);
++      state.bases = _mesa_pointer_hash_table_create(state.mem_ctx);
+    nir_foreach_function_impl(impl, nir) {
++      bool impl_progress = false;
+       struct util_dynarray accesses;
+       util_dynarray_init(&accesses, NULL);
+       nir_foreach_block(block, impl) {
+          nir_foreach_instr(instr, block) {
+-            if (instr->type == nir_instr_type_intrinsic)
+-               util_dynarray_append_typed(&accesses, nir_intrinsic_instr *,
+-                                    nir_instr_as_intrinsic(instr));
++            if (instr->type != nir_instr_type_intrinsic) continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            struct msc_address_access access;
++            if (msc_address_collect(intr, &state, &access))
++               util_dynarray_append(&accesses, access);
++            else
++               impl_progress |= msc_lower_global_barrier(intr);
+          }
+       }
+       nir_builder b = nir_builder_create(impl);
+-      bool impl_progress = false;
+-      util_dynarray_foreach(&accesses, nir_intrinsic_instr *, intr)
+-         impl_progress |= msc_lower_global_address(&b, *intr, &state);
++      util_dynarray_foreach(&accesses, struct msc_address_access, access) {
++         msc_lower_global_address(&b, &state, access);
++         impl_progress = true;
++      }
+       util_dynarray_fini(&accesses);
+       if (state.bases) _mesa_hash_table_clear(state.bases, NULL);
+       nir_progress(impl_progress, impl, nir_metadata_none);
+       progress |= impl_progress;
+    }
+-   if (state.bases) _mesa_hash_table_destroy(state.bases, NULL);
++   ralloc_free(state.mem_ctx);
+    if (debug_get_option_msc_address_log())
+       fprintf(stderr, "PORTWYN_KK_MSC_ADDRESS stage=%s lookups=%u shared=%u\n",
+          _mesa_shader_stage_to_string(nir->info.stage), state.lookups, state.shared);
+--- a/src/kosmickrisp/vulkan/kk_msc_address_runtime.h
++++ b/src/kosmickrisp/vulkan/kk_msc_address_runtime.h
+@@ -4,15 +4,19 @@
+ #define KK_MSC_ADDRESS_RUNTIME_H
+ 
+ /* Addresses are native Metal GPU addresses, never Dozen heap-index encodings.
+- * Sorted intervals and prefix_end preserve enclosing ranges across aliases.
+- * Chunk overlap covers the maximum lowered access; logical ends stay exact. */
++ * Records are sorted by base. Each names the buffer that ends last among those
++ * starting at or before it, so if any buffer holds an address, the last record
++ * at or below that address names one that holds as much after it as any other.
++ * Chunk overlap covers the widest window a shader looks up at once; logical
++ * ends stay exact. */
+ #define MSC_ADDRESS_RUNTIME_WORD 29
+ #define MSC_ADDRESS_CHUNK_SIZE (UINT64_C(1) << 31)
+-#define MSC_ADDRESS_CHUNK_OVERLAP 256u
++#define MSC_ADDRESS_WINDOW_SHIFT 16
++#define MSC_ADDRESS_CHUNK_OVERLAP ((1u << MSC_ADDRESS_WINDOW_SHIFT) + 256u)
+ #define MSC_ADDRESS_RECORD_OFFSET 256u
+ 
+ struct msc_address_record {
+-   uint64_t base, end, prefix_end;
++   uint64_t base, owner_base, owner_end;
+    uint32_t heap_index, reserved;
+ };
+ static_assert(sizeof(struct msc_address_record) == 32, "address directory ABI");
+@@ -56,7 +60,8 @@ msc_address_compare(const void *a_, const void *b_)
+ {
+    const struct msc_address_record *a = a_, *b = b_;
+    if (a->base != b->base) return a->base < b->base ? -1 : 1;
+-   if (a->end != b->end) return a->end < b->end ? -1 : 1;
++   if (a->owner_end != b->owner_end)
++      return a->owner_end < b->owner_end ? -1 : 1;
+    return 0;
+ }
+ 
+@@ -86,8 +91,9 @@ msc_address_build_locked(struct kk_device *dev,
+       if (count > dev->msc->heap_slots - 3)
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
++   /* The spare zero record is what a lookup reads when there are no buffers. */
+    uint64_t bytes = MSC_ADDRESS_RECORD_OFFSET +
+-                    count * sizeof(struct msc_address_record);
++                    (count + 1) * sizeof(struct msc_address_record);
+    struct msc_address_snapshot *snapshot = calloc(1, sizeof(*snapshot));
+    if (!snapshot) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    snapshot->heap_count = (uint32_t)count + 2;
+@@ -119,7 +125,7 @@ msc_address_build_locked(struct kk_device *dev,
+             MSC_ADDRESS_CHUNK_SIZE + MSC_ADDRESS_CHUNK_OVERLAP);
+          records[n++] = (struct msc_address_record) {
+             .base = buffer->vk.device_address + offset,
+-            .end = buffer->vk.device_address + offset + length,
++            .owner_end = buffer->vk.device_address + offset + length,
+          };
+       }
+    }
+@@ -131,17 +137,23 @@ msc_address_build_locked(struct kk_device *dev,
+    heap[snapshot->heap_base + 1] = (struct kk_msc_entry) {
+       .address = snapshot->bo->gpu, .metadata = bytes,
+    };
+-   uint64_t prefix_end = 0;
+    for (unsigned i = 0; i < count; i++) {
+-      records[i].prefix_end = prefix_end = MAX2(prefix_end, records[i].end);
+-      records[i].heap_index = snapshot->heap_base + 2 + i;
+-      heap[records[i].heap_index] = (struct kk_msc_entry) {
++      const uint32_t heap_index = snapshot->heap_base + 2 + i;
++      heap[heap_index] = (struct kk_msc_entry) {
+          .address = records[i].base,
+          /* Aligned word accesses may include padding. Heap-backed BDA and
+           * vertex Metal views are explicitly rounded up; imported/sparse
+           * backing already covers aligned Vulkan memory requirements. */
+-         .metadata = ALIGN_POT(records[i].end - records[i].base, 4),
++         .metadata = ALIGN_POT(records[i].owner_end - records[i].base, 4),
+       };
++      if (i && records[i - 1].owner_end >= records[i].owner_end) {
++         records[i].owner_base = records[i - 1].owner_base;
++         records[i].owner_end = records[i - 1].owner_end;
++         records[i].heap_index = records[i - 1].heap_index;
++      } else {
++         records[i].owner_base = records[i].base;
++         records[i].heap_index = heap_index;
++      }
+    }
+    snapshot->references = 1; /* Device's current-generation reference. */
+    snapshot->generation = dev->msc->address_generation;

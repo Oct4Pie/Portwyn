@@ -1,0 +1,1161 @@
+Subject: kk: release objects once the GPU is done with them
+
+Metal 4 command buffers keep nothing alive, so memory freed while the GPU wrote
+to it was reused at once. Hold freed buffers, heaps, textures and pipelines
+until every submit made before the free has finished. No call waits, unless
+memory runs out.
+
+Submits run on a thread, so vk_queue gets a hook that numbers them when the
+program makes them. Drivers that don't set it are unaffected.
+
+Upstream: Mesa main still releases at once. 43303 (open) keeps ray tracing
+buffers per commit only. 
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0282.
+
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -8,6 +8,7 @@
+ 
+ #include "kk_device.h"
+ #include "kk_physical_device.h"
++#include "kk_retire.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+@@ -98,6 +99,10 @@ kk_alloc_bo_heap(struct kk_device *dev, struct vk_object_base *log_obj,
+       /* Developer fault injection may only lower the guard. */
+       if (test)
+          limit = MIN2(limit, (uint64_t)test_mib << 20);
++      if (used >= limit || size_B > limit - used) {
++         kk_retire_reclaim(dev);
++         used = mtl_device_current_allocated_size(dev->mtl_handle);
++      }
+       if (used >= limit || size_B > limit - used) {
+          /* A game can retry smaller heaps. Rate-limit the marker. */
+          static int64_t last_ns;
+@@ -114,6 +119,11 @@ kk_alloc_bo_heap(struct kk_device *dev, struct vk_object_base *log_obj,
+ 
+    mtl_heap *handle =
+       mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS, sparse);
++   if (handle == NULL) {
++      kk_retire_reclaim(dev);
++      handle =
++         mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS, sparse);
++   }
+    if (handle == NULL) {
+       kk_trace_metal_memory(dev, "heap", size_B);
+       result = vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
+@@ -180,14 +190,10 @@ kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo)
+    /* We may only have a mapped buffer, for example if the memory was imported
+     * from a host pointer */
+    if (bo->mtl_handle)
+-      kk_device_remove_heap_from_residency_set(dev, bo->mtl_handle);
+-   else
+-      kk_device_remove_allocation_from_residency_set(dev, (mtl_allocation *)bo->map);
+-
+-   mtl_release(bo->map);
++      kk_retire_object(dev, NULL, bo->map);
+ 
+-   if (bo->mtl_handle)
+-      mtl_release(bo->mtl_handle);
++   kk_retire_object(dev, bo->mtl_handle ? bo->mtl_handle : bo->map,
++                    bo->mtl_handle ? bo->mtl_handle : bo->map);
+ 
+    FREE(bo);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -14,6 +14,7 @@
+ #include "kk_physical_device.h"
+ #include "kk_sparse.h"
+ #include "kk_msc.h"
++#include "kk_retire.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+@@ -104,13 +105,13 @@ kk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
+ 
+    kk_overlap_unregister_buffer(dev, buffer);
+    kk_msc_unregister_buffer(dev, buffer);
+-   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+-      kk_device_remove_allocation_from_residency_set(dev, buffer->metal.handle);
++   const bool sparse =
++      buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
++   if (sparse)
+       kk_buffer_sparse_finish(dev, buffer);
+-   }
+ 
+-   if (buffer->metal.handle)
+-      mtl_release(buffer->metal.handle);
++   kk_retire_object(dev, sparse ? buffer->metal.handle : NULL,
++                    buffer->metal.handle);
+ 
+    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.c b/src/kosmickrisp/vulkan/kk_buffer_view.c
+--- a/src/kosmickrisp/vulkan/kk_buffer_view.c
++++ b/src/kosmickrisp/vulkan/kk_buffer_view.c
+@@ -18,6 +18,7 @@
+ #include "kk_nir_lower_vbo.h"
+ #include "kk_physical_device.h"
+ #include "kk_sparse.h"
++#include "kk_retire.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_format.h"
+@@ -268,13 +269,14 @@ kk_DestroyBufferView(VkDevice _device, VkBufferView bufferView,
+    if (!view)
+       return;
+ 
+-   if (view->sparse)
++   const bool sparse = view->sparse != NULL;
++   if (sparse)
+       kk_buffer_view_sparse_finish(dev, view);
+-   else if (view->mtl_texel_buffer_handle)
+-      kk_device_remove_texture_from_residency_set(
+-         dev, view->mtl_texel_buffer_handle);
+    if (view->mtl_texel_buffer_handle)
+-      mtl_release(view->mtl_texel_buffer_handle);
++      kk_retire_object(dev,
++                       sparse ? view->mtl_texel_buffer_handle
++                              : mtl_texture_get_base(view->mtl_texel_buffer_handle),
++                       view->mtl_texel_buffer_handle);
+    vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -31,6 +31,7 @@ struct kk_es_state kk_es;
+ #include "vk_format.h"
+ #include "vk_pipeline_layout.h"
+ #include "kk_compute_overlap_runtime.h"
++#include "kk_retire.h"
+ 
+ static void
+ kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
+@@ -77,8 +78,7 @@ kk_cmd_release_resources(struct kk_cmd_buffer *cmd, bool release_all)
+ 
+    util_dynarray_foreach(&cmd->transient_allocations, mtl_allocation *,
+                          allocation) {
+-      kk_device_remove_allocation_from_residency_set(dev, *allocation);
+-      mtl_release(*allocation);
++      kk_retire_object(dev, *allocation, *allocation);
+    }
+    util_dynarray_clear(&cmd->transient_allocations);
+    for (unsigned i = 0; i < KK_MAX_RTS; ++i) {
+@@ -86,7 +86,7 @@ kk_cmd_release_resources(struct kk_cmd_buffer *cmd, bool release_all)
+       if (!slot->texture)
+          continue;
+       if (release_all || !slot->used) {
+-         mtl_release(slot->texture);
++         kk_retire_object(dev, NULL, slot->texture);
+          slot->texture = NULL;
+       }
+       slot->used = false;
+@@ -315,7 +315,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+       kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
+    cmd->metal.cmd_buf = NULL;
+ 
+-   mtl_release(cmd->argument_table);
++   kk_retire_object(kk_cmd_buffer_device(cmd), NULL, cmd->argument_table);
+ 
+    vk_command_buffer_finish(&cmd->vk);
+    kk_cmd_release_resources(cmd, true);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -10,6 +10,7 @@
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
+ #include "kk_physical_device.h"
++#include "kk_retire.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+@@ -280,13 +281,13 @@ kk_cmd_pool_release_mtl_objects(struct kk_cmd_pool *pool)
+ {
+    util_dynarray_foreach(&pool->metal.free_allocators, mtl_command_allocator *,
+                          allocator) {
+-      mtl_release(*allocator);
++      kk_retire_object(kk_cmd_pool_device(pool), NULL, *allocator);
+    }
+    util_dynarray_clear(&pool->metal.free_allocators);
+ 
+    util_dynarray_foreach(&pool->metal.free_cmd_bufs, mtl_command_buffer *,
+                          cmd_buf) {
+-      mtl_release(*cmd_buf);
++      kk_retire_object(kk_cmd_pool_device(pool), NULL, *cmd_buf);
+    }
+    util_dynarray_clear(&pool->metal.free_cmd_bufs);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -18,6 +18,7 @@
+ #include "kk_instance.h"
+ #include "kk_physical_device.h"
+ #include "kk_queue.h"
++#include "kk_retire.h"
+ #include "kk_shader.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+@@ -232,7 +233,7 @@ kk_sampler_heap_remove_locked(struct kk_device *dev, struct kk_sampler_heap *h,
+ 
+    if (rc->refcount == 0) {
+       kk_msc_sampler_lod_finish(dev, rc->index);
+-      mtl_release(rc->handle);
++      kk_retire_object(dev, NULL, rc->handle);
+       kk_query_table_remove(dev, &h->table, rc->index);
+       _mesa_hash_table_remove_key(h->ht, &rc->key);
+       ralloc_free(rc);
+@@ -409,6 +410,12 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    dev->residency_set.handle = mtl_new_residency_set(dev->mtl_handle);
+    if (dev->residency_set.handle == NULL)
+       goto fail_compiler;
++   dev->residency_set.counts = _mesa_pointer_hash_table_create(NULL);
++   dev->retire = kk_retire_create(dev);
++   if (!dev->residency_set.counts || !dev->retire) {
++      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto fail_vab_memory;
++   }
+ 
+    if (pCreateInfo->queueCreateInfoCount > 0) {
+       result =
+@@ -474,7 +481,9 @@ fail_mem_cache:
+       dev->has_queue = false;
+    }
+ fail_vab_memory:
++   kk_retire_destroy(dev->retire);
+    mtl_release(dev->residency_set.handle);
++   _mesa_hash_table_destroy(dev->residency_set.counts, NULL);
+    simple_mtx_destroy(&dev->residency_set.mutex);
+ fail_compiler:
+    kk_release_compiler(dev);
+@@ -515,6 +524,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       kk_queue_finish(dev, &dev->queue);
+       dev->has_queue = false;
+    }
++   kk_retire_destroy(dev->retire);
++   dev->retire = NULL;
+    kk_msc_device_finish(dev);
+    kk_oq_heap_finish(dev, &dev->occlusion_queries);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+@@ -525,6 +536,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+ 
+    /* Release the residency set last once all BOs are released. */
+    mtl_release(dev->residency_set.handle);
++   _mesa_hash_table_destroy(dev->residency_set.counts, NULL);
+    simple_mtx_destroy(&dev->residency_set.mutex);
+ 
+    kk_release_compiler(dev);
+@@ -556,21 +568,18 @@ kk_GetDeviceProcAddr(VkDevice _device, const char *pName)
+ }
+ 
+ void
+-kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap)
+-{
+-   simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_add_allocation(dev->residency_set.handle, heap);
+-   dev->residency_set.changes++;
+-   simple_mtx_unlock(&dev->residency_set.mutex);
+-}
+-
+-void
+-kk_device_remove_heap_from_residency_set(struct kk_device *dev, mtl_heap *heap)
++kk_device_add_allocation_to_residency_set_locked(struct kk_device *dev,
++                                                 mtl_allocation *allocation)
+ {
+-   simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_remove_allocation(dev->residency_set.handle, heap);
++   struct hash_table *counts = dev->residency_set.counts;
++   struct hash_entry *entry = _mesa_hash_table_search(counts, allocation);
++   if (entry) {
++      entry->data = (void *)((uintptr_t)entry->data + 1);
++      return;
++   }
++   _mesa_hash_table_insert(counts, allocation, (void *)(uintptr_t)1);
++   mtl_residency_set_add_allocation(dev->residency_set.handle, allocation);
+    dev->residency_set.changes++;
+-   simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+ void
+@@ -578,8 +587,7 @@ kk_device_add_allocation_to_residency_set(struct kk_device *dev,
+                                            mtl_allocation *allocation)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_add_allocation(dev->residency_set.handle, allocation);
+-   dev->residency_set.changes++;
++   kk_device_add_allocation_to_residency_set_locked(dev, allocation);
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -588,11 +596,24 @@ kk_device_remove_allocation_from_residency_set(struct kk_device *dev,
+                                                mtl_allocation *allocation)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_remove_allocation(dev->residency_set.handle, allocation);
+-   dev->residency_set.changes++;
++   struct hash_table *counts = dev->residency_set.counts;
++   struct hash_entry *entry = _mesa_hash_table_search(counts, allocation);
++   if (entry && (uintptr_t)entry->data > 1) {
++      entry->data = (void *)((uintptr_t)entry->data - 1);
++   } else if (entry) {
++      _mesa_hash_table_remove(counts, entry);
++      mtl_residency_set_remove_allocation(dev->residency_set.handle, allocation);
++      dev->residency_set.changes++;
++   }
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
++void
++kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap)
++{
++   kk_device_add_allocation_to_residency_set(dev, heap);
++}
++
+ void
+ kk_device_add_texture_to_residency_set(struct kk_device *dev,
+                                        mtl_texture *texture)
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -31,6 +31,8 @@ struct vk_pipeline_cache;
+ struct kk_residency_set {
+    simple_mtx_t mutex;
+    mtl_residency_set *handle;
++   /* Allocation to the number of times it was added */
++   struct hash_table *counts;
+    uint32_t changes;
+    bool requested;
+    uint32_t stat_submits, stat_commits, stat_changes;
+@@ -101,6 +103,7 @@ struct kk_device {
+    /* Track all heaps the user allocated so we can set them all as resident when
+     * recording as required by Metal. */
+    struct kk_residency_set residency_set;
++   struct kk_retire *retire;
+ 
+    struct kk_precompiled_cache precompiled_cache;
+ 
+@@ -134,8 +137,8 @@ void kk_device_finish_meta(struct kk_device *dev);
+ VkResult kk_device_init_lib(struct kk_device *dev);
+ void kk_device_finish_lib(struct kk_device *dev);
+ void kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap);
+-void kk_device_remove_heap_from_residency_set(struct kk_device *dev,
+-                                              mtl_heap *heap);
++void kk_device_add_allocation_to_residency_set_locked(
++   struct kk_device *dev, mtl_allocation *allocation);
+ void kk_device_add_allocation_to_residency_set(struct kk_device *dev,
+                                                 mtl_allocation *allocation);
+ void kk_device_remove_allocation_from_residency_set(
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -14,6 +14,7 @@
+ #include "kk_physical_device.h"
+ #include "kk_sparse.h"
+ #include "kk_msc.h"
++#include "kk_retire.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
+@@ -650,13 +651,17 @@ kk_image_plane_add_to_residency_set(struct kk_device *dev,
+ }
+ 
+ void
+-kk_image_plane_remove_from_residency_set(struct kk_device *dev,
+-                                         struct kk_image_plane *plane)
++kk_image_plane_release(struct kk_device *dev, struct kk_image_plane *plane)
+ {
+-   if (plane->mtl_handle)
+-      kk_device_remove_texture_from_residency_set(dev, plane->mtl_handle);
+-   if (plane->mtl_handle_array)
+-      kk_device_remove_texture_from_residency_set(dev, plane->mtl_handle_array);
++   mtl_texture *const textures[] = {plane->mtl_handle, plane->mtl_handle_array};
++   for (unsigned i = 0; i < ARRAY_SIZE(textures); i++) {
++      if (textures[i])
++         kk_retire_object(
++            dev, plane->resident ? mtl_texture_get_base(textures[i]) : NULL,
++            textures[i]);
++   }
++   plane->mtl_handle = NULL;
++   plane->mtl_handle_array = NULL;
+    plane->resident = false;
+ }
+ 
+@@ -665,22 +670,14 @@ kk_image_plane_finish(struct kk_device *dev, struct kk_image_plane *plane,
+                       VkImageCreateFlags create_flags,
+                       const VkAllocationCallbacks *pAllocator)
+ {
+-   if (plane->resident)
+-      kk_image_plane_remove_from_residency_set(dev, plane);
+-   if (plane->mtl_handle != NULL)
+-      mtl_release(plane->mtl_handle);
+-   if (plane->mtl_handle_array != NULL)
+-      mtl_release(plane->mtl_handle_array);
++   kk_image_plane_release(dev, plane);
+ }
+ 
+ static void
+ kk_image_finish(struct kk_device *dev, struct kk_image *image,
+                 const VkAllocationCallbacks *pAllocator)
+ {
+-   if (image->resolve_source) {
+-      kk_device_remove_allocation_from_residency_set(dev, image->resolve_source);
+-      mtl_release(image->resolve_source);
+-   }
++   kk_retire_object(dev, image->resolve_source, image->resolve_source);
+    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+       kk_image_plane_finish(dev, &image->planes[plane], image->vk.create_flags,
+                             pAllocator);
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -177,8 +177,8 @@ mtl_texture *kk_image_plane_create_texture(struct kk_image_plane *plane,
+                                            struct kk_image_layout *layout,
+                                            uint64_t offset_B);
+ 
+-void kk_image_plane_remove_from_residency_set(struct kk_device *dev,
+-                                              struct kk_image_plane *plane);
++void kk_image_plane_release(struct kk_device *dev,
++                            struct kk_image_plane *plane);
+ 
+ void kk_image_set_label(struct kk_image *image, const char *label);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -13,6 +13,7 @@
+ #include "kk_image.h"
+ #include "kk_msc.h"
+ #include "kk_physical_device.h"
++#include "kk_retire.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_format.h"
+@@ -48,8 +49,7 @@ kk_resolve_source(struct kk_device *dev, struct kk_image *image,
+       mtl_texture *source =
+          mtl_new_texture_view_with(image->planes[0].mtl_handle, layout);
+       if (source) {
+-         mtl_residency_set_add_allocation(dev->residency_set.handle, source);
+-         dev->residency_set.changes++;
++         kk_device_add_allocation_to_residency_set_locked(dev, source);
+          image->resolve_layout = *layout;
+          image->resolve_source = source;
+       }
+@@ -263,12 +263,8 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+           */
+          if (view_layout.sample_count_sa > 1u && !shared) {
+             view->planes[view_plane].owns_sampled_residency = true;
+-            simple_mtx_lock(&dev->residency_set.mutex);
+-            mtl_residency_set_add_allocation(
+-               dev->residency_set.handle,
+-               view->planes[view_plane].mtl_handle_sampled);
+-            dev->residency_set.changes++;
+-            simple_mtx_unlock(&dev->residency_set.mutex);
++            kk_device_add_allocation_to_residency_set(
++               dev, view->planes[view_plane].mtl_handle_sampled);
+          }
+       }
+ 
+@@ -338,38 +334,22 @@ kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view)
+ {
+    kk_overlap_unregister_view(dev, view);
+    for (uint8_t plane = 0; plane < view->plane_count; plane++) {
+-      if (view->planes[plane].mtl_handle_sampled) {
+-         if (view->planes[plane].owns_sampled_residency) {
+-            simple_mtx_lock(&dev->residency_set.mutex);
+-            mtl_residency_set_remove_allocation(
+-               dev->residency_set.handle,
+-               view->planes[plane].mtl_handle_sampled);
+-            dev->residency_set.changes++;
+-            simple_mtx_unlock(&dev->residency_set.mutex);
+-         }
+-         mtl_release(view->planes[plane].mtl_handle_sampled);
+-      }
+-
+-      if (view->planes[plane].mtl_handle_storage)
+-         mtl_release(view->planes[plane].mtl_handle_storage);
+-
+-      if (view->planes[plane].mtl_handle_input)
+-         mtl_release(view->planes[plane].mtl_handle_input);
+-
+-      if (view->planes[plane].mtl_handle_render)
+-         mtl_release(view->planes[plane].mtl_handle_render);
+-
+-      if (view->planes[plane].mtl_handle_subres) {
+-         kk_device_remove_texture_from_residency_set(
+-            dev, view->planes[plane].mtl_handle_subres);
+-         mtl_release(view->planes[plane].mtl_handle_subres);
+-      }
+-
+-      if (view->planes[plane].mtl_handle_residency_sampled)
+-         mtl_release(view->planes[plane].mtl_handle_residency_sampled);
+-
+-      if (view->planes[plane].mtl_handle_residency_storage)
+-         mtl_release(view->planes[plane].mtl_handle_residency_storage);
++      kk_retire_object(dev,
++                       view->planes[plane].owns_sampled_residency
++                          ? view->planes[plane].mtl_handle_sampled
++                          : NULL,
++                       view->planes[plane].mtl_handle_sampled);
++      kk_retire_object(dev, NULL, view->planes[plane].mtl_handle_storage);
++      kk_retire_object(dev, NULL, view->planes[plane].mtl_handle_input);
++      kk_retire_object(dev, NULL, view->planes[plane].mtl_handle_render);
++      if (view->planes[plane].mtl_handle_subres)
++         kk_retire_object(
++            dev, mtl_texture_get_base(view->planes[plane].mtl_handle_subres),
++            view->planes[plane].mtl_handle_subres);
++      kk_retire_object(dev, NULL,
++                       view->planes[plane].mtl_handle_residency_sampled);
++      kk_retire_object(dev, NULL,
++                       view->planes[plane].mtl_handle_residency_storage);
+    }
+ 
+    vk_image_view_finish(&view->vk);
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -12,6 +12,7 @@
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
+ #include "kk_physical_device.h"
++#include "kk_retire.h"
+ #include "kk_sparse.h"
+ #include "kk_sync.h"
+ #include "kk_msc.h"
+@@ -140,7 +141,11 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+          user_data = feedback;
+       }
+    }
+-   mtl_commit_options_add_feedback_handler(options, callback, user_data);
++   struct kk_commit *commit =
++      kk_retire_commit(kk_queue_device(queue), queue->push, callback, user_data);
++   mtl_commit_options_add_feedback_handler(
++      options, commit ? kk_retire_commit_done : callback,
++      commit ? (void *)commit : user_data);
+ 
+    mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
+                             options);
+@@ -279,7 +284,7 @@ kk_queue_finish_signal_history(struct kk_queue *queue)
+ }
+ 
+ static VkResult
+-kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
++kk_queue_submit_work(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+ {
+    struct kk_queue *queue = container_of(vk_queue, struct kk_queue, vk);
+    struct kk_device *dev = kk_queue_device(queue);
+@@ -374,6 +379,25 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+    return VK_SUCCESS;
+ }
+ 
++static void
++kk_queue_push(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
++{
++   struct kk_queue *queue = container_of(vk_queue, struct kk_queue, vk);
++   submit->driver_data = kk_retire_push(kk_queue_device(queue));
++}
++
++static VkResult
++kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
++{
++   struct kk_queue *queue = container_of(vk_queue, struct kk_queue, vk);
++   queue->push = submit->driver_data;
++   submit->driver_data = NULL;
++   const VkResult result = kk_queue_submit_work(vk_queue, submit);
++   kk_retire_push_done(queue->push);
++   queue->push = NULL;
++   return result;
++}
++
+ VkResult
+ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
+               const VkDeviceQueueCreateInfo *pCreateInfo,
+@@ -433,6 +457,7 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
+                                        dev->residency_set.handle);
+ 
+    queue->vk.driver_submit = kk_queue_submit;
++   queue->vk.driver_push = kk_queue_push;
+ 
+    if (dev->vk.enabled_features.sparseBinding) {
+       result = kk_queue_sparse_init(dev, queue);
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -21,6 +21,9 @@
+ 
+ struct kk_queue {
+    struct vk_queue vk;
++
++   /* The submit being committed */
++   struct kk_commit *push;
+    struct mtl_command_queue *mtl_handle;
+    struct {
+       mtl_shared_event *event;
+diff --git a/src/kosmickrisp/vulkan/kk_retire.c b/src/kosmickrisp/vulkan/kk_retire.c
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_retire.c
+@@ -0,0 +1,295 @@
++/*
++ * Copyright 2026 Portwyn
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_retire.h"
++
++#include "kk_device.h"
++
++#include "kosmickrisp/bridge/mtl_bridge.h"
++
++#include "util/cnd_monotonic.h"
++#include "util/list.h"
++#include "util/os_time.h"
++#include "util/u_dynarray.h"
++#include "util/u_thread.h"
++
++struct kk_commit {
++   struct list_head link;
++   struct kk_retire *retire;
++   uint64_t number;
++   mtl_feedback_handler_callback callback;
++   void *user_data;
++};
++
++struct kk_retired {
++   uint64_t commit;
++   mtl_allocation *resident;
++   void *object;
++};
++
++struct kk_retire {
++   struct kk_device *dev;
++   mtx_t mutex;
++   struct u_cnd_monotonic cond;
++   uint64_t last_commit;
++   /* Unfinished submits and commits, by number */
++   struct list_head commits;
++   uint32_t callbacks;
++   bool untracked;
++   bool abandoned;
++   /* struct kk_retired from index first, ordered by commit */
++   struct util_dynarray objects;
++   uint32_t first;
++   /* Entries taken off the list and not released yet */
++   uint32_t releasing;
++};
++
++struct kk_retire *
++kk_retire_create(struct kk_device *dev)
++{
++   struct kk_retire *retire = calloc(1, sizeof(*retire));
++   if (!retire)
++      return NULL;
++   retire->dev = dev;
++   mtx_init(&retire->mutex, mtx_plain);
++   u_cnd_monotonic_init(&retire->cond);
++   list_inithead(&retire->commits);
++   retire->objects = UTIL_DYNARRAY_INIT;
++   return retire;
++}
++
++static void
++kk_retire_wait_locked(struct kk_retire *retire, int64_t deadline_ns)
++{
++   struct timespec deadline = {
++      .tv_sec = deadline_ns / 1000000000,
++      .tv_nsec = deadline_ns % 1000000000,
++   };
++   u_cnd_monotonic_timedwait(&retire->cond, &retire->mutex, &deadline);
++}
++
++static void
++kk_retire_free(struct kk_retire *retire)
++{
++   util_dynarray_fini(&retire->objects);
++   u_cnd_monotonic_destroy(&retire->cond);
++   mtx_destroy(&retire->mutex);
++   free(retire);
++}
++
++static void
++kk_release_now(struct kk_device *dev, mtl_allocation *resident, void *object)
++{
++   if (resident)
++      kk_device_remove_allocation_from_residency_set(dev, resident);
++   if (object)
++      mtl_release(object);
++}
++
++static uint32_t
++kk_retired_count(const struct kk_retire *retire)
++{
++   return util_dynarray_num_elements(&retire->objects, struct kk_retired) -
++          retire->first;
++}
++
++/* Releases what no unfinished commit can use. */
++static void
++kk_retire_flush_locked(struct kk_retire *retire)
++{
++   struct kk_retired batch[32];
++
++   while (!retire->untracked) {
++      const uint64_t unfinished =
++         list_is_empty(&retire->commits)
++            ? UINT64_MAX
++            : list_first_entry(&retire->commits, struct kk_commit, link)->number;
++      uint32_t n = 0;
++      while (n < ARRAY_SIZE(batch) && kk_retired_count(retire)) {
++         const struct kk_retired *entry = util_dynarray_element(
++            &retire->objects, struct kk_retired, retire->first);
++         if (entry->commit >= unfinished)
++            break;
++         batch[n++] = *entry;
++         retire->first++;
++      }
++      if (!n)
++         break;
++
++      const uint32_t left = kk_retired_count(retire);
++      if (retire->first >= left) {
++         struct kk_retired *entries = util_dynarray_begin(&retire->objects);
++         memcpy(entries, entries + retire->first, left * sizeof(*entries));
++         retire->objects.size = left * sizeof(*entries);
++         retire->first = 0;
++      }
++
++      retire->releasing += n;
++      mtx_unlock(&retire->mutex);
++      for (uint32_t i = 0; i < n; i++)
++         kk_release_now(retire->dev, batch[i].resident, batch[i].object);
++      mtx_lock(&retire->mutex);
++      retire->releasing -= n;
++   }
++   u_cnd_monotonic_broadcast(&retire->cond);
++}
++
++void
++kk_retire_destroy(struct kk_retire *retire)
++{
++   if (!retire)
++      return;
++
++   mtx_lock(&retire->mutex);
++   /* An app that destroys its device while the GPU waits for it would hang. */
++   const int64_t deadline = os_time_get_nano() + INT64_C(2000000000);
++   while (retire->callbacks && os_time_get_nano() < deadline)
++      kk_retire_wait_locked(retire, deadline);
++   if (retire->callbacks) {
++      retire->abandoned = true;
++      mtx_unlock(&retire->mutex);
++      return;
++   }
++   /* Submits dropped after a device loss never commit. */
++   list_for_each_entry_safe(struct kk_commit, push, &retire->commits, link) {
++      list_del(&push->link);
++      free(push);
++   }
++   retire->untracked = false;
++   kk_retire_flush_locked(retire);
++   mtx_unlock(&retire->mutex);
++   kk_retire_free(retire);
++}
++
++void
++kk_retire_object(struct kk_device *dev, mtl_allocation *resident, void *object)
++{
++   struct kk_retire *retire = dev->retire;
++
++   if (!resident && !object)
++      return;
++   if (retire) {
++      mtx_lock(&retire->mutex);
++      const bool busy = retire->untracked || !list_is_empty(&retire->commits);
++      if (busy) {
++         const struct kk_retired entry = {
++            .commit = retire->last_commit,
++            .resident = resident,
++            .object = object,
++         };
++         util_dynarray_append(&retire->objects, entry);
++      }
++      mtx_unlock(&retire->mutex);
++      if (busy)
++         return;
++   }
++   kk_release_now(dev, resident, object);
++}
++
++void
++kk_retire_reclaim(struct kk_device *dev)
++{
++   struct kk_retire *retire = dev->retire;
++
++   if (retire) {
++      const int64_t deadline = os_time_get_nano() + INT64_C(1000000000);
++      mtx_lock(&retire->mutex);
++      const uint64_t last = retire->last_commit;
++      while (!retire->untracked && !vk_device_is_lost_no_report(&dev->vk) &&
++             os_time_get_nano() < deadline &&
++             (retire->releasing ||
++              (kk_retired_count(retire) &&
++               util_dynarray_element(&retire->objects, struct kk_retired,
++                                     retire->first)->commit <= last)))
++         kk_retire_wait_locked(retire, deadline);
++      mtx_unlock(&retire->mutex);
++   }
++   /* The set holds what was removed from it until it is committed. */
++   kk_device_make_resources_resident(dev);
++}
++
++static struct kk_commit *
++kk_retire_begin(struct kk_retire *retire, const struct kk_commit *push,
++                mtl_feedback_handler_callback callback, void *user_data)
++{
++   struct kk_commit *commit = malloc(sizeof(*commit));
++
++   mtx_lock(&retire->mutex);
++   if (commit) {
++      *commit = (struct kk_commit){
++         .retire = retire,
++         .number = push ? push->number : ++retire->last_commit,
++         .callback = callback,
++         .user_data = user_data,
++      };
++      /* The commits of a submit take its place: what was released since the
++       * submit waits for them. */
++      struct list_head *after = retire->commits.prev;
++      while (after != &retire->commits &&
++             list_entry(after, struct kk_commit, link)->number > commit->number)
++         after = after->prev;
++      list_add(&commit->link, after);
++      if (callback)
++         retire->callbacks++;
++   } else {
++      retire->untracked = true;
++   }
++   mtx_unlock(&retire->mutex);
++   return commit;
++}
++
++struct kk_commit *
++kk_retire_push(struct kk_device *dev)
++{
++   return kk_retire_begin(dev->retire, NULL, NULL, NULL);
++}
++
++void
++kk_retire_push_done(struct kk_commit *push)
++{
++   if (!push)
++      return;
++   struct kk_retire *retire = push->retire;
++   mtx_lock(&retire->mutex);
++   list_del(&push->link);
++   kk_retire_flush_locked(retire);
++   mtx_unlock(&retire->mutex);
++   free(push);
++}
++
++struct kk_commit *
++kk_retire_commit(struct kk_device *dev, const struct kk_commit *push,
++                 mtl_feedback_handler_callback callback, void *user_data)
++{
++   return kk_retire_begin(dev->retire, push, callback, user_data);
++}
++
++void
++kk_retire_commit_done(struct mtl_feedback_data *data)
++{
++   struct kk_commit *commit = data->user_data;
++   struct kk_retire *retire = commit->retire;
++
++   mtx_lock(&retire->mutex);
++   list_del(&commit->link);
++   const bool abandoned = retire->abandoned;
++   if (!abandoned)
++      kk_retire_flush_locked(retire);
++   mtx_unlock(&retire->mutex);
++
++   if (!abandoned) {
++      data->user_data = commit->user_data;
++      commit->callback(data);
++   }
++   free(commit);
++
++   mtx_lock(&retire->mutex);
++   retire->callbacks--;
++   const bool last = retire->abandoned && !retire->callbacks;
++   u_cnd_monotonic_broadcast(&retire->cond);
++   mtx_unlock(&retire->mutex);
++   if (last)
++      kk_retire_free(retire);
++}
+diff --git a/src/kosmickrisp/vulkan/kk_retire.h b/src/kosmickrisp/vulkan/kk_retire.h
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_retire.h
+@@ -0,0 +1,47 @@
++/*
++ * Copyright 2026 Portwyn
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KK_RETIRE_H
++#define KK_RETIRE_H 1
++
++#include "kosmickrisp/bridge/mtl_types.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct kk_device;
++struct kk_retire;
++struct kk_commit;
++
++/* Metal 4 command buffers retain nothing they use. Objects the GPU may still
++ * use are kept, and kept resident, until every command buffer committed before
++ * their release has finished. */
++struct kk_retire *kk_retire_create(struct kk_device *dev);
++
++/* Waits for the device's command buffers. */
++void kk_retire_destroy(struct kk_retire *retire);
++
++/* Removes resident from the residency set and releases object; either may be
++ * NULL. Never waits. */
++void kk_retire_object(struct kk_device *dev, mtl_allocation *resident,
++                      void *object);
++
++/* Waits, for at most a second, for what has been released so far. */
++void kk_retire_reclaim(struct kk_device *dev);
++
++/* A submit the submit thread has yet to commit counts as unfinished. NULL if
++ * out of memory: objects are then kept until the device is destroyed. */
++struct kk_commit *kk_retire_push(struct kk_device *dev);
++void kk_retire_push_done(struct kk_commit *push);
++
++/* Call before the Metal commit. push is the submit it is part of, if known.
++ * NULL as above. */
++struct kk_commit *kk_retire_commit(struct kk_device *dev,
++                                   const struct kk_commit *push,
++                                   mtl_feedback_handler_callback callback,
++                                   void *user_data);
++void kk_retire_commit_done(struct mtl_feedback_data *data);
++
++#endif
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -34,6 +34,7 @@
+ #include "vk_pipeline.h"
+ #include "vk_common_entrypoints.h"
+ #include "kk_entrypoints.h"
++#include "kk_retire.h"
+ 
+ #include <pthread.h>
+ #include <unistd.h>
+@@ -1183,7 +1184,7 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+    if (shader->future) {
+       kk_msc_future_unref(shader);
+       if (shader->info.stage == MESA_SHADER_VERTEX)
+-         mtl_release(pipe->gfx.ds_handle);
++         kk_retire_object(dev, NULL, pipe->gfx.ds_handle);
+       vk_shader_free(vk_dev, pAllocator, &shader->vk);
+       return;
+    }
+@@ -1195,8 +1196,7 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+    if (shader->gpl && p_atomic_dec_zero(&shader->gpl->refs)) {
+       for (unsigned i = 0; i < ARRAY_SIZE(shader->gpl->tables); i++) {
+          if (shader->gpl->tables[i]) {
+-            kk_device_remove_allocation_from_residency_set(dev, shader->gpl->tables[i]);
+-            mtl_release(shader->gpl->tables[i]);
++            kk_retire_object(dev, shader->gpl->tables[i], shader->gpl->tables[i]);
+          }
+       }
+       mtl_release(shader->gpl->binaries[0]);
+@@ -1205,35 +1205,35 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+    }
+ 
+    if (shader->info.stage == MESA_SHADER_COMPUTE) {
+-      mtl_release(pipe->cs);
++      kk_retire_object(dev, NULL, pipe->cs);
+       pipe->cs = NULL;
+    } else if (shader->info.stage == MESA_SHADER_VERTEX) {
+       /* Pre-render compute pipelines. */
+       for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i) {
+-         mtl_release(pipe->gfx.pre_render[i]);
++         kk_retire_object(dev, NULL, pipe->gfx.pre_render[i]);
+          pipe->gfx.pre_render[i] = NULL;
+       }
+       pipe->gfx.pre_render_count = 0u;
+ 
+       /* Graphics pipeline. */
+-      mtl_release(pipe->gfx.render);
++      kk_retire_object(dev, NULL, pipe->gfx.render);
+       if (pipe->gfx.ds_handle)
+-         mtl_release(pipe->gfx.ds_handle);
++         kk_retire_object(dev, NULL, pipe->gfx.ds_handle);
+       if (pipe->gfx.point_count)
+-         mtl_release(pipe->gfx.point_count);
++         kk_retire_object(dev, NULL, pipe->gfx.point_count);
+       if (pipe->gfx.point_pre)
+-         mtl_release(pipe->gfx.point_pre);
++         kk_retire_object(dev, NULL, pipe->gfx.point_pre);
+       if (pipe->gfx.point_main)
+-         mtl_release(pipe->gfx.point_main);
++         kk_retire_object(dev, NULL, pipe->gfx.point_main);
+       if (pipe->gfx.gs_count)
+-         mtl_release(pipe->gfx.gs_count);
++         kk_retire_object(dev, NULL, pipe->gfx.gs_count);
+       if (pipe->gfx.gs_pre)
+-         mtl_release(pipe->gfx.gs_pre);
++         kk_retire_object(dev, NULL, pipe->gfx.gs_pre);
+       pipe->gfx.render = NULL;
+       pipe->gfx.ds_handle = NULL;
+ 
+       for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i)
+-         mtl_release(pipe->gfx.pre_render[i]);
++         kk_retire_object(dev, NULL, pipe->gfx.pre_render[i]);
+ 
+       /* Serialization data. */
+       u_foreach_bit(i, shader->info.vs.additional_stages_bits) {
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -18,6 +18,7 @@
+ #include "kk_queue.h"
+ #include "kk_msc.h"
+ #include "kk_msc_sparse.h"
++#include "kk_retire.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+@@ -517,16 +518,12 @@ kk_sparse_buffer_unref(struct kk_device *dev, struct kk_sparse_buffer *sparse)
+    assert(list_is_empty(&sparse->views));
+    for (uint64_t p = 0; p < sparse->page_count; ++p) {
+       if (sparse->pages[p].heap)
+-         mtl_release(sparse->pages[p].heap);
+-   }
+-   if (sparse->residency) {
+-      kk_device_remove_allocation_from_residency_set(dev, sparse->residency);
+-      mtl_release(sparse->residency);
++         kk_retire_object(dev, NULL, sparse->pages[p].heap);
+    }
++   kk_retire_object(dev, sparse->residency, sparse->residency);
+    if (sparse->msc_residency) {
+       kk_msc_sparse_texture_finish(dev, sparse->msc_residency_slot);
+-      kk_device_remove_allocation_from_residency_set(dev, sparse->msc_residency);
+-      mtl_release(sparse->msc_residency);
++      kk_retire_object(dev, sparse->msc_residency, sparse->msc_residency);
+    }
+    simple_mtx_destroy(&sparse->lock);
+    vk_free(&dev->vk.alloc, sparse);
+@@ -626,8 +623,6 @@ kk_buffer_view_sparse_finish(struct kk_device *dev, struct kk_buffer_view *view)
+    list_del(&view->sparse_link);
+    simple_mtx_unlock(&sparse->lock);
+ 
+-   kk_device_remove_allocation_from_residency_set(
+-      dev, view->mtl_texel_buffer_handle);
+    kk_sparse_buffer_unref(dev, sparse);
+ }
+ 
+@@ -774,11 +769,8 @@ kk_queue_sparse_init(struct kk_device *dev, struct kk_queue *queue)
+ void
+ kk_queue_sparse_finish(struct kk_device *dev, struct kk_queue *queue)
+ {
+-   if (queue->sparse.flush_buffer) {
+-      kk_device_remove_allocation_from_residency_set(
+-         dev, queue->sparse.flush_buffer);
+-      mtl_release(queue->sparse.flush_buffer);
+-   }
++   kk_retire_object(dev, queue->sparse.flush_buffer,
++                    queue->sparse.flush_buffer);
+    if (queue->sparse.flush_bo)
+       kk_destroy_bo(dev, queue->sparse.flush_bo);
+    if (queue->sparse.separator)
+@@ -989,6 +981,6 @@ kk_queue_bind_sparse(struct kk_queue *queue,
+    }
+ 
+    util_dynarray_foreach(&released, mtl_heap *, heap)
+-      mtl_release(*heap);
++      kk_retire_object(kk_queue_device(queue), NULL, *heap);
+    util_dynarray_fini(&released);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -58,15 +58,9 @@ kk_bind_drawable_to_vkimage(VkImage vk_image, void *drawable)
+    assert(image->plane_count == 1);
+    struct kk_image_plane *plane = &image->planes[0];
+    /* Drawable textures are resident through the layer's residency set */
+-   if (plane->resident)
+-      kk_image_plane_remove_from_residency_set(
+-         container_of(image->vk.base.device, struct kk_device, vk), plane);
+-   if (plane->mtl_handle)
+-      mtl_release(plane->mtl_handle);
+-   if (plane->mtl_handle_array)
+-      mtl_release(plane->mtl_handle_array);
++   kk_image_plane_release(
++      container_of(image->vk.base.device, struct kk_device, vk), plane);
+    plane->mtl_handle = mtl_retain(texture);
+-   plane->mtl_handle_array = NULL;
+    plane->addr = mtl_texture_get_gpu_resource_id(texture);
+ 
+    return VK_SUCCESS;
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -73,6 +73,8 @@ kk_files = files(
+   'kk_descriptor_set.h',
+   'kk_descriptor_set.c',
+   'kk_device_lib.c',
++  'kk_retire.c',
++  'kk_retire.h',
+   'kk_device_memory.h',
+   'kk_device_memory.c',
+   'kk_device.h',
+diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -562,6 +562,10 @@ static void
+ vk_queue_push_submit(struct vk_queue *queue,
+                      struct vk_queue_submit *submit)
+ {
++   struct vk_queue *driver_queue = queue->real_queue ? queue->real_queue : queue;
++   if (driver_queue->driver_push)
++      driver_queue->driver_push(driver_queue, submit);
++
+    mtx_lock(&queue->submit.mutex);
+    list_addtail(&submit->link, &queue->submit.submits);
+    cnd_signal(&queue->submit.push);
+diff --git a/src/vulkan/runtime/vk_queue.h b/src/vulkan/runtime/vk_queue.h
+--- a/src/vulkan/runtime/vk_queue.h
++++ b/src/vulkan/runtime/vk_queue.h
+@@ -71,6 +71,12 @@ struct vk_queue {
+    VkResult (*driver_submit)(struct vk_queue *queue,
+                              struct vk_queue_submit *submit);
+ 
++   /** Called by the submitting thread before a threaded submit is queued
++    *
++    * May set vk_queue_submit::driver_data.
++    */
++   void (*driver_push)(struct vk_queue *queue, struct vk_queue_submit *submit);
++
+    struct {
+       /** Current submit mode
+        *
+@@ -275,6 +281,8 @@ vk_queue_is_lost(struct vk_queue *queue)
+    list_for_each_entry_safe(struct vk_queue, queue, &(device)->queues, link)
+ 
+ struct vk_queue_submit {
++   void *driver_data;
++
+    struct list_head link;
+ 
+    uint32_t wait_count;

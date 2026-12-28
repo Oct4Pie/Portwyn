@@ -1,0 +1,98 @@
+Subject: kk: don't wait for compiles that can't start
+
+0280 waited its full limit for a job that was queued behind real compiles, or that
+went to Metal text without a cached copy.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0294.
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -85,6 +85,8 @@ bool kk_msc_query_audit_enabled(void);
+ uint32_t kk_msc_observed_state(struct kk_device *dev);
+ void kk_msc_shader_ref(struct kk_shader *shader);
+ void kk_msc_shader_finish(struct kk_device *dev, struct kk_shader *shader);
++/* The running compile job found nothing on disk. */
++void kk_msc_mark_cold(void);
+ /* Set while a pipeline must be built as Metal text. */
+ extern _Thread_local bool kk_msc_text_only;
+ /* Replaces the bound shaders when their variant can't be built. */
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4641,6 +4641,12 @@ msc_prepare_observed_variants(struct kk_device *dev, uint32_t mask)
+ 
+ _Thread_local bool kk_msc_text_only;
+ 
++void
++kk_msc_mark_cold(void)
++{
++   kk_future_mark_cold();
++}
++
+ static bool
+ msc_recipe_text(struct kk_device *dev, struct kk_msc_recipe *recipe)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_pipeline_future.h b/src/kosmickrisp/vulkan/kk_pipeline_future.h
+--- a/src/kosmickrisp/vulkan/kk_pipeline_future.h
++++ b/src/kosmickrisp/vulkan/kk_pipeline_future.h
+@@ -30,6 +30,7 @@ struct kk_future_pool {
+    struct kk_future_worker_arg worker_args[16];
+    unsigned worker_count;
+    unsigned pending;
++   unsigned cold_running, warm_waiters;
+    int32_t first_error;
+    bool stopping;
+    struct kk_future *head, *tail;
+@@ -265,6 +266,8 @@ kk_future_execute(struct kk_future *job)
+    job->result = result;
+    job->state = KK_FUTURE_DONE;
+    --job->pool->pending;
++   if (job->cold)
++      --job->pool->cold_running;
+    if (result < 0 && !job->pool->first_error)
+       job->pool->first_error = result;
+ #ifdef __APPLE__
+@@ -558,23 +561,28 @@ kk_future_mark_cold(void)
+    if (!job || job->cold) return;
+    pthread_mutex_lock(&job->pool->mutex);
+    job->cold = 1;
+-   if (job->notify_waiters) pthread_cond_broadcast(&job->pool->changed);
++   job->pool->cold_running++;
++   if (job->notify_waiters || job->pool->warm_waiters) pthread_cond_broadcast(&job->pool->changed);
+    pthread_mutex_unlock(&job->pool->mutex);
+ }
+ #endif
+ 
+-/* As above, but give up as soon as the job turns out to need a compile. */
++/* As above, but give up as soon as the job turns out to need a compile, or
++ * can't start because every worker is busy with one. */
+ static bool
+ kk_future_wait_warm(struct kk_future *job, const struct timespec *deadline,
+                     int32_t *result)
+ {
+    struct kk_future_pool *pool = job->pool;
+    pthread_mutex_lock(&pool->mutex);
+-   while (job->state != KK_FUTURE_DONE && !job->cold) {
++   pool->warm_waiters++;
++   while (job->state != KK_FUTURE_DONE && !job->cold &&
++          !(job->state == KK_FUTURE_QUEUED && pool->cold_running >= pool->worker_count)) {
+       job->notify_waiters = true;
+       if (pthread_cond_timedwait(&pool->changed, &pool->mutex, deadline))
+          break;
+    }
++   pool->warm_waiters--;
+    bool ready = job->state == KK_FUTURE_DONE;
+    if (ready)
+       *result = job->result;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2647,6 +2647,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
+       fprintf(stderr, "PORTWYN_KK_SHADER_COMPILER path=%s stages=%u reason=%s\n",
+               kk_msc_strict() ? "failed" : "msl", shader_count, reason);
+       kk_compiler_event(kk_msc_strict() ? "failed" : "msl", shader_count, reason);
++      kk_msc_mark_cold();
+       if (kk_msc_strict()) {
+          for (uint32_t i = 0; i < shader_count; i++)
+             ralloc_free(infos[i].nir);

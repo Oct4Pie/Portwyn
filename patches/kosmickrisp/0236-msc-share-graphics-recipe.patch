@@ -1,0 +1,73 @@
+Subject: [PATCH] kk: reuse a graphics job's retained MSC pipeline inputs
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn MSC through 0235
+
+Keep references to the job's whole recipe instead of serializing each
+stage again and copying the stages back into a pipeline recipe. Match
+the exact state owned by the running job. Keep the existing path for
+graphics libraries, standalone stages, variants and compute.
+
+Local MSC path only. Upstream checked
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/39454
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/41842
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/16881
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+index cba63c3..34fc617 100644
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -3307,6 +3307,28 @@ finished:
+    }
+ }
+ 
++DEBUG_GET_ONCE_BOOL_OPTION(msc_share_recipe, "PORTWYN_KK_SHARE_RECIPE", true)
++
++/* Only a whole graphics compile uses its job's own state. Libraries,
++ * variants and standalone stages must retain their own inputs. */
++static struct kk_msc_recipe *
++msc_current_graphics_recipe(const struct vk_graphics_pipeline_state *state)
++{
++   struct kk_future *job = kk_future_current;
++   if (!state || !job || job->run != msc_future_run ||
++       !debug_get_option_msc_share_recipe())
++      return NULL;
++
++   struct kk_msc_future_data *data = job->data;
++   struct kk_msc_recipe *recipe = data->recipe;
++   if (data->full_emulation || !recipe || state != &recipe->state ||
++       !recipe->has_state || !recipe->count || recipe->count > 2 ||
++       recipe->infos[0].stage != MESA_SHADER_VERTEX ||
++       (recipe->count == 2 && recipe->infos[1].stage != MESA_SHADER_FRAGMENT))
++      return NULL;
++   return recipe;
++}
++
+ bool
+ kk_msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+                      const struct vk_graphics_pipeline_state *state,
+@@ -3320,7 +3342,11 @@ kk_msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+       bool ok = msc_compile_stage(dev, info, state, alloc, out, reason, emulation);
+       if (ok && msc_lean()) {
+          struct kk_shader *shader = container_of(*out, struct kk_shader, vk);
+-         shader->msc.recipe = msc_recipe_create(dev, 1, info, state, NULL);
++         shader->msc.recipe = msc_current_graphics_recipe(state);
++         if (shader->msc.recipe)
++            kk_msc_shader_ref(shader);
++         else
++            shader->msc.recipe = msc_recipe_create(dev, 1, info, state, NULL);
+          if (!shader->msc.recipe) {
+             *reason = "MSC retained compile input allocation failed";
+             shader->vk.ops->destroy(&dev->vk, &shader->vk, alloc);
+@@ -3460,7 +3486,11 @@ kk_msc_graphics_pipeline(struct kk_device *dev, struct kk_shader **shaders,
+       for (unsigned i = 0; i < count; i++)
+          emulation &= shaders[i]->msc.emulation;
+       uint32_t complete = msc_prune() ? msc_supported_emulation(dev) : KK_MSC_EMULATE_ALL;
+-      if (!msc_building_variant && emulation != complete) {
++      if (!msc_building_variant && vs->msc.recipe &&
++          vs->msc.recipe == msc_current_graphics_recipe(state)) {
++         /* Both stages already reference the complete pipeline inputs. */
++         vs->msc.emulation = emulation;
++      } else if (!msc_building_variant && emulation != complete) {
+          struct vk_shader_compile_info infos[2];
+          struct kk_msc_recipe *sources[2];
+          for (unsigned i = 0; i < count; i++) {

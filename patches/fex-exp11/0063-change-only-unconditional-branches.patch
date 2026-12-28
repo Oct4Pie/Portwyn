@@ -1,0 +1,138 @@
+Subject: Change only unconditional branches while code runs
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0061
+Upstream: no report or fix found
+
+0043 also changed conditional branches that other threads can be running. The
+architecture allows that for B, not for those. A conditional branch back to
+the start of a loop is now the opposite condition over a B.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 4a56873..0823cd0 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -270,6 +270,8 @@ DEF_OP(CondJump) {
+   auto Op = IROp->C<IR::IROp_CondJump>();
+ 
+   auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
++  // EnableLoopChecks can only change a B, so skip one with the opposite condition.
++  const bool WasFar = std::exchange(RequiresFarARM64Jumps, RequiresFarARM64Jumps || IsLoopEdge(TrueTargetLabel));
+ 
+   if (Op->FromNZCV) {
+     b_OrRestart(MapCC(Op->Cond), TrueTargetLabel);
+@@ -299,6 +301,7 @@ DEF_OP(CondJump) {
+       LOGMAN_THROW_A_FMT(false, "CondJump expected simple condition");
+     }
+   }
++  RequiresFarARM64Jumps = WasFar;
+   RecordLoopEdge(TrueTargetLabel);
+ 
+   PendingTargetLabel = JumpTarget(Op->FalseBlock);
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 97b2d1c..6bc38c7 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1071,41 +1071,20 @@ void Arm64JITCore::FindLoopHeads() {
+   }
+ }
+ 
+-// Call after emitting a branch to Target.
+-void Arm64JITCore::RecordLoopEdge(const ARMEmitter::BiDirectionalLabel* Target) {
+-  const uint32_t ID = Target - JumpTargets.data();
+-  if (CTX->HostFeatures.LoopChecksOnRequest && LoopHead[ID] && Target->Backward.Location) {
+-    LoopEdges.push_back({GetCursorAddress<uint8_t*>() - 4, ID});
+-  }
++bool Arm64JITCore::IsLoopEdge(const ARMEmitter::BiDirectionalLabel* Target) const {
++  return CTX->HostFeatures.LoopChecksOnRequest && LoopHead[Target - JumpTargets.data()] && Target->Backward.Location;
+ }
+ 
+-// Where the offset is in a B, B.cond, CBZ, CBNZ, TBZ or TBNZ.
+-struct BranchOffsetField {
+-  unsigned Shift;
+-  unsigned Bits;
+-
+-  static std::optional<BranchOffsetField> Get(uint32_t Branch) {
+-    if ((Branch & 0xfc000000) == 0x14000000) {
+-      return BranchOffsetField {0, 26};
+-    } else if ((Branch & 0xff000010) == 0x54000000 || (Branch & 0x7e000000) == 0x34000000) {
+-      return BranchOffsetField {5, 19};
+-    } else if ((Branch & 0x7e000000) == 0x36000000) {
+-      return BranchOffsetField {5, 14};
+-    }
+-    return std::nullopt;
++// Call after emitting a B to Target.
++void Arm64JITCore::RecordLoopEdge(const ARMEmitter::BiDirectionalLabel* Target) {
++  if (IsLoopEdge(Target)) {
++    LoopEdges.push_back({GetCursorAddress<uint8_t*>() - 4, static_cast<uint32_t>(Target - JumpTargets.data())});
+   }
++}
+ 
+-  int32_t Read(uint32_t Branch) const {
+-    return static_cast<int32_t>(Branch << (32 - Shift - Bits)) >> (32 - Bits);
+-  }
+-  bool Fits(int32_t Offset) const {
+-    return Offset >= -(1 << (Bits - 1)) && Offset < (1 << (Bits - 1));
+-  }
+-  uint32_t Write(uint32_t Branch, int32_t Offset) const {
+-    const uint32_t Mask = (1U << Bits) - 1;
+-    return (Branch & ~(Mask << Shift)) | (static_cast<uint32_t>(Offset) & Mask) << Shift;
+-  }
+-};
++static constexpr uint32_t EncodeB(int32_t ByteOffset) {
++  return 0x14000000 | (static_cast<uint32_t>(ByteOffset / 4) & 0x03ffffff);
++}
+ 
+ // EnableLoopChecks changes the branches so that they go here.
+ void Arm64JITCore::EmitLoopChecks(FEXCore::Core::DebugData* DebugData, fextl::vector<JITLoopCheck>* Checks) {
+@@ -1116,13 +1095,6 @@ void Arm64JITCore::EmitLoopChecks(FEXCore::Core::DebugData* DebugData, fextl::ve
+   const auto LastOpcode = DebugData->GuestOpcodes.back();
+   for (const auto& Edge : LoopEdges) {
+     const auto Check = GetCursorAddress<uint8_t*>();
+-    uint32_t Branch;
+-    memcpy(&Branch, Edge.Branch, sizeof(Branch));
+-    if (!BranchOffsetField::Get(Branch)->Fits((Check - Edge.Branch) / 4)) {
+-      // Those all end in a B.
+-      FEXCore::UncheckedLongJump::LongJump(ThreadState->RestartJump, FEXCore::ToUnderlying(RestartOptions::Control::EnableFarARM64Jumps));
+-    }
+-
+     auto& Head = JumpTargets[Edge.Head].Backward;
+     Checks->push_back({static_cast<uint32_t>(Edge.Branch - CodeData.BlockBegin),
+                        static_cast<uint32_t>(static_cast<uint8_t*>(Head.Location) - CodeData.BlockBegin),
+@@ -1162,14 +1134,10 @@ void Arm64JITCore::EnableLoopChecks(FEXCore::Core::CpuStateFrame* Frame) {
+       return;
+     }
+ 
+-    // Other threads can be running this. Only the target changes, so they go to the old or the new one.
++    // Other threads can be running this. The architecture allows changing a B to another B without stopping them.
+     const auto Address = Header + BranchOffset;
+     std::atomic_ref<uint32_t> Branch(*reinterpret_cast<uint32_t*>(Address));
+-    const auto Old = Branch.load(std::memory_order_relaxed);
+-    const auto Field = BranchOffsetField::Get(Old);
+-    const auto ToHead = (static_cast<int32_t>(HeadOffset) - static_cast<int32_t>(BranchOffset)) / 4;
+-    const auto ToCheck = static_cast<int32_t>(CheckOffset - BranchOffset) / 4;
+-    if (!Field || Field->Read(Old) != ToHead || !Field->Fits(ToCheck)) {
++    if (Branch.load(std::memory_order_relaxed) != EncodeB(static_cast<int32_t>(HeadOffset) - static_cast<int32_t>(BranchOffset))) {
+       continue;
+     }
+ #ifdef _WIN32
+@@ -1178,7 +1146,7 @@ void Arm64JITCore::EnableLoopChecks(FEXCore::Core::CpuStateFrame* Frame) {
+       return;
+     }
+ #endif
+-    Branch.store(Field->Write(Old, ToCheck), std::memory_order_relaxed);
++    Branch.store(EncodeB(static_cast<int32_t>(CheckOffset - BranchOffset)), std::memory_order_relaxed);
+     // Not ClearICache, which can call into Wine.
+     asm volatile("dc cvau, %0; dsb ish; ic ivau, %0; dsb ish; isb" ::"r"(Address) : "memory");
+   }
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index fc4dbaa..88fbe33 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -118,6 +118,7 @@ private:
+   fextl::vector<LoopEdge> LoopEdges;
+   // By block ID, for loop heads.
+   fextl::vector<uint32_t> LoopHeadRIPOffset;
++  bool IsLoopEdge(const ARMEmitter::BiDirectionalLabel* Target) const;
+   void RecordLoopEdge(const ARMEmitter::BiDirectionalLabel* Target);
+   void EmitLoopChecks(FEXCore::Core::DebugData* DebugData, fextl::vector<JITLoopCheck>* Checks);
+ 

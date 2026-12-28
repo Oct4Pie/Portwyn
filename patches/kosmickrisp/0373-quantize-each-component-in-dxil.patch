@@ -1,0 +1,35 @@
+Subject: microsoft/compiler: fix OpQuantizeToF16
+
+The lowering ignored the swizzle, so every component got the first one. Its
+compares also allowed NIR to assume that there are no infinities, which turned
+an infinity into zero.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0372.
+Upstream: main has the same code, no request found.
+Assisted-by: LLM
+
+diff --git a/src/microsoft/compiler/dxil_nir.c b/src/microsoft/compiler/dxil_nir.c
+--- a/src/microsoft/compiler/dxil_nir.c
++++ b/src/microsoft/compiler/dxil_nir.c
+@@ -1617,8 +1617,11 @@ lower_fquantize2f16(struct nir_builder *b, nir_instr *instr, void *data)
+     *      return round(val);
+     */
+    nir_alu_instr *alu = nir_instr_as_alu(instr);
+-   nir_def *src =
+-      alu->src[0].src.ssa;
++   nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
++
++   /* The compares sort out infinities and NaNs. */
++   const uint32_t fp_math_ctrl = b->fp_math_ctrl;
++   b->fp_math_ctrl = nir_fp_no_fast_math;
+ 
+    nir_def *neg_inf_cond =
+       nir_flt_imm(b, src, -65504.0f);
+@@ -1633,6 +1636,7 @@ lower_fquantize2f16(struct nir_builder *b, nir_instr *instr, void *data)
+       nir_bcsel(b, neg_inf_cond, nir_imm_float(b, -INFINITY), round);
+    res = nir_bcsel(b, pos_inf_cond, nir_imm_float(b, INFINITY), res);
+    res = nir_bcsel(b, zero_cond, zero, res);
++   b->fp_math_ctrl = fp_math_ctrl;
+    return res;
+ }
+ 

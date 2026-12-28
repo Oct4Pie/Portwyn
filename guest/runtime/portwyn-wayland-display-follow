@@ -1,0 +1,414 @@
+#!/usr/bin/python3
+"""Follow the virtio DRM connector's requested mode in labwc.
+
+The host changes the virtio display info. Linux updates the connector's first
+mode and emits a DRM change event, but wlroots 0.19 keeps its old output mode.
+The normal desktop follows the connector. A game may request a temporary
+lower mode before launch when Home is upscaling its scanout.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+SETTLE_SECONDS = 0.12
+RETRY_SECONDS = 0.5
+MAX_RETRY_SECONDS = 2.0
+RESTORE_SOCKET = 'portwyn-display-restore.sock'
+PRESET_SOCKET = Path('/run/portwyn/display/preset.sock')
+PRESETS = {b'Q': 'quality', b'B': 'balanced', b'P': 'performance'}
+MODE = re.compile(r"(\d+)x(\d+)")
+CONNECTOR = re.compile(r"card\d+-(.+)")
+CURRENT = re.compile(r"^\s*(\d+x\d+)\s+px\b.*\bcurrent\b")
+CURRENT_RATE = re.compile(r"^\s*(\d+x\d+)\s+px,\s*([\d.]+)\s+Hz.*\bcurrent\b")
+
+
+def preferred_timing(edid: bytes) -> str | None:
+    """Read Portwyn's preferred Type-I timing, including both checksum layers."""
+    if len(edid) < 128 or edid[:8] != bytes([0, 255, 255, 255, 255, 255, 255, 0]):
+        return None
+    if len(edid) != (edid[126] + 1) * 128 or any(sum(edid[i:i+128]) % 256 for i in range(0, len(edid), 128)):
+        return None
+    for offset in range(128, len(edid), 128):
+        block = edid[offset:offset+128]
+        if block[:2] != b'\x70\x13' or block[2] > 121 or sum(block[1:6+block[2]]) % 256:
+            continue
+        pos = 5
+        while pos + 3 <= 5 + block[2]:
+            tag, _, length = block[pos:pos+3]
+            if pos + 3 + length > 5 + block[2]:
+                break
+            if tag == 3 and length % 20 == 0:
+                for start in range(pos + 3, pos + 3 + length, 20):
+                    timing = block[start:start+20]
+                    if not timing[3] & 128:
+                        continue
+                    value = lambda i: int.from_bytes(timing[i:i+2], 'little') + 1
+                    width, height = value(4), value(12)
+                    hz = (int.from_bytes(timing[:3], 'little') + 1) * 10000 / ((width + value(6)) * (height + value(14)))
+                    if 0 < width <= 16384 and 0 < height <= 16384 and 29.9 <= hz <= 120.1:
+                        return f'{width}x{height}@{hz:.3f}'
+            pos += 3 + length
+    return None
+
+
+def same_mode(actual: str | None, wanted: str) -> bool:
+    if actual is None:
+        return False
+    if '@' not in wanted:
+        return actual.split('@')[0] == wanted
+    if '@' not in actual:
+        return False
+    size, hz = actual.split('@')
+    target, target_hz = wanted.split('@')
+    return size == target and abs(float(hz) - float(target_hz)) <= 0.1
+
+
+def requested_modes(drm_root: Path = Path("/sys/class/drm")) -> dict[str, str]:
+    """Read the kernel's preferred mode for each connected DRM connector."""
+    requested = {}
+    for connector in sorted(drm_root.glob("card[0-9]*-*")):
+        name = CONNECTOR.fullmatch(connector.name)
+        if name is None:
+            continue
+        try:
+            if (connector / "status").read_text(encoding="ascii").strip() != "connected":
+                continue
+            mode = (connector / "modes").read_text(encoding="ascii").splitlines()[0]
+        except (OSError, IndexError):
+            continue
+        match = MODE.fullmatch(mode)
+        if match is None or not all(0 < int(value) <= 16384 for value in match.groups()):
+            continue
+        try:
+            timing = preferred_timing((connector / 'edid').read_bytes())
+        except OSError:
+            timing = None
+        requested[name[1]] = timing or mode
+    return requested
+
+
+def current_modes(query: str) -> dict[str, str]:
+    """Parse output names and active modes from wlr-randr's control view."""
+    current = {}
+    output = None
+    for line in query.splitlines():
+        if line and not line[0].isspace():
+            output = line.split(maxsplit=1)[0]
+            continue
+        match = CURRENT.search(line)
+        if output and match:
+            current[output] = match[1]
+    return current
+
+
+def query_current_modes() -> dict[str, str]:
+    result = subprocess.run(["wlr-randr"], capture_output=True, text=True,
+                            timeout=3, check=True)
+    return current_modes(result.stdout)
+
+
+def query_current_timings() -> dict[str, str]:
+    result = subprocess.run(["wlr-randr"], capture_output=True, text=True, timeout=3, check=True)
+    current = current_modes(result.stdout)
+    output = None
+    for line in result.stdout.splitlines():
+        if line and not line[0].isspace():
+            output = line.split(maxsplit=1)[0]
+        match = CURRENT_RATE.search(line)
+        if output and match:
+            current[output] = f'{match[1]}@{float(match[2]):.3f}'
+    return current
+
+
+def display_mode_owned() -> bool | None:
+    """Ask the compositor bridge afresh; absent observations never permit a modeset."""
+    try:
+        endpoint = Path(os.environ['XDG_RUNTIME_DIR']) / 'portwyn-windows.sock'
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(1)
+            client.connect(str(endpoint))
+            client.sendall(b'{"action":"list","include_apps":false}\n')
+            data = client.makefile('rb').readline(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            return None
+        report = json.loads(data)
+        if not isinstance(report, dict) or report.get('error'):
+            return None
+        owned = report.get('display_mode_owned')
+        return owned if type(owned) is bool else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def render_mode(desktop: str, choice: str) -> str | None:
+    """Keep the display rate and the aspect ratio after DRM alignment."""
+    percent = {'quality': 77, 'balanced': 67, 'performance': 50}.get(choice)
+    size, _, rate = desktop.partition('@')
+    match = MODE.fullmatch(size)
+    if not percent or not match or not re.fullmatch(r'\d+(?:\.\d+)?', rate):
+        return None
+    width, height = map(int, match.groups())
+    # Match align_guest_mode in Home. Use the aligned width for both axes.
+    if not width or not height:
+        return None
+    w = (width * percent + 400) // 800 * 8
+    h = (w * height + width) // (2 * width) * 2
+    if not (640 <= w < width and 360 <= h < height):
+        return None
+    return f'{w}x{h}@{rate}'
+
+
+def set_game_mode(output: str, mode: str) -> None:
+    subprocess.run(['wlr-randr', '--output', output, '--custom-mode', mode],
+                   capture_output=True, text=True, timeout=3, check=True)
+
+
+def defer_restore(directory: Path, target: str) -> None:
+    # A different fullscreen window can outlive the game. The desktop
+    # helper already waits for ownership changes after host resizes.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+        client.settimeout(0.1)
+        client.sendto(target.encode('ascii'), str(directory / RESTORE_SOCKET))
+
+
+def restore_if_idle(directory: Path, target: str) -> bool | None:
+    """Retry only the mode we left behind. Take the new size from DRM."""
+    if not re.fullmatch(r'\d+x\d+@\d+(?:\.\d+)?', target):
+        return False
+    try:
+        with (directory / 'portwyn-game-display.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if display_mode_owned() is not False:
+                return None
+            modes = query_current_timings()
+            if len(modes) != 1 or not same_mode(next(iter(modes.values())), target):
+                return False
+            return reconcile()
+    except BlockingIOError:
+        return None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+@contextlib.contextmanager
+def game_display(choice: str):
+    """Change one idle desktop for the duration of the actual Proton call."""
+    lock = previous = None
+    confirmed = False
+    try:
+        try:
+            directory = Path(os.environ['XDG_RUNTIME_DIR'])
+            lock = (directory / 'portwyn-game-display.lock').open('a')
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            modes = query_current_timings()
+            if len(modes) == 1:
+                output, desktop = next(iter(modes.items()))
+                target = render_mode(desktop, choice)
+                if target and display_mode_owned() is False:
+                    previous = desktop
+                    set_game_mode(output, target)
+                    if same_mode(query_current_timings().get(output), target):
+                        confirmed = True
+                        print(f'PORTWYN_GAME_DISPLAY:{choice}:{desktop}->{target}', file=sys.stderr, flush=True)
+                    else:
+                        print('PORTWYN_GAME_DISPLAY:unconfirmed', file=sys.stderr)
+                else:
+                    print('PORTWYN_GAME_DISPLAY:unavailable', file=sys.stderr)
+        except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
+            print(f'PORTWYN_GAME_DISPLAY:skipped:{type(error).__name__}', file=sys.stderr)
+        yield confirmed
+    finally:
+        try:
+            # A resize, another fullscreen game or a disconnect supersedes us.
+            if previous and same_mode(query_current_timings().get(output), target):
+                if display_mode_owned() is False:
+                    set_game_mode(output, previous)
+                    print(f'PORTWYN_GAME_DISPLAY:restored:{previous}', file=sys.stderr)
+                else:
+                    defer_restore(directory, target)
+                    print('PORTWYN_GAME_DISPLAY:deferred', file=sys.stderr)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f'PORTWYN_GAME_DISPLAY:restore-failed:{type(error).__name__}', file=sys.stderr)
+        finally:
+            if lock:
+                lock.close()
+
+
+def reconcile() -> bool | None:
+    if display_mode_owned() is not False:
+        return None
+    targets = requested_modes()
+    if not targets:
+        print("PORTWYN_WAYLAND_DISPLAY_MODE_FAILED:no connected DRM mode", flush=True)
+        return False
+    query = query_current_timings if any('@' in mode for mode in targets.values()) else query_current_modes
+    for attempt in range(3):
+        if attempt and display_mode_owned() is not False:
+            return None
+        try:
+            current = query()
+            pending = {name: mode for name, mode in targets.items()
+                       if name in current and not same_mode(current[name], mode)}
+            if not pending and all(name in current for name in targets):
+                return True
+            for name, mode in pending.items():
+                result = subprocess.run(
+                    ["wlr-randr", "--output", name, "--custom-mode", mode],
+                    capture_output=True, text=True, timeout=3, check=False,
+                )
+                if result.returncode:
+                    detail = result.stderr.strip().replace("\n", " ")[:300]
+                    print(f"PORTWYN_WAYLAND_DISPLAY_MODE_RETRY:{attempt + 1}:{name}:{mode}:{detail}",
+                          flush=True)
+            after = query()
+            if all(same_mode(after.get(name), mode) for name, mode in targets.items()):
+                for name, mode in pending.items():
+                    print(f"PORTWYN_WAYLAND_DISPLAY_MODE_CONFIRMED:{name}:{current[name]}->{mode}",
+                          flush=True)
+                return True
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"PORTWYN_WAYLAND_DISPLAY_MODE_RETRY:{attempt + 1}:{error}", flush=True)
+        time.sleep(SETTLE_SECONDS)
+    print("PORTWYN_WAYLAND_DISPLAY_MODE_FAILED:requested DRM mode not adopted", flush=True)
+    return False
+
+
+class GameDisplays:
+    """A game holds the mode with a socket. Even a killed launcher releases it."""
+
+    def __init__(self, selector, endpoint=PRESET_SOCKET):
+        self.selector = selector
+        self.endpoint = endpoint
+        self.listener = None
+        self.active = None
+
+    def listen(self):
+        self.endpoint.unlink(missing_ok=True)
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(self.endpoint))
+        self.listener.listen(4)
+        self.listener.setblocking(False)
+        self.selector.register(self.listener, selectors.EVENT_READ, self.accept)
+
+    def accept(self):
+        # Pressure-vessel cannot see the desktop's output control tools
+        # or its window service. A single preset byte is the whole request.
+        try:
+            with contextlib.ExitStack() as lease:
+                peer = lease.enter_context(self.listener.accept()[0])
+                peer.settimeout(0.15)
+                choice = PRESETS.get(peer.recv(1))
+                if self.active or not choice or not lease.enter_context(game_display(choice)):
+                    peer.sendall(b'0')
+                    return
+                self.selector.register(peer, selectors.EVENT_READ, self.release)
+                lease.callback(self.selector.unregister, peer)
+                peer.sendall(b'1')
+                self.active = lease.pop_all()
+        except OSError as error:
+            print(f'PORTWYN_GAME_DISPLAY:request-failed:{type(error).__name__}', file=sys.stderr)
+
+    def release(self):
+        if self.active:
+            self.active.close()
+            self.active = None
+
+    def close(self):
+        self.release()
+        if self.listener:
+            self.listener.close()
+            self.endpoint.unlink(missing_ok=True)
+
+
+def watch() -> None:
+    # Kernel uevents work without a guest udev daemon. Subscribe before the
+    # startup pass so a mode change cannot fall between setup and monitoring.
+    events = subprocess.Popen(
+        ["stdbuf", "-oL", "udevadm", "monitor", "--kernel",
+         "--subsystem-match=drm", "--property"],
+        stdout=subprocess.PIPE, bufsize=0,
+    )
+    assert events.stdout is not None
+    stopping = False
+
+    def stop(_signal, _frame):
+        nonlocal stopping
+        stopping = True
+        events.terminate()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    selector = selectors.DefaultSelector()
+    selector.register(events.stdout, selectors.EVENT_READ)
+    directory = Path(os.environ['XDG_RUNTIME_DIR'])
+    endpoint = directory / RESTORE_SOCKET
+    requests = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    games = GameDisplays(selector)
+    pending = None
+    due = time.monotonic() + SETTLE_SECONDS
+    retry = RETRY_SECONDS
+    try:
+        endpoint.unlink(missing_ok=True)
+        requests.bind(str(endpoint))
+        selector.register(requests, selectors.EVENT_READ)
+        try:
+            games.listen()
+        except OSError as error:
+            print(f'PORTWYN_GAME_DISPLAY:socket-unavailable:{type(error).__name__}', file=sys.stderr)
+        while not stopping:
+            timeout = None if due is None else max(0.0, due - time.monotonic())
+            ready = selector.select(timeout)
+            if any(key.fileobj is events.stdout for key, _ in ready):
+                chunk = os.read(events.stdout.fileno(), 65536)
+                if not chunk:
+                    if not stopping:
+                        raise RuntimeError("DRM event subscription exited")
+                    break
+                pending = None
+                due = time.monotonic() + SETTLE_SECONDS
+                retry = RETRY_SECONDS
+            elif any(key.fileobj is requests for key, _ in ready):
+                message = requests.recv(64)
+                # A pending host resize takes precedence.
+                if due is None or pending is not None:
+                    pending = message.decode('ascii', errors='replace')
+                    due = time.monotonic() + SETTLE_SECONDS
+                    retry = RETRY_SECONDS
+            elif due is not None and time.monotonic() >= due:
+                # Ownership changes do not emit DRM events. Retry a deferred
+                # request after fullscreen exits, keeping only the latest EDID.
+                # A game can stay full screen for hours, so ask less and less.
+                result = reconcile() if pending is None else restore_if_idle(directory, pending)
+                due = time.monotonic() + retry if result is None else None
+                retry = min(retry * 2, MAX_RETRY_SECONDS)
+            for key, _ in ready:
+                if key.data:
+                    key.data()
+    finally:
+        games.close()
+        selector.close()
+        requests.close()
+        endpoint.unlink(missing_ok=True)
+        events.stdout.close()
+        if events.poll() is None:
+            events.terminate()
+        try:
+            events.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            events.kill()
+            events.wait()
+
+
+if __name__ == "__main__":
+    watch()

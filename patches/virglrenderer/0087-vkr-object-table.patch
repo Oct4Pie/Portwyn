@@ -1,0 +1,455 @@
+Subject: vkr: keep object IDs in the object table
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0086.
+Upstream virglrenderer b8fcefb946ad and utmapp dd0652b13e58, 2026-12-15, use
+the generic hash table.
+
+The generic table stores a pointer to each ID, so every handle in a command
+reads the object as well as the slot, and a removed ID leaves a mark that later
+searches step over. DXVK allocates and resets descriptor sets all the time.
+Use a table of IDs and objects with linear probing that closes the gap when an
+ID is removed. Adding searches once instead of twice.
+
+The lock, the type checks and the handling of failed pipelines are the same. An
+ID that is 0 or in use is still fatal. Drop the search that 0063 added to the
+generic table.
+
+diff --git a/src/mesa/util/hash_table.c b/src/mesa/util/hash_table.c
+index a3aa563c..176e7424 100644
+--- a/src/mesa/util/hash_table.c
++++ b/src/mesa/util/hash_table.c
+@@ -305,9 +305,8 @@ _mesa_hash_table_set_deleted_key(struct hash_table *ht, const void *deleted_key)
+    ht->deleted_key = deleted_key;
+ }
+ 
+-static inline struct hash_entry *
+-hash_table_search(struct hash_table *ht, uint32_t hash, const void *key,
+-                  bool u64_key)
++static struct hash_entry *
++hash_table_search(struct hash_table *ht, uint32_t hash, const void *key)
+ {
+    assert(!key_pointer_is_reserved(ht, key));
+ 
+@@ -323,8 +322,7 @@ hash_table_search(struct hash_table *ht, uint32_t hash, const void *key,
+       if (entry_is_free(entry)) {
+          return NULL;
+       } else if (entry_is_present(ht, entry) && entry->hash == hash) {
+-         if (u64_key ? _mesa_key_u64_equal(key, entry->key)
+-                     : ht->key_equals_function(key, entry->key)) {
++         if (ht->key_equals_function(key, entry->key)) {
+             return entry;
+          }
+       }
+@@ -347,18 +345,7 @@ struct hash_entry *
+ _mesa_hash_table_search(struct hash_table *ht, const void *key)
+ {
+    assert(ht->key_hash_function);
+-   return hash_table_search(ht, ht->key_hash_function(key), key, false);
+-}
+-
+-/* Venus stores pointers to 64-bit IDs. Inline both callbacks while
+- * retaining the generic probe sequence, including deleted entries.
+- */
+-struct hash_entry *
+-_mesa_hash_table_search_u64_key(struct hash_table *ht, uint64_t key)
+-{
+-   assert(ht->key_hash_function == _mesa_hash_u64);
+-   assert(ht->key_equals_function == _mesa_key_u64_equal);
+-   return hash_table_search(ht, _mesa_hash_u64(&key), &key, true);
++   return hash_table_search(ht, ht->key_hash_function(key), key);
+ }
+ 
+ struct hash_entry *
+@@ -366,7 +353,7 @@ _mesa_hash_table_search_pre_hashed(struct hash_table *ht, uint32_t hash,
+                                   const void *key)
+ {
+    assert(ht->key_hash_function == NULL || hash == ht->key_hash_function(key));
+-   return hash_table_search(ht, hash, key, false);
++   return hash_table_search(ht, hash, key);
+ }
+ 
+ static struct hash_entry *
+@@ -668,12 +655,6 @@ _mesa_hash_u32(const void *key)
+    return XXH32(key, 4, 0);
+ }
+ 
+-uint32_t
+-_mesa_hash_u64(const void *key)
+-{
+-   return XXH32(key, sizeof(uint64_t), 0);
+-}
+-
+ /** FNV-1a string hash implementation */
+ uint32_t
+ _mesa_hash_string(const void *_key)
+@@ -715,12 +696,6 @@ _mesa_key_u32_equal(const void *a, const void *b)
+    return *((const uint32_t *)a) == *((const uint32_t *)b);
+ }
+ 
+-bool
+-_mesa_key_u64_equal(const void *a, const void *b)
+-{
+-   return *(const uint64_t *)a == *(const uint64_t *)b;
+-}
+-
+ /**
+  * String compare function for use as the comparison callback in
+  * _mesa_hash_table_create().
+diff --git a/src/mesa/util/hash_table.h b/src/mesa/util/hash_table.h
+index 33b8e08b..b0f85b9b 100644
+--- a/src/mesa/util/hash_table.h
++++ b/src/mesa/util/hash_table.h
+@@ -96,8 +96,6 @@ _mesa_hash_table_insert_pre_hashed(struct hash_table *ht, uint32_t hash,
+ struct hash_entry *
+ _mesa_hash_table_search(struct hash_table *ht, const void *key);
+ struct hash_entry *
+-_mesa_hash_table_search_u64_key(struct hash_table *ht, uint64_t key);
+-struct hash_entry *
+ _mesa_hash_table_search_pre_hashed(struct hash_table *ht, uint32_t hash,
+                                   const void *key);
+ void _mesa_hash_table_remove(struct hash_table *ht,
+@@ -119,14 +117,12 @@ uint32_t _mesa_hash_data_with_seed(const void *data, size_t size, uint32_t seed)
+ uint32_t _mesa_hash_int(const void *key);
+ uint32_t _mesa_hash_uint(const void *key);
+ uint32_t _mesa_hash_u32(const void *key);
+-uint32_t _mesa_hash_u64(const void *key);
+ uint32_t _mesa_hash_string(const void *key);
+ uint32_t _mesa_hash_pointer(const void *pointer);
+ 
+ bool _mesa_key_int_equal(const void *a, const void *b);
+ bool _mesa_key_uint_equal(const void *a, const void *b);
+ bool _mesa_key_u32_equal(const void *a, const void *b);
+-bool _mesa_key_u64_equal(const void *a, const void *b);
+ bool _mesa_key_string_equal(const void *a, const void *b);
+ bool _mesa_key_pointer_equal(const void *a, const void *b);
+ 
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 0165a35f..4e0bfcaa 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -699,7 +699,7 @@ vkr_context_destroy(struct vkr_context *ctx)
+    _mesa_hash_table_destroy(ctx->resource_table, vkr_context_free_resource);
+    mtx_destroy(&ctx->resource_mutex);
+ 
+-   _mesa_hash_table_destroy(ctx->object_table, vkr_context_free_object);
++   vkr_object_table_fini(&ctx->object_table);
+    mtx_destroy(&ctx->object_mutex);
+ 
+    vkr_cs_encoder_fini(&ctx->encoder);
+@@ -711,13 +711,6 @@ vkr_context_destroy(struct vkr_context *ctx)
+    free(ctx);
+ }
+ 
+-void
+-vkr_context_free_object(struct hash_entry *entry)
+-{
+-   struct vkr_object *obj = entry->data;
+-   free(obj);
+-}
+-
+ struct vkr_context *
+ vkr_context_create(uint32_t ctx_id,
+                    vkr_renderer_retire_fence_callback_type cb,
+@@ -786,8 +779,7 @@ vkr_context_create(uint32_t ctx_id,
+    if (mtx_init(&ctx->object_mutex, mtx_plain) != thrd_success)
+       goto err_ctx_object_mutex;
+ 
+-   ctx->object_table = _mesa_hash_table_create(NULL, _mesa_hash_u64, _mesa_key_u64_equal);
+-   if (!ctx->object_table)
++   if (!vkr_object_table_init(&ctx->object_table))
+       goto err_ctx_object_table;
+ 
+    if (mtx_init(&ctx->resource_mutex, mtx_plain) != thrd_success)
+@@ -823,7 +815,7 @@ err_cs_decoder_init:
+ err_ctx_resource_table:
+    mtx_destroy(&ctx->resource_mutex);
+ err_ctx_resource_mutex:
+-   _mesa_hash_table_destroy(ctx->object_table, vkr_context_free_object);
++   vkr_object_table_fini(&ctx->object_table);
+ err_ctx_object_table:
+    mtx_destroy(&ctx->object_mutex);
+ err_ctx_object_mutex:
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index a3bfb6ed..72ba2fc5 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -14,6 +14,7 @@
+ #include "virgl_resource.h"
+ 
+ #include "vkr_cs.h"
++#include "vkr_object_table.h"
+ 
+ /*
+  * When vkr_context_create_resource or vkr_context_import_resource is called, a
+@@ -87,7 +88,7 @@ struct vkr_context {
+ 
+    mtx_t object_mutex;
+    atomic_bool descriptor_decode_batch;
+-   struct hash_table *object_table;
++   struct vkr_object_table object_table;
+ 
+    mtx_t resource_mutex;
+    struct hash_table *resource_table;
+@@ -183,17 +184,6 @@ vkr_context_get_fatal(struct vkr_context *ctx)
+    return ctx->cs_fatal_error;
+ }
+ 
+-static inline bool
+-vkr_context_validate_object_id_locked(struct vkr_context *ctx, vkr_object_id id)
+-{
+-   if (unlikely(!id || _mesa_hash_table_search(ctx->object_table, &id))) {
+-      vkr_log("invalid object id %" PRIu64, id);
+-      vkr_context_set_fatal(ctx);
+-      return false;
+-   }
+-   return true;
+-}
+-
+ static inline void *
+ vkr_context_alloc_object(UNUSED struct vkr_context *ctx,
+                          size_t size,
+@@ -204,29 +194,23 @@ vkr_context_alloc_object(UNUSED struct vkr_context *ctx,
+    return vkr_object_alloc(size, type, id);
+ }
+ 
+-void
+-vkr_context_free_object(struct hash_entry *entry);
+-
+ static inline void
+ vkr_context_add_object(struct vkr_context *ctx, struct vkr_object *obj)
+ {
+    assert(vkr_is_recognized_object_type(obj->type));
+    mtx_lock(&ctx->object_mutex);
+-   if (vkr_context_validate_object_id_locked(ctx, obj->id))
+-      _mesa_hash_table_insert(ctx->object_table, &obj->id, obj);
++   if (unlikely(!vkr_object_table_add(&ctx->object_table, obj))) {
++      vkr_log("invalid object id %" PRIu64, obj->id);
++      vkr_context_set_fatal(ctx);
++   }
+    mtx_unlock(&ctx->object_mutex);
+ }
+ 
+ static inline void
+ vkr_context_remove_object_locked(struct vkr_context *ctx, struct vkr_object *obj)
+ {
+-   assert(_mesa_hash_table_search(ctx->object_table, &obj->id));
+-
+-   struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &obj->id);
+-   if (likely(entry)) {
+-      vkr_context_free_object(entry);
+-      _mesa_hash_table_remove(ctx->object_table, entry);
+-   }
++   vkr_object_table_remove(&ctx->object_table, obj);
++   free(obj);
+ }
+ 
+ static inline void
+@@ -251,8 +235,7 @@ static inline void *
+ vkr_context_get_object(struct vkr_context *ctx, vkr_object_id obj_id)
+ {
+    mtx_lock(&ctx->object_mutex);
+-   const struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &obj_id);
+-   void *obj = likely(entry) ? entry->data : NULL;
++   void *obj = vkr_object_table_search(&ctx->object_table, obj_id);
+    mtx_unlock(&ctx->object_mutex);
+    return obj;
+ }
+diff --git a/src/venus/vkr_cs.c b/src/venus/vkr_cs.c
+index 4e4f9b08..cab22e67 100644
+--- a/src/venus/vkr_cs.c
++++ b/src/venus/vkr_cs.c
+@@ -54,7 +54,7 @@ vkr_cs_decoder_init(struct vkr_cs_decoder *dec, struct vkr_context *ctx)
+ {
+    memset(dec, 0, sizeof(*dec));
+    dec->fatal_error = &ctx->cs_fatal_error;
+-   dec->object_table = ctx->object_table;
++   dec->object_table = &ctx->object_table;
+    dec->object_mutex = &ctx->object_mutex;
+    return mtx_init(&dec->resource_mutex, mtx_plain);
+ }
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index 7b7a96f3..fd00c505 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -7,6 +7,7 @@
+ #define VKR_CS_H
+ 
+ #include "vkr_common.h"
++#include "vkr_object_table.h"
+ 
+ /* This is to avoid integer overflows and to catch bogus allocations (e.g.,
+  * the guest driver encodes an uninitialized value).  In practice, the largest
+@@ -65,7 +66,7 @@ struct vkr_cs_decoder {
+    uint32_t portwyn_ring_pos;
+    uint32_t command_type;
+    uint32_t command_flags;
+-   const struct hash_table *object_table;
++   struct vkr_object_table *object_table;
+    mtx_t *object_mutex;
+    bool objects_locked;
+    bool trace_lookups;
+@@ -342,9 +343,7 @@ vkr_cs_decoder_lookup_object(const struct vkr_cs_decoder *dec,
+       mtx_lock(dec->object_mutex);
+    if (dec->trace_lookups)
+       ((struct vkr_cs_decoder *)dec)->lookup_count++;
+-   const struct hash_entry *entry =
+-      _mesa_hash_table_search_u64_key((struct hash_table *)dec->object_table, id);
+-   obj = likely(entry) ? entry->data : NULL;
++   obj = vkr_object_table_search(dec->object_table, id);
+    /* Keep failed asynchronous creates recognizable until destruction. Only
+     * that exact operation may consume the tombstone; using it is invalid.
+     */
+@@ -360,8 +359,7 @@ vkr_cs_decoder_lookup_object(const struct vkr_cs_decoder *dec,
+       if (type == VK_OBJECT_TYPE_PIPELINE &&
+           dec->command_type == 67 /* vkDestroyPipeline wire opcode */) {
+          list_del(&obj->track_head);
+-         _mesa_hash_table_remove((struct hash_table *)dec->object_table,
+-                                (struct hash_entry *)entry);
++         vkr_object_table_remove(dec->object_table, obj);
+          free(obj);
+          vkr_cs_decoder_unlock_object(dec);
+          return NULL;
+diff --git a/src/venus/vkr_object_table.h b/src/venus/vkr_object_table.h
+new file mode 100644
+index 00000000..760ad5a5
+--- /dev/null
++++ b/src/venus/vkr_object_table.h
+@@ -0,0 +1,138 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef VKR_OBJECT_TABLE_H
++#define VKR_OBJECT_TABLE_H
++
++#include "vkr_common.h"
++
++/* Objects by guest ID. A search compares IDs in the table and reads no object.
++ * Removing leaves no marks, so pools that are reset every frame don't make
++ * searches longer. ID 0 marks an empty slot. The caller locks.
++ */
++struct vkr_object_slot {
++   vkr_object_id id;
++   struct vkr_object *obj;
++};
++
++struct vkr_object_table {
++   struct vkr_object_slot *slots;
++   uint32_t mask;
++   uint32_t shift;
++   uint32_t count;
++};
++
++#define VKR_OBJECT_TABLE_MIN_BITS 10
++
++static inline uint32_t
++vkr_object_table_home(const struct vkr_object_table *table, vkr_object_id id)
++{
++   /* the top bits depend on every bit of the ID */
++   return (uint32_t)((id * UINT64_C(0x9e3779b97f4a7c15)) >> table->shift);
++}
++
++static inline bool
++vkr_object_table_alloc(struct vkr_object_table *table, uint32_t bits)
++{
++   table->slots = calloc((size_t)1 << bits, sizeof(*table->slots));
++   table->mask = (1u << bits) - 1;
++   table->shift = 64 - bits;
++   table->count = 0;
++   return table->slots != NULL;
++}
++
++static inline bool
++vkr_object_table_init(struct vkr_object_table *table)
++{
++   return vkr_object_table_alloc(table, VKR_OBJECT_TABLE_MIN_BITS);
++}
++
++/* The slot that holds the ID, or the empty one where it belongs. */
++static inline struct vkr_object_slot *
++vkr_object_table_slot(const struct vkr_object_table *table, vkr_object_id id)
++{
++   uint32_t i = vkr_object_table_home(table, id);
++   while (table->slots[i].id != id && table->slots[i].id)
++      i = (i + 1) & table->mask;
++   return &table->slots[i];
++}
++
++static inline struct vkr_object *
++vkr_object_table_search(const struct vkr_object_table *table, vkr_object_id id)
++{
++   return vkr_object_table_slot(table, id)->obj;
++}
++
++static inline bool
++vkr_object_table_grow(struct vkr_object_table *table)
++{
++   struct vkr_object_table bigger;
++   const uint32_t bits = 64 - table->shift + 1;
++   if (bits > 30 || !vkr_object_table_alloc(&bigger, bits))
++      return false;
++
++   for (uint32_t i = 0; i <= table->mask; i++) {
++      if (table->slots[i].id)
++         *vkr_object_table_slot(&bigger, table->slots[i].id) = table->slots[i];
++   }
++   bigger.count = table->count;
++   free(table->slots);
++   *table = bigger;
++   return true;
++}
++
++/* False if the ID is 0 or in use, or without memory. */
++static inline bool
++vkr_object_table_add(struct vkr_object_table *table, struct vkr_object *obj)
++{
++   if (!obj->id)
++      return false;
++
++   struct vkr_object_slot *slot = vkr_object_table_slot(table, obj->id);
++   if (slot->id)
++      return false;
++
++   if (table->count > table->mask / 2) {
++      if (!vkr_object_table_grow(table))
++         return false;
++      slot = vkr_object_table_slot(table, obj->id);
++   }
++
++   slot->id = obj->id;
++   slot->obj = obj;
++   table->count++;
++   return true;
++}
++
++/* Does nothing if the ID belongs to another object. Doesn't free. */
++static inline void
++vkr_object_table_remove(struct vkr_object_table *table, const struct vkr_object *obj)
++{
++   struct vkr_object_slot *slots = table->slots;
++   uint32_t gap = (uint32_t)(vkr_object_table_slot(table, obj->id) - slots);
++   if (slots[gap].obj != obj)
++      return;
++
++   /* Move back each later entry whose search would stop at the gap. */
++   for (uint32_t i = (gap + 1) & table->mask; slots[i].id; i = (i + 1) & table->mask) {
++      const uint32_t home = vkr_object_table_home(table, slots[i].id);
++      if (((i - home) & table->mask) >= ((i - gap) & table->mask)) {
++         slots[gap] = slots[i];
++         gap = i;
++      }
++   }
++   slots[gap] = (struct vkr_object_slot){ 0 };
++   table->count--;
++}
++
++/* Frees the objects still in the table. */
++static inline void
++vkr_object_table_fini(struct vkr_object_table *table)
++{
++   for (uint32_t i = 0; i <= table->mask; i++)
++      free(table->slots[i].obj);
++   free(table->slots);
++}
++
++#endif /* VKR_OBJECT_TABLE_H */

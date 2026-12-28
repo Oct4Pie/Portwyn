@@ -1,0 +1,77 @@
+Subject: win32u, msvcrt: Fix flipped text and __finally blocks that run twice
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0056
+Upstream:
+win32u: Sign extend resulting FT_Fixed in FT_FixedFromFIXED(), by Paul Gofman
+https://github.com/ValveSoftware/wine/commit/7d4911d6255d8d9d5dd14b1b60a7c53f5b6eab79
+https://gitlab.winehq.org/wine/wine/-/merge_requests/13024 (open)
+msvcrt: Stop at the target __except record when unwinding in
+__C_specific_handler, by Jacek Caban
+https://gitlab.winehq.org/wine/wine/-/commit/91c8ca4b612e0596cbde52c0034a9bf2fde23a87
+
+Negative numbers in a glyph matrix became large positive ones, so flipped or
+slanted text went missing. Clang's nested __try blocks could run a __finally
+twice; 0040 has the ntdll half (5981c2708).
+
+diff --git a/dlls/msvcrt/except.c b/dlls/msvcrt/except.c
+index bcc8ff5..5913d25 100644
+--- a/dlls/msvcrt/except.c
++++ b/dlls/msvcrt/except.c
+@@ -1121,7 +1121,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                if (dispatch->TargetPc == base + table->ScopeRecord[i].JumpTarget) break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+@@ -1199,7 +1203,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                if (dispatch->TargetPc == base + table->ScopeRecord[i].JumpTarget) break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+@@ -1276,7 +1284,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                if (dispatch->TargetIp == base + table->ScopeRecord[i].JumpTarget) break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetIp >= base + table->ScopeRecord[i].BeginAddress &&
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+index 1b8fb80..283c1c9 100644
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -273,12 +273,11 @@ static inline FT_Fixed FT_FixedFromFloat(double f)
+ }
+ 
+ /* 
+-   This function builds an FT_Fixed from a FIXED. It simply put f.value 
+-   in the highest 16 bits and f.fract in the lowest 16 bits of the FT_Fixed.
++   This function builds an FT_Fixed from a FIXED extending the sign into long value.
+ */
+ static inline FT_Fixed FT_FixedFromFIXED(FIXED f)
+ {
+-    return (FT_Fixed)((int)f.value << 16 | (unsigned int)f.fract);
++    return (int)(((unsigned int)(unsigned short)f.value << 16) | f.fract);
+ }
+ 
+ static BOOL is_hinting_enabled(void)

@@ -1,0 +1,28 @@
+Accept geometry pipelines without multisample state.
+
+Vulkan allows none when rasterization is off. DXVK's Direct3D 10 stream output
+does that, and the render worker crashed.
+
+From: David Grinberg (2026-10-06)
+Upstream: https://github.com/utmapp/MoltenVK/commit/54b0b9a7b6bda058a125e5d0b7e6e817e8b3ab1a,
+unchanged.
+Assisted-by: LLM (upstream)
+Apache-2.0.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0070.
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 9f5e530..69275c3 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1355,7 +1355,9 @@ MTLMeshRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLMeshRenderPipelineDe
+ 
+ 	MTLMeshRenderPipelineDescriptor* plDesc = [MTLMeshRenderPipelineDescriptor new];    // retained
+ 
+-    plDesc.rasterSampleCount = mvkSampleCountFromVkSampleCountFlagBits(pCreateInfo->pMultisampleState->rasterizationSamples);
++    if (_isRasterizing && pCreateInfo->pMultisampleState) {
++        plDesc.rasterSampleCount = mvkSampleCountFromVkSampleCountFlagBits(pCreateInfo->pMultisampleState->rasterizationSamples);
++    }
+ 
+     std::string errorLog;
+     SPIRVShaderInputs geometryInputs;

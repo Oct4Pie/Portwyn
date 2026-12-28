@@ -1,0 +1,372 @@
+Subject: venus: tell the client about a lost device and finish its fences
+
+The worker printed a marker with its context number. Workers share one log, so
+a line there can name another program's context. The worker now sets a word in
+the page it shares with the proxy for its own context, for a failed pipeline
+and for a real device loss, and virgl_renderer_is_context_device_lost() reads
+it.
+
+A fence whose vkCreateFence or empty vkQueueSubmit failed was dropped, and the
+guest waited for it without a limit. The device is now lost and the fence
+finishes after the earlier ones. A fence for a queue that does not exist
+finishes at once.
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0080.
+Upstream: not present in virglrenderer main, 2026-12-23.
+
+diff --git a/server/render_context.c b/server/render_context.c
+index b5508d8..51d65a6 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -41,6 +41,12 @@ render_context_set_ring(struct render_context *ctx, uint32_t res_id, uint32_t st
+    atomic_store(&ring[0], res_id);
+ }
+ 
++void
++render_context_set_device_lost(struct render_context *ctx)
++{
++   atomic_store(&ctx->shmem_timelines[ctx->timeline_count + 2], 1);
++}
++
+ static void
+ render_context_trace_fence_map(struct render_context *ctx,
+                                const struct render_context_op_submit_fence_request *req)
+@@ -51,6 +57,20 @@ render_context_trace_fence_map(struct render_context *ctx,
+ #endif
+ }
+ 
++static void
++render_context_submit_fence(struct render_context *ctx,
++                            const struct render_context_op_submit_fence_request *req)
++{
++   render_context_trace_fence_map(ctx,req);
++   if (render_state_submit_fence(ctx->ctx_id, VIRGL_RENDERER_FENCE_FLAG_MERGEABLE,
++                                 req->ring_index, req->seqno))
++      return;
++
++   /* Nothing else will retire it, and the guest waits without a limit. */
++   render_log("submit_fence(ring %u) failed", req->ring_index);
++   render_context_update_timeline(ctx, req->ring_index, req->seqno);
++}
++
+ static bool
+ render_context_dispatch_submit_fence(struct render_context *ctx,
+                                      const union render_context_op_request *request,
+@@ -63,11 +83,7 @@ render_context_dispatch_submit_fence(struct render_context *ctx,
+    assert(!(req->flags & ~VIRGL_RENDERER_FENCE_FLAG_MERGEABLE));
+    assert(req->ring_index < (uint32_t)ctx->timeline_count);
+ 
+-   render_context_trace_fence_map(ctx,req);
+-   if (!render_state_submit_fence(ctx->ctx_id, VIRGL_RENDERER_FENCE_FLAG_MERGEABLE,
+-                                  req->ring_index, req->seqno))
+-      render_log("submit_fence(ring %u) failed", req->ring_index);
+-
++   render_context_submit_fence(ctx, req);
+    return true;
+ }
+ 
+@@ -115,12 +131,7 @@ render_context_fence_thread(void *arg)
+          break;
+       }
+ 
+-      render_context_trace_fence_map(ctx,&req);
+-      if (!render_state_submit_fence(ctx->ctx_id,
+-                                     VIRGL_RENDERER_FENCE_FLAG_MERGEABLE,
+-                                     req.ring_index, req.seqno))
+-         render_log("fence channel: submit_fence(ring %u) failed",
+-                    req.ring_index);
++      render_context_submit_fence(ctx, &req);
+    }
+ 
+    return 0;
+diff --git a/server/render_context.h b/server/render_context.h
+index fe20b09..e04de17 100644
+--- a/server/render_context.h
++++ b/server/render_context.h
+@@ -64,6 +64,9 @@ render_context_main(const struct render_context_args *args);
+ void
+ render_context_set_ring(struct render_context *ctx, uint32_t res_id, uint32_t status_offset);
+ 
++void
++render_context_set_device_lost(struct render_context *ctx);
++
+ void
+ render_context_update_timeline(struct render_context *ctx,
+                                uint32_t ring_idx,
+diff --git a/server/render_protocol.h b/server/render_protocol.h
+index 65448d5..78769b0 100644
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -118,14 +118,15 @@ struct render_context_op_nop_request {
+    struct render_context_op_header header;
+ };
+ 
+-#define RENDER_CONTEXT_SHMEM_RING_WORDS 2
++#define RENDER_CONTEXT_SHMEM_RING_WORDS 3
+ 
+ /* Initialize the context.
+  *
+  * The shmem is required and currently holds an array of atomic_uint.  Each
+  * atomic_uint represents the current sequence number of a ring (as defined by
+- * the virtio-gpu spec).  Two more words follow: the resource of the context's
+- * first Venus ring (0 until there is one) and the offset of its status word.
++ * the virtio-gpu spec).  Three more words follow: the resource of the context's
++ * first Venus ring (0 until there is one), the offset of its status word, and 1
++ * once a Vulkan device of the context is lost.
+  *
+  * The eventfd is optional.  When given, it will be written to when there are
+  * changes to any of the sequence numbers.
+diff --git a/server/render_state.c b/server/render_state.c
+index f078351..ee6c23e 100644
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -139,12 +139,22 @@ render_state_cb_first_ring(uint32_t ctx_id, uint32_t res_id, uint32_t status_off
+    render_context_set_ring(ctx, res_id, status_offset);
+ }
+ 
++static void
++render_state_cb_device_lost(uint32_t ctx_id)
++{
++   struct render_context *ctx = render_state_lookup_context(ctx_id);
++   assert(ctx);
++
++   render_context_set_device_lost(ctx);
++}
++
+ static const struct vkr_renderer_callbacks render_state_vkr_cbs = {
+ #ifndef ENABLE_SAME_PROCESS_RENDER_SERVER
+    .debug_logger = render_state_cb_debug_logger,
+ #endif
+    .retire_fence = render_state_cb_retire_fence,
+    .first_ring = render_state_cb_first_ring,
++   .device_lost = render_state_cb_device_lost,
+ };
+ #endif
+ 
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index 0ef701d..371b123 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -742,11 +743,20 @@ proxy_context_is_alive(struct virgl_context *base)
+    return proxy_socket_is_connected(&ctx->socket);
+ }
+ 
++static bool
++proxy_context_is_device_lost(struct virgl_context *base)
++{
++   struct proxy_context *ctx = (struct proxy_context *)base;
++   return ctx->timeline_seqnos &&
++          atomic_load(&ctx->timeline_seqnos[PROXY_CONTEXT_TIMELINE_COUNT + 2]);
++}
++
+ static void
+ proxy_context_init_base(struct proxy_context *ctx)
+ {
+    ctx->base.destroy = proxy_context_destroy;
+    ctx->base.is_alive = proxy_context_is_alive;
++   ctx->base.is_device_lost = proxy_context_is_device_lost;
+    ctx->base.attach_resource = proxy_context_attach_resource;
+    ctx->base.detach_resource = proxy_context_detach_resource;
+    ctx->base.transfer_3d = proxy_context_transfer_3d;
+diff --git a/src/venus/vkr_command_buffer.c b/src/venus/vkr_command_buffer.c
+index ae8fd89..58ac784 100644
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -5,8 +5,6 @@
+ 
+ #include "vkr_command_buffer.h"
+ #include "vkr_pipeline.h"
+-#include <unistd.h>
+-#include <errno.h>
+ 
+ #include "vkr_command_buffer_gen.h"
+ 
+@@ -162,18 +160,7 @@ vkr_dispatch_vkEndCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
+       !(dec->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT);
+    if ((args->ret == VK_ERROR_DEVICE_LOST || failed_async) &&
+        !atomic_exchange(&cmd->device->pipeline_failed, true)) {
+-      struct vkr_context *ctx = dispatch->data;
+-      vkr_context_report_device_lost(ctx);
+-      char line[256];
+-      int size = snprintf(line, sizeof(line),
+-         "PORTWYN_GRAPHICS_CONTEXT_LOST:{\"context\":%u,\"message\":\"Graphics preparation failed. Try reopening the game.\"}\n",
+-         ctx->ctx_id);
+-      if (size > 0 && size < (int)sizeof(line)) {
+-         ssize_t written;
+-         do {
+-            written = write(STDERR_FILENO, line, size);
+-         } while (written < 0 && errno == EINTR);
+-      }
++      vkr_context_report_device_lost(dispatch->data);
+    }
+ }
+ 
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 3ec5d48..0165a35 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -441,6 +441,9 @@ vkr_context_report_device_lost(struct vkr_context *ctx)
+    list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head)
+       vkr_ring_set_status_bits(ring, VKR_RING_STATUS_PORTWYN_DEVICE_LOST);
+    mtx_unlock(&ctx->ring_mutex);
++
++   if (ctx->device_lost)
++      ctx->device_lost(ctx->ctx_id);
+ }
+ 
+ void
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 03cfcf3..a3bfb6e 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -48,6 +48,7 @@ struct vkr_context {
+    uint32_t ctx_id;
+    vkr_renderer_retire_fence_callback_type retire_fence;
+    vkr_renderer_first_ring_callback_type first_ring;
++   vkr_renderer_device_lost_callback_type device_lost;
+ 
+    char *debug_name;
+    enum vkr_context_validate_level validate_level;
+@@ -269,7 +270,7 @@ vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
+ void
+ vkr_context_on_ring_fatal(struct vkr_context *ctx);
+ 
+-/* Tell the guest to ask which device is lost. Call with no queue lock held. */
++/* Tell the VMM, and tell the guest to ask which device is lost. Call with no queue lock held. */
+ void
+ vkr_context_report_device_lost(struct vkr_context *ctx);
+ 
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index 486b317..ffa0e9c 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -51,9 +51,8 @@ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+       VkResult result =
+          vk->CreateFence(dev->base.handle.device, &create_info, NULL, &sync->fence);
+       if (result != VK_SUCCESS) {
+-         free(sync);
+          vkr_log("failed to create sync fence for fence_id %" PRIu64, fence_id);
+-         return NULL;
++         sync->fence = VK_NULL_HANDLE;
+       }
+    } else {
+       sync = LIST_ENTRY(struct vkr_queue_sync, dev->free_syncs.next, head);
+@@ -63,7 +62,7 @@ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+       vk->ResetFences(dev->base.handle.device, 1, &sync->fence);
+    }
+ 
+-   sync->device_lost = false;
++   sync->device_lost = sync->fence == VK_NULL_HANDLE;
+    sync->flags = fence_flags;
+    sync->ring_idx = ring_idx;
+    sync->fence_id = fence_id;
+@@ -74,6 +73,10 @@ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+ static void
+ vkr_device_free_queue_sync(struct vkr_device *dev, struct vkr_queue_sync *sync)
+ {
++   if (sync->fence == VK_NULL_HANDLE) {
++      free(sync);
++      return;
++   }
+    mtx_lock(&dev->free_sync_mutex);
+    list_addtail(&sync->head, &dev->free_syncs);
+    mtx_unlock(&dev->free_sync_mutex);
+@@ -106,19 +109,20 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
+ 
+    mtx_lock(&queue->vk_mutex);
+    lft_emit(21,0,0,queue->base.id,ring_idx,fence_id,queue->context->ctx_id,0);
+-   VkResult result = vkr_diagnostic_device_lost(queue->context, dev, "submit")
++   VkResult result = sync->device_lost ? VK_ERROR_OUT_OF_HOST_MEMORY
++                     : vkr_diagnostic_device_lost(queue->context, dev, "submit")
+                         ? VK_ERROR_DEVICE_LOST
+                         : vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
+    mtx_unlock(&queue->vk_mutex);
+ 
+-   if (result == VK_ERROR_DEVICE_LOST) {
++   if (result != VK_SUCCESS) {
++      /* The guest waits for this fence and has no result to read. Lose the
++       * device, and retire the fence behind the earlier ones. */
++      if (result != VK_ERROR_DEVICE_LOST)
++         atomic_store(&dev->pipeline_failed, true);
+       sync->device_lost = true;
+       vkr_context_report_device_lost(queue->context);
+-      vkr_log("sync submit hit device lost for fence_id %" PRIu64, fence_id);
+-   } else if (result != VK_SUCCESS) {
+-      vkr_device_free_queue_sync(dev, sync);
+       vkr_log("sync submit failed (vk ret %d) for fence_id %" PRIu64, result, fence_id);
+-      return false;
+    }
+ 
+    mtx_lock(&queue->sync_thread.mutex);
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index b0dfcd4..044aa6f 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -132,6 +132,7 @@ vkr_renderer_create_context(uint32_t ctx_id,
+       return false;
+ 
+    ctx->first_ring = vkr_state.cbs->first_ring;
++   ctx->device_lost = vkr_state.cbs->device_lost;
+    list_addtail(&ctx->head, &vkr_state.contexts);
+ 
+    return true;
+diff --git a/src/venus/vkr_renderer.h b/src/venus/vkr_renderer.h
+index b2883c8..8a1a72f 100644
+--- a/src/venus/vkr_renderer.h
++++ b/src/venus/vkr_renderer.h
+@@ -25,10 +25,13 @@ typedef void (*vkr_renderer_first_ring_callback_type)(uint32_t ctx_id,
+                                                       uint32_t res_id,
+                                                       uint32_t status_offset);
+ 
++typedef void (*vkr_renderer_device_lost_callback_type)(uint32_t ctx_id);
++
+ struct vkr_renderer_callbacks {
+    virgl_log_callback_type debug_logger;
+    vkr_renderer_retire_fence_callback_type retire_fence;
+    vkr_renderer_first_ring_callback_type first_ring; /* optional */
++   vkr_renderer_device_lost_callback_type device_lost; /* optional */
+ };
+ 
+ size_t
+diff --git a/src/virgl_context.h b/src/virgl_context.h
+index 781fe32..93ab9ab 100644
+--- a/src/virgl_context.h
++++ b/src/virgl_context.h
+@@ -87,6 +87,7 @@ struct virgl_context {
+    void (*destroy)(struct virgl_context *ctx);
+    /* Optional, non-consuming health query for process-backed contexts. */
+    bool (*is_alive)(struct virgl_context *ctx);
++   bool (*is_device_lost)(struct virgl_context *ctx);
+ 
+    void (*attach_resource)(struct virgl_context *ctx,
+                            struct virgl_resource *res);
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index 1a2415e..c128269 100644
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1057,6 +1057,12 @@ bool virgl_renderer_is_context_alive(uint32_t ctx_id)
+    return ctx && (!ctx->is_alive || ctx->is_alive(ctx));
+ }
+ 
++bool virgl_renderer_is_context_device_lost(uint32_t ctx_id)
++{
++   struct virgl_context *ctx = virgl_context_lookup(ctx_id);
++   return ctx && ctx->is_device_lost && ctx->is_device_lost(ctx);
++}
++
+ bool virgl_renderer_is_render_server_alive(void)
+ {
+    if (!state.proxy_initialized)
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index 5debdc2..c7b0175 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -419,6 +419,8 @@ VIRGL_EXPORT int virgl_renderer_get_poll_fd(void);
+ VIRGL_EXPORT bool virgl_renderer_is_render_server_alive(void);
+ /* Missing/destroyed contexts return false. This does not affect siblings. */
+ VIRGL_EXPORT bool virgl_renderer_is_context_alive(uint32_t ctx_id);
++/* True once a Vulkan device of a live context is lost. */
++VIRGL_EXPORT bool virgl_renderer_is_context_device_lost(uint32_t ctx_id);
+ 
+ VIRGL_EXPORT int virgl_renderer_execute(void *execute_args, uint32_t execute_size);
+ 

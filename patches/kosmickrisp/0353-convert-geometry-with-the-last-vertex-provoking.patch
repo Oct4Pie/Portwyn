@@ -1,0 +1,425 @@
+Subject: kk: convert geometry shaders whose last vertex provokes
+
+The converted mesh stage takes flat inputs, the layer and the viewport from
+the first vertex of a primitive.
+
+Write each vertex of a strip one (lines) or two (triangles) vertices late, with
+those outputs taken from the current vertex. Which vertex provokes is read at
+run time. The number and order of the vertices stay the same.
+
+Metal text remains for fragment shaders that aren't known yet, per-vertex
+inputs, and a location that is both flat and smooth.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0352.
+Upstream: main has no shader converter path.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2372,6 +2372,7 @@ kk_flush_gfx_state_without_root(struct kk_cmd_buffer *cmd)
+    } else if (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
+               IS_DIRTY(VI_BINDING_STRIDES) || IS_DIRTY(VP_VIEWPORT_COUNT) ||
+               IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
++              IS_DIRTY(RS_PROVOKING_VERTEX) ||
+               IS_DIRTY(CB_BLEND_CONSTANTS) ||
+               (IS_SHADER_DIRTY(VERTEX) && cmd->msc_bind_last.valid &&
+                cmd->msc_bind_last.shader != cmd->msc_bind_last.original)) {
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1035,6 +1035,7 @@ static _Thread_local char msc_probe_prefix[512];
+ static _Thread_local bool msc_emulation_keep;
+ static _Thread_local bool msc_tess_front;
+ static _Thread_local nir_shader *msc_tess_nir;
++static _Thread_local uint64_t msc_provoking;
+ struct msc_tess_reflection {
+    uint32_t vs_output, hs_patches, hs_threads, hs_inputs, hs_outputs, hs_primitive, ds_primitives;
+    float hs_factor;
+@@ -1049,6 +1050,7 @@ enum msc_tess_mode { MSC_TESS_NONE, MSC_TESS_BACK, MSC_TESS_FRONT };
+ static _Thread_local struct {
+    uint32_t mode;
+    uint32_t patch_vertices;
++   uint64_t provoking;
+    nir_shader *nir;
+    nir_shader *result;
+ } msc_tess_request;
+@@ -2189,12 +2191,42 @@ msc_log(void *ctx, const char *message)
+ 
+ 
+ /* Dozen draw data ends at byte 36; vertex metadata starts at byte 112. */
++#define MSC_PROVOKING_WORD 26
+ #define MSC_CLIP_COEFF_WORD 27
+ static_assert(sizeof(struct dxil_spirv_vertex_runtime_data) <=
+-              MSC_CLIP_COEFF_WORD * sizeof(uint32_t), "clip runtime overlap");
++              MSC_PROVOKING_WORD * sizeof(uint32_t), "clip runtime overlap");
+ static_assert(MSC_CLIP_COEFF_WORD < MSC_VERTEX_RUNTIME_WORD,
+               "clip coefficient overlaps vertex metadata");
+ 
++static nir_def *
++msc_load_runtime(nir_builder *b, unsigned word)
++{
++   nir_def *index = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, 0),
++      .desc_set = 31, .binding = 0, .desc_type = nir_descriptor_type_uniform_buffer);
++   nir_def *desc = nir_load_vulkan_descriptor(b, 2, 32, index,
++      .desc_type = nir_descriptor_type_uniform_buffer);
++   return nir_load_ubo(b, 1, 32, nir_channel(b, desc, 0), nir_imm_int(b, word * 4),
++      .align_mul = 4, .range_base = word * 4, .range = 4);
++}
++
++static void
++msc_add_runtime(nir_shader *nir)
++{
++   nir_foreach_variable_with_modes(var, nir, nir_var_mem_ubo) {
++      if (var->data.descriptor_set == 31 && var->data.binding == 0)
++         return;
++   }
++   const struct glsl_struct_field field = {
++      glsl_array_type(glsl_uint_type(), 64, 4), "runtime"};
++   nir_variable *runtime = nir_variable_create(nir, nir_var_mem_ubo,
++      glsl_struct_type(&field, 1, "msc_runtime", false), "msc_runtime");
++   runtime->data.descriptor_set = 31;
++   runtime->data.binding = 0;
++   runtime->data.how_declared = nir_var_hidden;
++}
++
++#include "kk_msc_geometry.h"
++
+ static bool
+ msc_lower_depth_clip(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
+ {
+@@ -2207,13 +2239,7 @@ msc_lower_depth_clip(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
+       return false;
+ 
+    b->cursor = nir_before_instr(&intr->instr);
+-   nir_def *index = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, 0),
+-      .desc_set = 31, .binding = 0, .desc_type = nir_descriptor_type_uniform_buffer);
+-   nir_def *desc = nir_load_vulkan_descriptor(b, 2, 32, index,
+-      .desc_type = nir_descriptor_type_uniform_buffer);
+-   nir_def *c = nir_load_ubo(b, 1, 32, nir_channel(b, desc, 0),
+-      nir_imm_int(b, MSC_CLIP_COEFF_WORD * 4), .align_mul = 4,
+-      .range_base = MSC_CLIP_COEFF_WORD * 4, .range = 4);
++   nir_def *c = msc_load_runtime(b, MSC_CLIP_COEFF_WORD);
+    nir_def *pos = intr->src[1].ssa;
+    nir_def *z = nir_channel(b, pos, 2);
+    nir_def *w = nir_channel(b, pos, 3);
+@@ -2241,17 +2267,7 @@ msc_lower_depth_clip_control(nir_shader *nir, bool emulated)
+    if (!nir_shader_intrinsics_pass(nir, msc_lower_depth_clip,
+                                    nir_metadata_control_flow, NULL))
+       return;
+-   nir_foreach_variable_with_modes(var, nir, nir_var_mem_ubo) {
+-      if (var->data.descriptor_set == 31 && var->data.binding == 0)
+-         return;
+-   }
+-   const struct glsl_struct_field field = {
+-      glsl_array_type(glsl_uint_type(), 64, 4), "runtime"};
+-   nir_variable *runtime = nir_variable_create(nir, nir_var_mem_ubo,
+-      glsl_struct_type(&field, 1, "msc_runtime", false), "msc_runtime");
+-   runtime->data.descriptor_set = 31;
+-   runtime->data.binding = 0;
+-   runtime->data.how_declared = nir_var_hidden;
++   msc_add_runtime(nir);
+ }
+ 
+ static bool
+@@ -3127,6 +3143,8 @@ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info
+    struct msc_vertex_static vertex_static;
+    msc_lower_vertex_inputs(nir, msc_vertex_static_layout(info->nir, state, &vertex_static) ?
+                                 &vertex_static : NULL);
++   if (msc_tess_front && info->stage == MESA_SHADER_GEOMETRY)
++      msc_lower_provoking_vertex(nir, msc_provoking);
+    if (dev->vk.enabled_features.depthClipControl)
+       msc_lower_depth_clip_control(nir, msc_tess_front);
+    msc_lower_buffer_addresses(nir, abi.root_addresses &&
+@@ -4110,7 +4128,8 @@ msc_tess_inputs(const struct vk_graphics_pipeline_state *state, unsigned outputs
+ static bool
+ msc_tess_pipeline_key(KKMSCCache *cache, uint32_t count, struct vk_shader_compile_info *infos,
+                       const struct vk_graphics_pipeline_state *state, uint32_t emulation,
+-                      unsigned inputs, unsigned outputs, uint8_t key[32])
++                      unsigned inputs, unsigned outputs, uint64_t provoking,
++                      uint8_t key[32])
+ {
+    struct blob b;
+    blob_init(&b);
+@@ -4119,6 +4138,10 @@ msc_tess_pipeline_key(KKMSCCache *cache, uint32_t count, struct vk_shader_compil
+    blob_write_uint32(&b, inputs);
+    blob_write_uint32(&b, outputs);
+    blob_write_uint32(&b, msc_tess_triangles);
++   if (provoking) {
++      blob_write_string(&b, "provoking");
++      blob_write_uint64(&b, provoking);
++   }
+    bool ok = true;
+    for (unsigned i = 0; ok && i < count; i++) {
+       uint8_t stage_key[32];
+@@ -4306,20 +4329,6 @@ msc_match_control_points(nir_shader *tes, nir_shader *tcs)
+    nir_shader_gather_info(tcs, nir_shader_get_entrypoint(tcs));
+ }
+ 
+-/* Whether it matters which vertex provokes. */
+-static bool
+-msc_uses_provoking_vertex(nir_shader *gs, nir_shader *fs)
+-{
+-   if (!fs || (gs->info.outputs_written & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)))
+-      return true;
+-   nir_foreach_shader_in_variable(var, fs) {
+-      if (var->data.interpolation == INTERP_MODE_FLAT || var->data.per_vertex ||
+-          glsl_contains_integer(var->type))
+-         return true;
+-   }
+-   return false;
+-}
+-
+ static bool
+ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile_info *infos,
+                  const struct vk_graphics_pipeline_state *state,
+@@ -4327,6 +4336,7 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+                  const char **reason, uint32_t emulation)
+ {
+    int tcs = -1, tes_index = -1, gs = -1, fs = -1;
++   uint64_t provoking = 0;
+    for (unsigned i = 1; i < count; i++) {
+       if (infos[i].stage == MESA_SHADER_TESS_CTRL) tcs = i;
+       else if (infos[i].stage == MESA_SHADER_TESS_EVAL) tes_index = i;
+@@ -4380,10 +4390,10 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+          return false;
+       *reason = "MSC tessellation with a large geometry output unsupported";
+       if (tcs >= 0 && g->gs.vertices_out * MAX2(g->gs.invocations, 1) > 256) return false;
+-      /* The converted mesh stage always takes flat inputs from the first vertex. */
+       *reason = "MSC geometry shader with the last vertex provoking unsupported";
+       if (kk_provoking_vertex_may_be_last(state) &&
+-          msc_uses_provoking_vertex(infos[gs].nir, fs >= 0 ? infos[fs].nir : NULL)) return false;
++          !msc_provoking_slots(infos[gs].nir, fs >= 0 ? infos[fs].nir : NULL, &provoking))
++         return false;
+       *reason = "MSC geometry primitive ID output unsupported";
+       if (g->outputs_written & VARYING_BIT_PRIMITIVE_ID) return false;
+       *reason = "MSC point size output unsupported";
+@@ -4427,7 +4437,7 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+    uint8_t pipeline_key[32], stage_keys[5][32], extras_key[32], negative_key[32];
+    const bool keyed = dev->msc->cache &&
+       msc_tess_pipeline_key(dev->msc->cache, count, infos, state, emulation, inputs, outputs,
+-                            pipeline_key);
++                            provoking, pipeline_key);
+    if (keyed) {
+       for (unsigned i = 0; i < count; i++)
+          msc_cache_kind_key(pipeline_key, 0x54455300u + i, stage_keys[i]);
+@@ -4474,6 +4484,7 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+       uint32_t rejection = 0;
+       msc_tess_request.mode = MSC_TESS_FRONT;
+       msc_tess_request.patch_vertices = (int)i == tcs ? inputs : (int)i == tes_index ? outputs : 0;
++      msc_tess_request.provoking = (int)i == gs ? provoking : 0;
+       msc_tess_request.nir = linked[i].nir;
+       msc_tess_request.result = NULL;
+       msc_compile_isolated(dev, &linked[i], state, alloc, &out[i], reason, NULL,
+@@ -5301,6 +5312,8 @@ kk_msc_bind_draw(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+    const float clip_coeff =
+       cmd->vk.dynamic_graphics_state.vp.depth_clip_negative_one_to_one ? 0.5f : 0.0f;
+    memcpy(&runtime[MSC_CLIP_COEFF_WORD], &clip_coeff, sizeof(clip_coeff));
++   runtime[MSC_PROVOKING_WORD] = cmd->vk.dynamic_graphics_state.rs.provoking_vertex ==
++                                 VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+    uint64_t addresses[32];
+    for (unsigned s = 0; s < 30; s++)
+       addresses[s] = dev->msc->null_table->gpu;
+diff --git a/src/kosmickrisp/vulkan/kk_msc_geometry.h b/src/kosmickrisp/vulkan/kk_msc_geometry.h
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_msc_geometry.h
+@@ -0,0 +1,162 @@
++/* SPDX-License-Identifier: MIT */
++
++/* The converted mesh stage takes flat inputs, the layer and the viewport from
++ * the first vertex of each primitive. With the last vertex provoking, vertex n
++ * of a strip is written late, with those outputs of vertex n + 1 (lines) or
++ * n + 2 (triangles). */
++
++struct msc_strip_output {
++   nir_variable *out, *current, *held[2];
++   bool flat;
++};
++
++struct msc_strip {
++   struct msc_strip_output *outputs;
++   unsigned count, delay;
++   nir_variable *seen[2];
++   nir_def *last;
++};
++
++static uint64_t
++msc_varying_slots(const nir_variable *var)
++{
++   if (var->data.location < 0 || var->data.location >= 64) return 0;
++   const unsigned slots = glsl_count_attribute_slots(var->type, false);
++   return BITFIELD64_RANGE(var->data.location, MIN2(slots, 64 - var->data.location));
++}
++
++/* The outputs whose value depends on which vertex provokes. */
++static bool
++msc_provoking_slots(const nir_shader *gs, const nir_shader *fs, uint64_t *slots)
++{
++   *slots = gs->info.outputs_written & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT);
++   if (!fs)
++      return !(gs->info.outputs_written & ~(*slots | VARYING_BIT_POS | VARYING_BIT_PSIZ));
++   uint64_t smooth = 0;
++   nir_foreach_shader_in_variable(var, fs) {
++      if (var->data.per_vertex) return false;
++      if (var->data.interpolation == INTERP_MODE_FLAT || glsl_contains_integer(var->type))
++         *slots |= msc_varying_slots(var);
++      else
++         smooth |= msc_varying_slots(var);
++   }
++   *slots &= gs->info.outputs_written;
++   if (*slots & smooth) return false;
++   nir_foreach_shader_out_variable(var, gs) {
++      const uint64_t used = msc_varying_slots(var);
++      if ((used & *slots) && (used & smooth)) return false;
++   }
++   return true;
++}
++
++static void
++msc_strip_write(nir_builder *b, const struct msc_strip *strip, unsigned held, bool provoke)
++{
++   for (unsigned i = 0; i < strip->count; i++) {
++      const struct msc_strip_output *o = &strip->outputs[i];
++      nir_copy_var(b, o->out, o->held[held]);
++   }
++   if (provoke) {
++      nir_push_if(b, strip->last);
++      for (unsigned i = 0; i < strip->count; i++) {
++         const struct msc_strip_output *o = &strip->outputs[i];
++         if (o->flat) nir_copy_var(b, o->out, o->current);
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_emit_vertex(b, 0);
++}
++
++static void
++msc_strip_vertex(nir_builder *b, const struct msc_strip *strip)
++{
++   const unsigned oldest = strip->delay - 1;
++   nir_push_if(b, nir_load_var(b, strip->seen[oldest]));
++   msc_strip_write(b, strip, oldest, true);
++   nir_pop_if(b, NULL);
++   for (unsigned h = oldest + 1; h-- > 0;) {
++      for (unsigned i = 0; i < strip->count; i++) {
++         const struct msc_strip_output *o = &strip->outputs[i];
++         nir_copy_var(b, o->held[h], h ? o->held[h - 1] : o->current);
++      }
++      nir_store_var(b, strip->seen[h], h ? nir_load_var(b, strip->seen[h - 1]) : nir_imm_true(b), 1);
++   }
++}
++
++/* No primitive starts at the last vertices, so their flat outputs are unused. */
++static void
++msc_strip_end(nir_builder *b, const struct msc_strip *strip, bool restart)
++{
++   nir_push_if(b, nir_load_var(b, strip->seen[strip->delay - 1]));
++   for (unsigned h = strip->delay; h-- > 0;)
++      msc_strip_write(b, strip, h, false);
++   if (restart) nir_end_primitive(b, 0);
++   nir_pop_if(b, NULL);
++   for (unsigned h = 0; h < strip->delay; h++)
++      nir_store_var(b, strip->seen[h], nir_imm_false(b), 1);
++}
++
++static bool
++msc_lower_provoking_vertex(nir_shader *nir, uint64_t slots)
++{
++   struct msc_strip strip = {
++      .delay = nir->info.gs.output_primitive == MESA_PRIM_POINTS ? 0 :
++               nir->info.gs.output_primitive == MESA_PRIM_LINE_STRIP ? 1 : 2,
++   };
++   if (!strip.delay || !slots) return false;
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   void *ctx = ralloc_context(NULL);
++   unsigned count = 0;
++   nir_foreach_shader_out_variable(var, nir) count++;
++   strip.outputs = rzalloc_array(ctx, struct msc_strip_output, count);
++   nir_foreach_variable_with_modes_safe(var, nir, nir_var_shader_out) {
++      struct msc_strip_output *o = &strip.outputs[strip.count++];
++      o->flat = msc_varying_slots(var) & slots;
++      o->out = nir_variable_clone(var, nir);
++      o->current = var;
++      for (unsigned h = 0; h < strip.delay; h++)
++         o->held[h] = nir_local_variable_create(impl, var->type, "held");
++      var->data.mode = nir_var_shader_temp;
++      var->data.compact = false;
++   }
++   for (unsigned i = 0; i < strip.count; i++)
++      nir_shader_add_variable(nir, strip.outputs[i].out);
++   nir_fixup_deref_modes(nir);
++
++   struct util_dynarray ends;
++   util_dynarray_init(&ends, ctx);
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic) continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic == nir_intrinsic_emit_vertex ||
++             intr->intrinsic == nir_intrinsic_end_primitive)
++            util_dynarray_append(&ends, intr);
++      }
++   }
++
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   for (unsigned h = 0; h < strip.delay; h++) {
++      strip.seen[h] = nir_local_variable_create(impl, glsl_bool_type(), "seen");
++      nir_store_var(&b, strip.seen[h], nir_imm_false(&b), 1);
++   }
++   strip.last = nir_ine_imm(&b, msc_load_runtime(&b, MSC_PROVOKING_WORD), 0);
++   util_dynarray_foreach(&ends, nir_intrinsic_instr *, intr) {
++      b.cursor = nir_before_instr(&(*intr)->instr);
++      if ((*intr)->intrinsic == nir_intrinsic_emit_vertex)
++         msc_strip_vertex(&b, &strip);
++      else
++         msc_strip_end(&b, &strip, true);
++      nir_instr_remove(&(*intr)->instr);
++   }
++   b.cursor = nir_after_impl(impl);
++   msc_strip_end(&b, &strip, false);
++   nir_progress(true, impl, nir_metadata_none);
++   ralloc_free(ctx);
++
++   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
++   NIR_PASS(_, nir, nir_split_var_copies);
++   NIR_PASS(_, nir, nir_lower_var_copies);
++   msc_add_runtime(nir);
++   return true;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -511,6 +511,8 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+                     info->push_constant_range_count * sizeof(VkPushConstantRange));
+    blob_write_uint32(&request, msc_tess_request.mode);
+    blob_write_uint32(&request, msc_tess_request.patch_vertices);
++   blob_write_uint64(&request, msc_tess_request.mode == MSC_TESS_FRONT ?
++                               msc_tess_request.provoking : 0);
+    blob_write_uint32(&request, msc_tess_triangles);
+    nir_serialize(&request, msc_tess_request.mode ? msc_tess_request.nir : info->nir, false);
+    if (profile) serialized = msc_worker_now();
+@@ -809,6 +811,7 @@ kk_msc_worker_run(int input, int output)
+             info.push_constant_range_count * sizeof(VkPushConstantRange));
+          const uint32_t tess_mode = blob_read_uint32(&r);
+          const uint32_t tess_vertices = blob_read_uint32(&r);
++         const uint64_t provoking = blob_read_uint64(&r);
+          const uint32_t tess_triangles = blob_read_uint32(&r);
+          if (r.overrun || tess_mode > MSC_TESS_FRONT || tess_vertices > 32 || tess_triangles > 1) {
+             ralloc_free(ctx); free(request); return 2;
+@@ -861,6 +864,7 @@ kk_msc_worker_run(int input, int output)
+             msc_tess_triangles = tess_triangles;
+             msc_probe_prefix[0] = 0;
+             msc_tess_front = tess_mode == MSC_TESS_FRONT;
++            msc_provoking = provoking;
+             if (tess_mode == MSC_TESS_BACK)
+                msc_tess_nir = nir_shader_clone(NULL, info.nir);
+          }
+@@ -876,6 +880,7 @@ kk_msc_worker_run(int input, int output)
+             ralloc_free(msc_tess_nir);
+             msc_tess_nir = NULL;
+             msc_tess_front = false;
++            msc_provoking = 0;
+             msc_emulation_probe = msc_emulation_keep = false;
+             msc_probe_patch_vertices = 0;
+             msc_tess_triangles = false;

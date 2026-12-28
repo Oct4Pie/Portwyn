@@ -1,0 +1,168 @@
+Subject: Give handlers the x87 registers from the top of the stack
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0083
+Upstream: none found, main has the same code
+
+Contexts hold ST(0) first, as FXSAVE and FNSAVE do. FEX stored register 0 first
+and took the tags of a 32-bit context from the wrong registers, so a handler
+that read or changed x87 values got others. The registers in FloatSave were not
+set. Going on after the fault was right, as the way back had the same order.
+
+diff --git a/FEXCore/include/FEXCore/Utils/FPState.h b/FEXCore/include/FEXCore/Utils/FPState.h
+index 824f3c5..05743f0 100644
+--- a/FEXCore/include/FEXCore/Utils/FPState.h
++++ b/FEXCore/include/FEXCore/Utils/FPState.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <cstring>
+ 
+ namespace FEXCore::FPState {
+ enum class X87Tag : uint8_t { Valid = 0b00, Zero = 0b01, Special = 0b10, Empty = 0b11 };
+@@ -37,15 +38,24 @@ static inline X87Tag GetX87Tag(uint64_t (&Reg)[2], bool Valid) {
+   }
+ }
+ 
+-static inline uint16_t ConvertFromAbridgedFTW(uint16_t FSW, uint64_t (&MM)[8][2], uint8_t AbridgedFTW) {
+-  const uint32_t StackTop = (FSW >> 11) & 0b111;
++// Memory images of the registers start at the top of the stack, MM at register 0.
++static inline void StoreFromTop(uint64_t (&Image)[8][2], const uint64_t (&MM)[8][2], uint32_t Top) {
++  for (uint32_t i = 0; i < 8; i++) {
++    memcpy(Image[i], MM[(Top + i) & 0b111], sizeof(Image[i]));
++  }
++}
++
++static inline void LoadFromTop(uint64_t (&MM)[8][2], const void* Image, uint32_t Top) {
++  for (uint32_t i = 0; i < 8; i++) {
++    memcpy(MM[(Top + i) & 0b111], static_cast<const uint8_t*>(Image) + i * sizeof(MM[0]), sizeof(MM[0]));
++  }
++}
+ 
++// Both tag words go by register, as MM does.
++static inline uint16_t ConvertFromAbridgedFTW(uint64_t (&MM)[8][2], uint8_t AbridgedFTW) {
+   uint16_t FTW = 0;
+   for (uint32_t i = 0; i < 8; i++) {
+-    // The AMD manually incorrectly states there is a direct mapping here, only the intel-manual correctly states
+-    // the stack-relative behaviour
+-    const uint16_t StackIndex = (i - StackTop) & 0b111;
+-    const X87Tag Tag = GetX87Tag(MM[StackIndex], AbridgedFTW & (1 << i));
++    const X87Tag Tag = GetX87Tag(MM[i], AbridgedFTW & (1 << i));
+     FTW |= static_cast<uint8_t>(Tag) << (2 * i);
+   }
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+index e3abbe6..cccda36 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+@@ -620,7 +620,7 @@ uint64_t SignalDelegator::SetupFrame_ia32(FEXCore::Core::InternalThreadState* Th
+   fpstate->fsw = (Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
+                  (Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] << 9) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] << 10) |
+                  (Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] << 14) | Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
+-  fpstate->ftw = FEXCore::FPState::ConvertFromAbridgedFTW(fpstate->fsw, Frame->State.mm, Frame->State.AbridgedFTW);
++  fpstate->ftw = FEXCore::FPState::ConvertFromAbridgedFTW(Frame->State.mm, Frame->State.AbridgedFTW);
+ 
+   // Curiously non-rt signals don't support altstack. So that state doesn't exist here.
+ 
+@@ -757,7 +757,7 @@ uint64_t SignalDelegator::SetupRTFrame_ia32(FEXCore::Core::InternalThreadState*
+   fpstate->fsw = (Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
+                  (Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] << 9) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] << 10) |
+                  (Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] << 14) | Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
+-  fpstate->ftw = FEXCore::FPState::ConvertFromAbridgedFTW(fpstate->fsw, Frame->State.mm, Frame->State.AbridgedFTW);
++  fpstate->ftw = FEXCore::FPState::ConvertFromAbridgedFTW(Frame->State.mm, Frame->State.AbridgedFTW);
+ 
+   // Copy over signal stack information
+   guest_uctx->uc.uc_stack.ss_flags = GuestStack->ss_flags;
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 59ee87c..2af2762 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -559,7 +559,6 @@ static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, C
+     } else {
+       CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(Context.FltSave.XmmRegisters), nullptr);
+     }
+-    memcpy(State.mm, Context.FltSave.FloatRegisters, sizeof(State.mm));
+ 
+     // Bit 6 is always set. Without it the context comes from one that has no place for these, so the thread's own stay.
+     if (Context.FltSave.ControlWord != 0) {
+@@ -572,6 +571,7 @@ static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, C
+       State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (Context.FltSave.StatusWord >> 11) & 0b111;
+       State.AbridgedFTW = Context.FltSave.TagWord;
+     }
++    FEXCore::FPState::LoadFromTop(State.mm, Context.FltSave.FloatRegisters, State.flags[FEXCore::X86State::X87FLAG_TOP_LOC]);
+   }
+ 
+   // TODO: These are super incorrect for debug registers.
+@@ -709,16 +709,18 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
+ 
+   CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(&ECContext.V[0]), reinterpret_cast<__uint128_t*>(&ECContext.V[16]));
+ 
+-  ECContext.Lr = State.mm[0][0];
+-  ECContext.X6 = State.mm[1][0];
+-  ECContext.X7 = State.mm[2][0];
+-  ECContext.X9 = State.mm[3][0];
+-  ECContext.X16 = (State.mm[3][1] & 0xffff) << 48 | (State.mm[2][1] & 0xffff) << 32 | (State.mm[1][1] & 0xffff) << 16 | (State.mm[0][1] & 0xffff);
+-  ECContext.X10 = State.mm[4][0];
+-  ECContext.X11 = State.mm[5][0];
+-  ECContext.X12 = State.mm[6][0];
+-  ECContext.X15 = State.mm[7][0];
+-  ECContext.X17 = (State.mm[7][1] & 0xffff) << 48 | (State.mm[6][1] & 0xffff) << 32 | (State.mm[5][1] & 0xffff) << 16 | (State.mm[4][1] & 0xffff);
++  uint64_t Stack[8][2];
++  FEXCore::FPState::StoreFromTop(Stack, State.mm, State.flags[FEXCore::X86State::X87FLAG_TOP_LOC]);
++  ECContext.Lr = Stack[0][0];
++  ECContext.X6 = Stack[1][0];
++  ECContext.X7 = Stack[2][0];
++  ECContext.X9 = Stack[3][0];
++  ECContext.X16 = (Stack[3][1] & 0xffff) << 48 | (Stack[2][1] & 0xffff) << 32 | (Stack[1][1] & 0xffff) << 16 | (Stack[0][1] & 0xffff);
++  ECContext.X10 = Stack[4][0];
++  ECContext.X11 = Stack[5][0];
++  ECContext.X12 = Stack[6][0];
++  ECContext.X15 = Stack[7][0];
++  ECContext.X17 = (Stack[7][1] & 0xffff) << 48 | (Stack[6][1] & 0xffff) << 32 | (Stack[5][1] & 0xffff) << 16 | (Stack[4][1] & 0xffff);
+ 
+   // Zero all disallowed registers
+   ECContext.X18 = 0;
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 85a1d31..ee08337 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -266,7 +266,6 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
+     Ymm = (XState->Mask & XSTATE_MASK_AVX) ? reinterpret_cast<__uint128_t*>(&XState->YmmContext) : ZeroYmm;
+   }
+   CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(XSave->XmmRegisters), Ymm);
+-  memcpy(State.mm, XSave->FloatRegisters, sizeof(State.mm));
+ 
+   State.FCW = XSave->ControlWord;
+   State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = XSave->StatusWord & 1;
+@@ -276,6 +275,7 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
+   State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
+   State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
+   State.AbridgedFTW = XSave->TagWord;
++  FEXCore::FPState::LoadFromTop(State.mm, XSave->FloatRegisters, State.flags[FEXCore::X86State::X87FLAG_TOP_LOC]);
+ 
+   // If any of the debug register state changed then we need to invalidate.
+   const bool Dr0Changed = (Context->Dr0 != State.Dr[0]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 16) | (0b11 << 0)));
+@@ -371,7 +371,13 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+     Ymm = reinterpret_cast<__uint128_t*>(&XState->YmmContext);
+   }
+   CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(XSave->XmmRegisters), Ymm);
+-  memcpy(XSave->FloatRegisters, State.mm, sizeof(State.mm));
++
++  uint64_t Stack[8][2];
++  FEXCore::FPState::StoreFromTop(Stack, State.mm, State.flags[FEXCore::X86State::X87FLAG_TOP_LOC]);
++  memcpy(XSave->FloatRegisters, Stack, sizeof(Stack));
++  for (uint32_t i = 0; i < 8; i++) {
++    memcpy(&Context->FloatSave.RegisterArea[i * 10], Stack[i], 10);
++  }
+ 
+   XSave->ControlWord = State.FCW;
+   XSave->StatusWord = (State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
+@@ -381,7 +387,7 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+ 
+   Context->FloatSave.ControlWord = XSave->ControlWord;
+   Context->FloatSave.StatusWord = XSave->StatusWord;
+-  Context->FloatSave.TagWord = FEXCore::FPState::ConvertFromAbridgedFTW(XSave->StatusWord, State.mm, XSave->TagWord);
++  Context->FloatSave.TagWord = FEXCore::FPState::ConvertFromAbridgedFTW(State.mm, XSave->TagWord);
+   Context->FloatSave.ErrorOffset = XSave->ErrorOffset;
+   Context->FloatSave.ErrorSelector = XSave->ErrorSelector | (XSave->ErrorOpcode << 16);
+   Context->FloatSave.DataOffset = XSave->DataOffset;

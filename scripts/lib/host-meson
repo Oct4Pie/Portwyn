@@ -1,0 +1,14 @@
+# The locked PyYAML wheel targets CPython 3.14 on Apple silicon.
+# A moved virtualenv can have executable launchers with a dead interpreter.
+: "${project_dir:?define project_dir before host-meson}"
+tool_dir="$project_dir/build/tools/meson"
+if ! "$tool_dir/bin/python" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 14))' 2>/dev/null ||
+   ! "$tool_dir/bin/meson" --version >/dev/null 2>&1; then
+    if test -d "$tool_dir"; then
+        previous=$(mktemp -d "$project_dir/build/tools/previous-meson.XXXXXX")
+        mv "$tool_dir" "$previous/meson"
+    fi
+    python3.14 -m venv "$tool_dir"
+fi
+"$tool_dir/bin/python" -m pip install --quiet --disable-pip-version-check \
+    --only-binary=:all: --require-hashes -r "$project_dir/tools/containers/requirements-venus-build.txt"

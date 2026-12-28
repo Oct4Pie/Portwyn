@@ -1,0 +1,25 @@
+Subject: Remove the lookup cache from the overcommit list before freeing it
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0039
+Upstream: no fix found, main has the same order. Issue 6073 is a
+different hang.
+
+A thread that started between the free and the removal could get the same
+address and lost its own entry. Its first lookup then faulted while it held
+Wine's loader lock, and the process hung.
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 0b23030..a0e2aea 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -71,8 +71,9 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+ }
+ 
+ LookupCache::~LookupCache() {
+-  FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
++  // Once freed, a new thread can get and mark the same range.
+   ctx->SyscallHandler->UnmarkOvercommitRange(PagePointer, TotalCacheSize);
++  FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
+ 
+   // No need to free BlockLinks map.
+   // These will get freed when their memory allocators are deallocated.

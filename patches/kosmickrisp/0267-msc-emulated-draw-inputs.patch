@@ -1,0 +1,112 @@
+Subject: kk: fix inputs of emulated geometry and tessellation draws
+
+Converter pipelines with a geometry or tessellation shader ignored OpenGL's
+-1 to 1 depth range and dropped draws with triangle fans, triangle strips with
+adjacency or 8-bit indices. Build the first as Metal text and unroll the
+others. Also fix the winding when a geometry shader follows tessellation in a
+Metal text pipeline.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0266.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2058,13 +2058,16 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc)
+ 
+    if (IS_DIRTY(RS_FRONT_FACE) || IS_DIRTY(TS_DOMAIN_ORIGIN) ||
+        IS_SHADER_DIRTY(TESS_CTRL) || IS_SHADER_DIRTY(TESS_EVAL) ||
+-       raster_vertex_dirty) {
++       IS_SHADER_DIRTY(GEOMETRY) || raster_vertex_dirty) {
+       if (polygon_point) {
+          /* Source facing is encoded into triangle-surrogate winding. */
+          mtl_set_front_face_winding(enc, MTL_WINDING_COUNTER_CLOCKWISE);
+       } else {
+          bool front_face_ccw = dyn->rs.front_face != VK_FRONT_FACE_CLOCKWISE;
+-         if (cmd->state.shaders[MESA_SHADER_TESS_EVAL]) {
++         /* A Metal-source geometry shader already gets its input triangles in
++          * the right order from poly_load_tes_index(). */
++         const bool swapped = vs && !vs->uses_msc && kk_effective_gs_info(cmd);
++         if (cmd->state.shaders[MESA_SHADER_TESS_EVAL] && !swapped) {
+             front_face_ccw ^= gfx->tess.info.ccw;
+             front_face_ccw ^= dyn->ts.domain_origin ==
+                               VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
+@@ -3952,6 +3955,21 @@ rewrite:
+    return true;
+ }
+ 
++static bool
++kk_unroll_msc_input(struct kk_cmd_buffer *cmd, struct kk_draw_command *data, bool patches)
++{
++   if (!patches)
++      return kk_unroll_geometry(cmd, data);
++
++   /* Widen a patch list one index at a time. Patch lists do not restart. */
++   data->prim = MESA_PRIM_POINTS;
++   data->restart = false;
++   if (!kk_unroll_geometry(cmd, data))
++      return false;
++   data->prim = MESA_PRIM_PATCHES;
++   return true;
++}
++
+ static void
+ kk_draw_msc_tess(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
+@@ -3959,13 +3977,17 @@ kk_draw_msc_tess(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+    const bool strip = data->prim == MESA_PRIM_LINE_STRIP || data->prim == MESA_PRIM_TRIANGLE_STRIP ||
+                       data->prim == MESA_PRIM_LINE_STRIP_ADJACENCY;
+-   const bool unroll = !vs->msc.tess.tessellated && strip && data->indexed && data->restart;
++   /* The converted object stage reads 16 and 32-bit indices, and has no fans or
++    * triangle strips with adjacency. */
++   const bool byte_indices = data->indexed && data->index_buffer_el_size_B == 1;
++   const bool unroll = byte_indices ||
++      (!vs->msc.tess.tessellated &&
++       ((strip && data->indexed && data->restart) || data->prim == MESA_PRIM_TRIANGLE_FAN ||
++        data->prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY));
+    const char *skip =
+       vs->msc.tess.tessellated && dyn->ts.patch_control_points != vs->msc.tess.input_points ? "patch-size" :
+-      !vs->msc.tess.tessellated && (data->prim == MESA_PRIM_TRIANGLE_FAN ||
+-                                    data->prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) ? "topology" :
+       data->predicate_count && !kk_convert_to_indirect_draw(cmd, data) ? "predicate-setup" :
+-      unroll && !kk_unroll_geometry(cmd, data) ? "unroll" : NULL;
++      unroll && !kk_unroll_msc_input(cmd, data, vs->msc.tess.tessellated) ? "unroll" : NULL;
+    if (skip) {
+       static uint32_t reported;
+       if (p_atomic_inc_return(&reported) <= 16)
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -3970,6 +3970,11 @@ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile
+    *reason = "graphics pipeline state unsupported";
+    if (!state->vi || !state->rp || !state->ia || !state->mv || state->mv->view_mask ||
+        (state->rs && state->rs->polygon_mode != VK_POLYGON_MODE_FILL)) return false;
++   /* The clip-space depth remap is only lowered in the vertex stage. */
++   *reason = "MSC emulated stages with -1 to 1 clip depth unsupported";
++   if (dev->vk.enabled_features.depthClipControl &&
++       (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
++        (state->vp && state->vp->depth_clip_negative_one_to_one))) return false;
+    const char *engine = dev->vk.physical->instance->app_info.engine_name;
+    *reason = "MSC tessellation with an unknown patch size unsupported";
+    if (tcs >= 0 && BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS) &&
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -504,6 +504,17 @@ kk_hash_graphics_state(struct vk_physical_device *device,
+             };
+             _mesa_blake3_update(&blake3_ctx, patch_size, sizeof(patch_size));
+          }
++         /* Emulated stages with -1 to 1 clip depth use MSL. */
++         if (stages & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
++                       VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
++                       VK_SHADER_STAGE_GEOMETRY_BIT)) {
++            const uint32_t clip_depth[3] = {
++               5, state->vp && state->vp->depth_clip_negative_one_to_one,
++               BITSET_TEST(state->dynamic,
++                           MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE),
++            };
++            _mesa_blake3_update(&blake3_ctx, clip_depth, sizeof(clip_depth));
++         }
+       }
+ 
+       _mesa_blake3_update(&blake3_ctx, &state->mv->view_mask,

@@ -1,0 +1,632 @@
+Subject: Raise the x86 exception for a division that has no result
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0064
+Upstream: https://github.com/FEX-Emu/FEX/pull/6182 (open),
+for https://github.com/FEX-Emu/FEX/issues/6097 and
+https://github.com/FEX-Emu/FEX/issues/6181
+
+DIV, IDIV and AAM returned 0 or a cut-off quotient for a zero divisor or a
+quotient that doesn't fit. As in 6182 they raise SIGFPE on Linux and
+EXCEPTION_INT_DIVIDE_BY_ZERO on Windows, for both causes, which is what Wine
+does on x86. The names and the signal part are from there.
+
+The code for the division is not. 6182 selects between results, computes
+ranges in 128 bits and ends the block at each division. Here the divisor and
+the quotient are tested with branches to code behind the block, before a
+destination is written. If the upper half is a sign extension, only the
+smallest number by -1 overflows. If it is a plain zero, nothing does.
+
+The handler sees the state from before the instruction, so flags, YMM, MMX and
+x87 are written back first, and an "xor edx, edx" or CDQ that the DIV replaces
+stays.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+index 7d553cd..1769ca9 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -880,7 +880,6 @@ DEF_OP(PExt) {
+ void Arm64JITCore::EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Register Remainder, ARMEmitter::Register Upper,
+                               ARMEmitter::Register Lower, ARMEmitter::Register Divisor) {
+   const auto EmitSize = ARMEmitter::Size::i64Bit;
+-  ARMEmitter::ForwardLabel UpperReduced {};
+   ARMEmitter::ForwardLabel HighDigitDone {};
+   ARMEmitter::ForwardLabel LowDigitDone {};
+ 
+@@ -900,16 +899,10 @@ void Arm64JITCore::EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Registe
+   // A partial remainder.
+   const auto Rem = TMP3;
+ 
+-  // Check for overflow and divide by 0.
+-  // TODO: IF FEX handled #DE, we could simplify this I think.
++  // The caller has raised #DE unless Upper < Divisor.
+   if (NumHi != Upper) {
+     mov(EmitSize, NumHi, Upper);
+   }
+-  cmp(EmitSize, Upper, Divisor);
+-  (void)b(ARMEmitter::Condition::CC_LO, &UpperReduced);
+-  udiv(EmitSize, Quotient, Upper, Divisor);
+-  msub(EmitSize, NumHi, Quotient, Divisor, Upper);
+-  (void)Bind(&UpperReduced);
+ 
+   // Determine the normalization factor. We multiply den by this, so that its leading digit is at
+   // least half b. In binary this means just shifting left by the number of leading zeros, so that
+@@ -1027,6 +1020,31 @@ DEF_OP(Div) {
+   auto Lower = GetReg(Op->Lower);
+   auto Divisor = GetReg(Op->Divisor);
+ 
++  // The destinations can be the guest's registers, so only write them once nothing can fault any more.
++  DivideFaultStub* Fault {};
++  if (Op->FaultSize != IR::OpSize::iInvalid) {
++    Fault = &DivideFaultStubs.emplace_back(DivideFaultStub {.RIPOffset = Op->FaultRIPOffset});
++    cbz_OrRestart(OpSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit, Divisor, &Fault->Label);
++  }
++
++  // The dividend is a sign extension, so only the smallest number divided by -1 overflows.
++  const auto CheckMinByMinusOne = [&](ARMEmitter::Size EmitSize) {
++    if (Fault) {
++      eor(EmitSize, TMP1, Lower, EmitSize == ARMEmitter::Size::i64Bit ? 1ULL << 63 : 1ULL << 31);
++      orn(EmitSize, TMP1, TMP1, Divisor);
++      cbz_OrRestart(EmitSize, TMP1, &Fault->Label);
++    }
++  };
++  // Takes the quotient from TMP3.
++  const auto Finish = [&](ARMEmitter::Size EmitSize, ARMEmitter::ExtendedType Extend, ARMEmitter::Register Dividend, ARMEmitter::Register Div) {
++    if (Fault) {
++      sub(EmitSize, TMP4, TMP3, TMP3, Extend, 0);
++      cbnz_OrRestart(EmitSize, TMP4, &Fault->Label);
++    }
++    msub(EmitSize, Remainder, TMP3, Div, Dividend);
++    mov(EmitSize, Quotient, TMP3);
++  };
++
+   if (Op->Upper.IsInvalid()) {
+     const auto EmitSize = ConvertSize(IROp);
+ 
+@@ -1044,6 +1062,13 @@ DEF_OP(Div) {
+       Divisor = TMP2;
+     }
+ 
++    if (Fault && Op->FaultSize == IR::OpSize::i8Bit) {
++      sdiv(EmitSize, TMP3, Lower, Divisor);
++      Finish(EmitSize, ARMEmitter::ExtendedType::SXTB, Lower, Divisor);
++      return;
++    }
++
++    CheckMinByMinusOne(EmitSize);
+     sdiv(EmitSize, Quotient, Lower, Divisor);
+     msub(EmitSize, Remainder, Quotient, Divisor, Lower);
+     return;
+@@ -1059,8 +1084,8 @@ DEF_OP(Div) {
+     uxth(EmitSize, TMP1, Lower);
+     bfi(EmitSize, TMP1, Upper, 16, 16);
+     sxth(EmitSize, TMP2, Divisor);
+-    sdiv(EmitSize, Quotient, TMP1, TMP2);
+-    msub(EmitSize, Remainder, Quotient, TMP2, TMP1);
++    sdiv(EmitSize, TMP3, TMP1, TMP2);
++    Finish(EmitSize, ARMEmitter::ExtendedType::SXTH, TMP1, TMP2);
+     break;
+   }
+   case IR::OpSize::i32Bit: {
+@@ -1068,8 +1093,8 @@ DEF_OP(Div) {
+     mov(EmitSize, TMP1, Lower);
+     bfi(EmitSize, TMP1, Upper, 32, 32);
+     sxtw(TMP2, Divisor.W());
+-    sdiv(EmitSize, Quotient, TMP1, TMP2);
+-    msub(EmitSize, Remainder, Quotient, TMP2, TMP1);
++    sdiv(EmitSize, TMP3, TMP1, TMP2);
++    Finish(EmitSize, ARMEmitter::ExtendedType::SXTW, TMP1, TMP2);
+     break;
+   }
+   case IR::OpSize::i64Bit: {
+@@ -1083,9 +1108,6 @@ DEF_OP(Div) {
+ 
+     // If the sign bit matches then the result is zero
+     (void)cbz(EmitSize, TMP1, &Only64Bit);
+-    // The x86 instruction raises #DE when the divisor is zero which we don't do.
+-    // TODO: #DE
+-    (void)cbz(EmitSize, Divisor, &Only64Bit);
+ 
+     // Long divide
+     // EmitDivllu() is the unsigned case, so we need to "cast" to unsigned first,
+@@ -1112,6 +1134,26 @@ DEF_OP(Div) {
+       cmp(EmitSize, Divisor, 0);
+       cneg(EmitSize, AbsDivisor, Divisor, ARMEmitter::Condition::CC_LT);
+ 
++      if (Fault) {
++        // The largest quotient is 2^63 - 1, or 2^63 if it is negative. So with AbsDivisor taken off the dividend if the
++        // quotient is negative, it overflows if (dividend >> 63) >= AbsDivisor.
++        const auto Bias = [&] {
++          eor(EmitSize, TMP1, Upper, Divisor);
++          and_(EmitSize, TMP1, AbsDivisor, TMP1, ARMEmitter::ShiftType::ASR, 63);
++        };
++        cmp(EmitSize, AbsUpper, AbsDivisor);
++        b_OrRestart(ARMEmitter::Condition::CC_HS, &Fault->RestoreFlags);
++        Bias();
++        subs(EmitSize, AbsLower, AbsLower, TMP1);
++        sbc(EmitSize, AbsUpper, AbsUpper, ARMEmitter::Reg::zr);
++        extr(EmitSize, TMP1, AbsUpper, AbsLower, 63);
++        cmp(EmitSize, TMP1, AbsDivisor);
++        b_OrRestart(ARMEmitter::Condition::CC_HS, &Fault->RestoreFlags);
++        Bias();
++        adds(EmitSize, AbsLower, AbsLower, TMP1);
++        adc(EmitSize, AbsUpper, AbsUpper, ARMEmitter::Reg::zr);
++      }
++
+       // Now do the unsigned divide.
+       EmitDivllu(Quotient, Remainder, AbsUpper, AbsLower, AbsDivisor);
+ 
+@@ -1133,6 +1175,7 @@ DEF_OP(Div) {
+     (void)Bind(&Only64Bit);
+     // 64-Bit only
+     {
++      CheckMinByMinusOne(EmitSize);
+       sdiv(EmitSize, Quotient, Lower, Divisor);
+       msub(EmitSize, Remainder, Quotient, Divisor, Lower);
+     }
+@@ -1153,10 +1196,32 @@ DEF_OP(UDiv) {
+   const auto Lower = GetReg(Op->Lower);
+   const auto Divisor = GetReg(Op->Divisor);
+ 
++  // The destinations can be the guest's registers, so only write them once nothing can fault any more.
++  DivideFaultStub* Fault {};
++  if (Op->FaultSize != IR::OpSize::iInvalid) {
++    Fault = &DivideFaultStubs.emplace_back(DivideFaultStub {.RIPOffset = Op->FaultRIPOffset});
++    cbz_OrRestart(OpSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit, Divisor, &Fault->Label);
++  }
++
++  // Takes the quotient from TMP3.
++  const auto Finish = [&](ARMEmitter::Size EmitSize, uint32_t Bits, ARMEmitter::Register Dividend, ARMEmitter::Register Div) {
++    if (Fault) {
++      lsr(EmitSize, TMP4, TMP3, Bits);
++      cbnz_OrRestart(EmitSize, TMP4, &Fault->Label);
++    }
++    msub(EmitSize, Remainder, TMP3, Div, Dividend);
++    mov(EmitSize, Quotient, TMP3);
++  };
++
+   // Each source is OpSize in size
+   // So you can have up to a 128bit divide from x86-64=
+   if (Op->Upper.IsInvalid()) {
+     const auto EmitSize = ConvertSize(IROp);
++    if (Fault && Op->FaultSize == IR::OpSize::i8Bit) {
++      udiv(EmitSize, TMP3, Lower, Divisor);
++      Finish(EmitSize, 8, Lower, Divisor);
++      return;
++    }
+     udiv(EmitSize, Quotient, Lower, Divisor);
+     msub(EmitSize, Remainder, Quotient, Divisor, Lower);
+     return;
+@@ -1169,8 +1234,8 @@ DEF_OP(UDiv) {
+   case IR::OpSize::i16Bit: {
+     uxth(EmitSize, TMP1, Lower);
+     bfi(EmitSize, TMP1, Upper, 16, 16);
+-    udiv(EmitSize, Quotient, TMP1, Divisor);
+-    msub(EmitSize, Remainder, Quotient, Divisor, TMP1);
++    udiv(EmitSize, TMP3, TMP1, Divisor);
++    Finish(EmitSize, 16, TMP1, Divisor);
+     break;
+   }
+   case IR::OpSize::i32Bit: {
+@@ -1181,8 +1246,8 @@ DEF_OP(UDiv) {
+     // TODO: 32-bit operation should be guaranteed not to leave garbage in the upper bits.
+     mov(EmitSize, TMP1, Lower);
+     bfi(EmitSize, TMP1, Upper, 32, 32);
+-    udiv(EmitSize, Quotient, TMP1, TMP2);
+-    msub(EmitSize, Remainder, Quotient, TMP2, TMP1);
++    udiv(EmitSize, TMP3, TMP1, TMP2);
++    Finish(EmitSize, 32, TMP1, TMP2);
+     break;
+   }
+   case IR::OpSize::i64Bit: {
+@@ -1192,15 +1257,17 @@ DEF_OP(UDiv) {
+     // Check the upper bits for zero
+     // If the upper bits are zero then we can do a 64-bit divide
+     (void)cbz(EmitSize, Upper, &Only64Bit);
+-    // The x86 instruction raises #DE when the divisor is zero which we don't do.
+-    // TODO: #DE
+-    (void)cbz(EmitSize, Divisor, &Only64Bit);
+ 
+     // Long divide
+     {
+       mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
+       str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
+ 
++      if (Fault) {
++        cmp(EmitSize, Upper, Divisor);
++        b_OrRestart(ARMEmitter::Condition::CC_HS, &Fault->RestoreFlags);
++      }
++
+       EmitDivllu(Quotient, Remainder, Upper, Lower, Divisor);
+ 
+       ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 2a59aad..07d68ea 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1467,6 +1467,30 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+   return AllocatedInfo;
+ }
+ 
++void Arm64JITCore::EmitDivideFaults(FEXCore::Core::DebugData* DebugData) {
++  if (DivideFaultStubs.empty()) {
++    return;
++  }
++
++  const auto LastOpcode = DebugData->GuestOpcodes.back();
++  for (auto& Stub : DivideFaultStubs) {
++    DebugData->GuestOpcodes.push_back({static_cast<decltype(LastOpcode.GuestEntryOffset)>(Stub.RIPOffset), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++    if (Stub.RestoreFlags.FirstInst.Location) {
++      BindOrRestart(&Stub.RestoreFlags);
++      ldr(TMP1.W(), STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
++      msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++    }
++    BindOrRestart(&Stub.Label);
++    ResetStack();
++    const uint64_t RIP = Entry + Stub.RIPOffset;
++    InsertGuestRIPMove(TMP2, CTX->Config.Is64BitMode ? RIP : RIP & 0xFFFF'FFFFULL);
++    str(TMP2, STATE_PTR(CpuStateFrame, State.rip));
++    EmitFault({.ErrorRegister = 0, .Signal = Core::FAULT_SIGFPE, .TrapNumber = X86State::X86_TRAPNO_DE, .si_code = 1 /* FPE_INTDIV */}, TMP2);
++  }
++  // As before for what follows.
++  DebugData->GuestOpcodes.push_back({LastOpcode.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++}
++
+ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
+                                                    FEXCore::Core::DebugData* DebugData, bool CheckTF) {
+   FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
+@@ -1508,6 +1532,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+   CodeData.EntryPoints.clear();
++  DivideFaultStubs.clear();
+ 
+   // Fairly excessive buffer range to make sure we don't overflow
+   // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.
+@@ -1716,6 +1741,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   BindOrRestart(&l_ExitLink);
+   PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER));
+ 
++  EmitDivideFaults(DebugData);
++
+   // CodeSize not including the header or tail data.
+   const uint64_t CodeOnlySize = GetCursorAddress<uint8_t*>() - CodeBegin;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index d96848d..8088449 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -152,6 +152,15 @@ private:
+ 
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+ 
++  struct DivideFaultStub {
++    ARMEmitter::ForwardLabel Label;
++    // NZCV is in the context.
++    ARMEmitter::ForwardLabel RestoreFlags;
++    int64_t RIPOffset;
++  };
++  fextl::vector<DivideFaultStub> DivideFaultStubs;
++  void EmitDivideFaults(FEXCore::Core::DebugData* DebugData);
++
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+ 
+   [[nodiscard]]
+@@ -577,6 +586,7 @@ private:
+   FEXCore::Core::DebugData* DebugData {};
+ 
+   void ResetStack();
++  void EmitFault(const IR::BreakDefinition& Reason, ARMEmitter::Register FaultAddress);
+   /**
+    * @name Relocations
+    * @{ */
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index 7fc6b76..04b1c33 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -61,13 +61,17 @@ DEF_OP(Break) {
+ 
+   // First we must reset the stack
+   ResetStack();
++  EmitFault(Op->Reason, GetZeroableReg(Op->FaultAddress));
++}
++
++void Arm64JITCore::EmitFault(const IR::BreakDefinition& Reason, ARMEmitter::Register FaultAddress) {
+ 
+   Core::CpuStateFrame::SynchronousFaultDataStruct State = {
+     .FaultToTopAndGeneratedException = 1,
+-    .Signal = Op->Reason.Signal,
+-    .TrapNo = Op->Reason.TrapNumber,
+-    .si_code = Op->Reason.si_code,
+-    .err_code = Op->Reason.ErrorRegister,
++    .Signal = Reason.Signal,
++    .TrapNo = Reason.TrapNumber,
++    .si_code = Reason.si_code,
++    .err_code = Reason.ErrorRegister,
+     .FaultAddress = 0, // Comes from SSA argument.
+   };
+ 
+@@ -76,17 +80,15 @@ DEF_OP(Break) {
+ 
+   LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(Constant));
+ 
+-  auto FaultGPR = GetZeroableReg(Op->FaultAddress);
+-
+   // Can't use stp, offset is too large.
+   str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
+-  str(FaultGPR.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData) + 8);
++  str(FaultAddress.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData) + 8);
+ 
+   if (CTX->HostFeatures.ProcessFeatures.SupportsFaultFreeSynchronousFaults) {
+     ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SynchronousFault));
+     br(TMP1);
+   } else {
+-    switch (Op->Reason.Signal) {
++    switch (Reason.Signal) {
+     case Core::FAULT_SIGILL:
+       ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGILL));
+       br(TMP1);
+@@ -95,6 +97,7 @@ DEF_OP(Break) {
+       ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGTRAP));
+       br(TMP1);
+       break;
++    case Core::FAULT_SIGFPE:
+     case Core::FAULT_SIGSEGV:
+       ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGSEGV));
+       br(TMP1);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 8049121..770f796 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -3007,11 +3007,15 @@ void OpDispatchBuilder::AASOp(OpcodeArgs) {
+ }
+ 
+ void OpDispatchBuilder::AAMOp(OpcodeArgs) {
++  const bool Faults = (Op->Src[0].Literal() & 0xFF) == 0;
++  if (Faults) {
++    FlushForFault();
++  }
+   auto AL = LoadGPRRegister(X86State::REG_RAX, OpSize::i8Bit);
+   auto Imm8 = Constant(Op->Src[0].Literal() & 0xFF);
+   Ref Quotient = _AllocateGPR(true);
+   Ref Remainder = _AllocateGPR(true);
+-  _UDiv(OpSize::i64Bit, AL, Invalid(), Imm8, Quotient, Remainder);
++  _UDiv(OpSize::i64Bit, AL, Invalid(), Imm8, Faults ? OpSize::i64Bit : OpSize::iInvalid, Op->PC - Entry, Quotient, Remainder);
+   auto Res = _AddShift(OpSize::i64Bit, Remainder, Quotient, ShiftType::LSL, 8);
+   StoreGPRRegister(X86State::REG_RAX, Res, OpSize::i16Bit);
+ 
+@@ -3829,6 +3833,10 @@ void OpDispatchBuilder::NEGOp(OpcodeArgs) {
+ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
+   const auto GPRSize = GetGPROpSize();
+   auto Size = OpSizeFromSrc(Op);
++  const auto FaultSize = Size;
++  const int64_t FaultRIPOffset = Op->PC - Entry;
++
++  FlushForFault();
+ 
+   // This loads the divisor. 32-bit/64-bit paths mask inside the JIT, 8/16 do not.
+   Ref Divisor = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = Size >= OpSize::i32Bit});
+@@ -3845,7 +3853,7 @@ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
+   if (Size == OpSize::i8Bit) {
+     Ref Src1 = LoadGPRRegister(X86State::REG_RAX, OpSize::i16Bit);
+ 
+-    _UDiv(OpSize::i16Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
++    _UDiv(OpSize::i16Bit, Src1, Invalid(), Divisor, FaultSize, FaultRIPOffset, Quotient, Remainder);
+ 
+     // AX[15:0] = concat<URem[7:0]:UDiv[7:0]>
+     auto ResultAX = _Bfi(GPRSize, 8, 8, Quotient, Remainder);
+@@ -3854,7 +3862,7 @@ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
+     Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
+     Ref Src2 = LoadGPRRegister(X86State::REG_RDX);
+ 
+-    _UDiv(Size, Src1, Src2, Divisor, Quotient, Remainder);
++    _UDiv(Size, Src1, Src2, Divisor, FaultSize, FaultRIPOffset, Quotient, Remainder);
+ 
+     if (Size == OpSize::i32Bit) {
+       Quotient = _Bfe(OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Quotient);
+@@ -3872,11 +3880,16 @@ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
+ }
+ 
+ void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
++  const int64_t FaultRIPOffset = Op->PC - Entry;
++
++  FlushForFault();
++
+   // This loads the divisor
+   Ref Divisor = LoadSourceGPR(Op, Op->Dest, Op->Flags);
+ 
+   const auto GPRSize = GetGPROpSize();
+   auto Size = OpSizeFromSrc(Op);
++  const auto FaultSize = Size;
+ 
+   if (Size == OpSize::i64Bit && !Is64BitMode) {
+     LogMan::Msg::EFmt("Doesn't exist in 32bit mode");
+@@ -3892,7 +3905,7 @@ void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
+     Src1 = _Sbfe(OpSize::i64Bit, 16, 0, Src1);
+     Divisor = _Sbfe(OpSize::i64Bit, 8, 0, Divisor);
+ 
+-    _Div(OpSize::i64Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
++    _Div(OpSize::i64Bit, Src1, Invalid(), Divisor, FaultSize, FaultRIPOffset, Quotient, Remainder);
+ 
+     // AX[15:0] = concat<URem[7:0]:UDiv[7:0]>
+     auto ResultAX = _Bfi(GPRSize, 8, 8, Quotient, Remainder);
+@@ -3901,7 +3914,7 @@ void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
+     Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
+     Ref Src2 = LoadGPRRegister(X86State::REG_RDX);
+ 
+-    _Div(Size, Src1, Src2, Divisor, Quotient, Remainder);
++    _Div(Size, Src1, Src2, Divisor, FaultSize, FaultRIPOffset, Quotient, Remainder);
+ 
+     if (Size == OpSize::i32Bit) {
+       Quotient = _Bfe(OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Quotient);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 1d11683..1486df5 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -162,6 +162,8 @@ public:
+     // MMX state is more work to initialize.
+     MMXState = MMXState_X87;
+ 
++    BlockHasX87 = false;
++
+     // New block needs to reset segment telemetry.
+     SegmentsNeedReadCheck = ~0U;
+ 
+@@ -1364,6 +1366,14 @@ public:
+     RegCache.Partial &= ~Mask;
+   }
+ 
++  // Before an instruction that may leave the block: the context has to hold all state from before it.
++  void FlushForFault() {
++    FlushRegisterCache();
++    if (BlockHasX87 && MMXState == MMXState_X87) {
++      _SyncStackToSlow();
++    }
++  }
++
+   IR::OpSize GetGPROpSize() const {
+     return Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit;
+   }
+@@ -1371,6 +1381,7 @@ public:
+ protected:
+   void RecordX87Use() override {
+     CurrentHeader->HasX87 = true;
++    BlockHasX87 = true;
+   }
+ 
+   void SaveNZCV(IROps Op = OP_DUMMY) override {
+@@ -2637,6 +2648,8 @@ private:
+ 
+   void CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks);
+   bool BlockSetRIP {false};
++  // x87 operations were emitted in the current block.
++  bool BlockHasX87 {false};
+ 
+   bool Multiblock {};
+   bool Is64BitMode {};
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index 34574d2..c90124c 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -1621,20 +1621,24 @@
+         ]
+       },
+ 
+-      "GPR:$Quotient, GPR:$Remainder = Div OpSize:#Size, GPR:$Lower, GPR:$Upper, GPR:$Divisor": {
++      "GPR:$Quotient, GPR:$Remainder = Div OpSize:#Size, GPR:$Lower, GPR:$Upper, GPR:$Divisor, OpSize:$FaultSize, i64:$FaultRIPOffset": {
+         "Desc": ["Integer long signed division returning lower bits",
+                  "The Lower and Upper registers will be concated together to generate a dividend twice the size",
+                  "Then the divisor divides the temporary dividend and returns the results in the original sized register",
+-                 "If Upper is invalid, this is a non-long division."
++                 "If Upper is invalid, this is a non-long division.",
++                 "Raises #DE at <entrypoint> + FaultRIPOffset if Divisor is zero or the quotient doesn't fit in FaultSize",
++                 "FaultSize iInvalid: never raises"
+                 ],
+         "DestSize": "Size",
+         "HasSideEffects": true
+       },
+-      "GPR:$Quotient, GPR:$Remainder = UDiv OpSize:#Size, GPR:$Lower, GPR:$Upper, GPR:$Divisor": {
++      "GPR:$Quotient, GPR:$Remainder = UDiv OpSize:#Size, GPR:$Lower, GPR:$Upper, GPR:$Divisor, OpSize:$FaultSize, i64:$FaultRIPOffset": {
+         "Desc": ["Integer long unsigned division returning lower bits",
+                  "The Lower and Upper registers will be concated together to generate a dividend twice the size",
+                  "Then the divisor divides the temporary dividend and returns the results in the original sized register",
+-                 "If Upper is invalid, this is a non-long division."
++                 "If Upper is invalid, this is a non-long division.",
++                 "Raises #DE at <entrypoint> + FaultRIPOffset if Divisor is zero or the quotient doesn't fit in FaultSize",
++                 "FaultSize iInvalid: never raises"
+                 ],
+         "DestSize": "Size",
+         "HasSideEffects": true
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 7a55f22..9b7d449 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -331,6 +331,8 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
+   case OP_CONDSUBNZCV:
+   case OP_CONDADDNZCV:
+   case OP_RMIFNZCV:
++  case OP_DIV:
++  case OP_UDIV:
+   case OP_INVALIDATEFLAGS: return FlagInfo::Pack({.Special = true});
+   default: return FlagInfo::Pack({});
+   }
+@@ -378,6 +380,12 @@ FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* IROp) {
+     return FlagInfo::Pack({.Read = FlagsForCondClassType(Op->Cond)});
+   }
+ 
++  // An exception handler sees the flags from before the division.
++  case OP_DIV:
++    return FlagInfo::Pack({.Read = IROp->C<IR::IROp_Div>()->FaultSize != OpSize::iInvalid ? FLAG_ALL : 0});
++  case OP_UDIV:
++    return FlagInfo::Pack({.Read = IROp->C<IR::IROp_UDiv>()->FaultSize != OpSize::iInvalid ? FLAG_ALL : 0});
++
+   case OP_CONDSUBNZCV:
+   case OP_CONDADDNZCV: {
+     auto Op = IROp->C<IR::IROp_CondAddNZCV>();
+diff --git a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+index 0f0a9c8..f93e51f 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -512,7 +512,8 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header*
+     if (!Op->Upper.IsInvalid() && PhysicalRegister(Op->Upper) == PhysicalRegister(LastNode)) {
+       if (IROp->Op == OP_DIV ? IsSignext(LastOp, Op->Lower, IROp->Size) : IsZero(LastOp)) {
+         Op->Upper.SetInvalid();
+-        return PhysicalRegister(LastNode) == PhysicalRegister(Op->OutRemainder);
++        // An exception handler sees the upper half, so it has to be in its register then.
++        return Op->FaultSize == OpSize::iInvalid && PhysicalRegister(LastNode) == PhysicalRegister(Op->OutRemainder);
+       }
+     }
+   } else if (IROp->Op == OP_XGETBV && PhysicalRegister(IROp->Args[0]) == PhysicalRegister(LastNode) && LastOp->Op == OP_CONSTANT) {
+diff --git a/FEXCore/include/FEXCore/Core/SignalDelegator.h b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+index 4386f0c..7063b18 100644
+--- a/FEXCore/include/FEXCore/Core/SignalDelegator.h
++++ b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+@@ -14,10 +14,12 @@ namespace Core {
+     FAULT_SIGSEGV = SIGSEGV,
+     FAULT_SIGTRAP = SIGTRAP,
+     FAULT_SIGILL = SIGILL,
++    FAULT_SIGFPE = SIGFPE,
+ #else
+     FAULT_SIGSEGV = 11,
+     FAULT_SIGTRAP = 5,
+     FAULT_SIGILL = 4,
++    FAULT_SIGFPE = 8,
+ #endif
+   };
+ } // namespace Core
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index b4c7b24..d925d08 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -684,6 +684,11 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+     return;
+   }
+ 
++  if (Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException &&
++      Thread->CurrentFrame->SynchronousFaultData.Signal == FEXCore::Core::FAULT_SIGFPE) {
++    Signal = SIGFPE;
++  }
++
+   // Check for masked signals
+   if (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1)) && IsAsyncSignal(&SigInfo, Signal)) {
+     // This signal is masked, must defer until the guest updates the signal mask.
+diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
+index da8d57b..8cc8435 100644
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -17,6 +17,7 @@ static inline EXCEPTION_RECORD ReconstructExceptionRecordFromSynchronousFault(FE
+   // Need to translate exception record in synchronous fault handler.
+   switch (Fault.Signal) {
+   case FEXCore::Core::FAULT_SIGILL: Record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; break;
++  case FEXCore::Core::FAULT_SIGFPE: Record.ExceptionCode = EXCEPTION_INT_DIVIDE_BY_ZERO; break;
+   case FEXCore::Core::FAULT_SIGTRAP:
+     switch (Fault.TrapNo) {
+     case FEXCore::X86State::X86_TRAPNO_DB: Record.ExceptionCode = EXCEPTION_SINGLE_STEP; break;
+@@ -47,6 +48,8 @@ static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame
+ 
+   switch (Fault.Signal) {
+   case FEXCore::Core::FAULT_SIGILL: Dst.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; return Dst;
++  // Also for overflow, as Wine does on x86.
++  case FEXCore::Core::FAULT_SIGFPE: Dst.ExceptionCode = EXCEPTION_INT_DIVIDE_BY_ZERO; return Dst;
+   case FEXCore::Core::FAULT_SIGTRAP:
+     switch (Fault.TrapNo) {
+     case FEXCore::X86State::X86_TRAPNO_DB: Dst.ExceptionCode = EXCEPTION_SINGLE_STEP; return Dst;

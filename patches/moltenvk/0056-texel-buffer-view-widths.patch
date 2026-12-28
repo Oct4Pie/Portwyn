@@ -1,0 +1,56 @@
+Keep texel buffer views within the widths Metal accepts.
+
+Metal aborts on a texture buffer without texels and on one wider than 2^28.
+Treat an empty view as a null descriptor, cut off the end of a view that is
+too wide, and limit a range to its buffer. KosmicKrisp 0258 does the same.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0055.
+Upstream main (5189f8de86ec365860f63bf1da736815cfaea5cd, 2026-10-13) is the same as
+the pin here. A change that refused such views was withdrawn by its author:
+https://github.com/KhronosGroup/MoltenVK/pull/2928
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.mm b/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.mm
+index 61be7d8..c36a65b 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.mm
+@@ -262,7 +262,7 @@ static VkDeviceSize getTextureBufferOffsetMask(const VkPhysicalDeviceTexelBuffer
+ }
+ 
+ id<MTLTexture> MVKBufferView::getMTLTexture() {
+-	if (!_mtlTexture && _mtlPixelFormat) {
++	if (!_mtlTexture && _mtlPixelFormat && _textureSize.width) {
+ 
+ 		// Lock and check again in case another thread has created the texture.
+ 		lock_guard<mutex> lock(_lock);
+@@ -301,6 +301,9 @@ id<MTLTexture> MVKBufferView::getMTLTexture() {
+ 
+ #pragma mark Construction
+ 
++// The most texels every supported Mac accepts in a texture buffer.
++static constexpr size_t kMVKMaxTextureBufferWidth = 1u << 28;
++
+ MVKBufferView::MVKBufferView(MVKDevice* device, const VkBufferViewCreateInfo* pCreateInfo) : MVKVulkanAPIDeviceObject(device) {
+ 	MVKPixelFormats* pixFmts = getPixelFormats();
+     _buffer = (MVKBuffer*)pCreateInfo->buffer;
+@@ -337,10 +340,17 @@ MVKBufferView::MVKBufferView(MVKDevice* device, const VkBufferViewCreateInfo* pC
+ 		}
+ 	}
+ 
+-    // Layout texture as a 1D array of texel blocks (which are texels for non-compressed textures) that covers the bytes
+-    VkDeviceSize byteCount = pCreateInfo->range;
+-    if (byteCount == VK_WHOLE_SIZE) { byteCount = _buffer->getByteCount() - pCreateInfo->offset; }    // Remaining bytes in buffer
+-    size_t blockCount = byteCount / bytesPerBlock;
++    // Layout texture as a 1D array of texel blocks (which are texels for non-compressed textures) that covers the bytes.
++    // Metal aborts on an empty texture buffer, and on one wider than it supports. An empty view gets no texture
++    // and reads as a null descriptor. The end of a view that is too wide is cut off.
++    VkDeviceSize bufferSize = _buffer->getByteCount();
++    VkDeviceSize byteCount = min(pCreateInfo->range, bufferSize - min(pCreateInfo->offset, bufferSize));    // Includes VK_WHOLE_SIZE
++    size_t blockCount = bytesPerBlock ? byteCount / bytesPerBlock : 0;
++    size_t maxBlockCount = (kMVKMaxTextureBufferWidth - _textureOffset) / max(fmtBlockSize.width, 1u);
++    if (blockCount > maxBlockCount) {
++        blockCount = maxBlockCount;
++        byteCount = blockCount * bytesPerBlock;
++    }
+ 
+ 	_textureSize.width = uint32_t(blockCount * fmtBlockSize.width);
+     _textureSize.height = 1;

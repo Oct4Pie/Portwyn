@@ -1,0 +1,94 @@
+From: Portwyn contributors
+Subject: [LOCAL] handle X11 and Wayland popups in captured windows
+
+Override-redirect surfaces (menus, tooltips, lists) get their own capture
+scene so Home can show them as child windows of their parent's Mac window.
+Wayland popups share their parent's image. In Pop Out, offer the
+client the visible part of the parent as its placement area. Keep
+the normal area for submenus and popups too large to fit.
+
+Base: labwc 6ab9d3fe464b, after labwc-capture-identity.patch.
+Upstream: labwc #2968 captures a toplevel. #2016 and #3547 choose the
+usable output for a popup. Neither knows about the separate Mac window.
+wlroots !3446 implements the client's placement rules, which we keep.
+https://github.com/labwc/labwc/pull/2968
+https://github.com/labwc/labwc/pull/3547
+https://gitlab.freedesktop.org/wlroots/wlroots/-/merge_requests/3446
+
+--- a/src/xdg-popup.c
++++ b/src/xdg-popup.c
+@@ -17,3 +17,5 @@
+ #include "view.h"
+-
++
++bool portwyn_capture_is_popped_out(struct view *view);
++
+ struct xdg_popup {
+@@ -73,2 +75,20 @@
+-	wlr_xdg_popup_unconstrain_from_box(popup->wlr_popup, &output_toplevel_box);
++	/* Direct popups share the Mac parent's capture. Their XDG geometry
++	 * excludes client shadows, but the capture includes those pixels. */
++	if (toplevel_surface && popup->wlr_popup->parent == view->surface
++			&& portwyn_capture_is_popped_out(view)) {
++		const int shadow = 8;
++		struct wlr_box visible;
++		if (wlr_box_intersection(&visible, &output_toplevel_box,
++				&toplevel_surface->geometry)
++				&& popup_box->width <= visible.width - 2 * shadow
++				&& popup_box->height <= visible.height - 2 * shadow) {
++			output_toplevel_box = (struct wlr_box) {
++				.x = visible.x + shadow,
++				.y = visible.y + shadow,
++				.width = visible.width - 2 * shadow,
++				.height = visible.height - 2 * shadow,
++			};
++		}
++	}
++	wlr_xdg_popup_unconstrain_from_box(popup->wlr_popup, &output_toplevel_box);
+ }
+
+--- a/src/xwayland-unmanaged.c
++++ b/src/xwayland-unmanaged.c
+@@ -10,6 +10,10 @@
+ #include "labwc.h"
+ #include "xwayland.h"
+ 
++void portwyn_capture_popup_map(struct wlr_xwayland_surface *xsurface);
++void portwyn_capture_popup_moved(struct wlr_xwayland_surface *xsurface);
++void portwyn_capture_popup_unmap(struct wlr_xwayland_surface *xsurface);
++
+ static void
+ handle_grab_focus(struct wl_listener *listener, void *data)
+ {
+@@ -35,6 +39,7 @@
+ 	if (unmanaged->node) {
+ 		wlr_scene_node_set_position(unmanaged->node, ev->x, ev->y);
+ 		cursor_update_focus();
++		portwyn_capture_popup_moved(xsurface);
+ 	}
+ }
+ 
+@@ -47,6 +52,7 @@
+ 	if (unmanaged->node) {
+ 		wlr_scene_node_set_position(unmanaged->node, xsurface->x, xsurface->y);
+ 		cursor_update_focus();
++		portwyn_capture_popup_moved(xsurface);
+ 	}
+ }
+ 
+@@ -75,6 +81,7 @@
+ 
+ 	wlr_scene_node_set_position(unmanaged->node, xsurface->x, xsurface->y);
+ 	cursor_update_focus();
++	portwyn_capture_popup_map(xsurface);
+ }
+ 
+ static void
+@@ -127,6 +134,7 @@
+ 	struct seat *seat = &server.seat;
+ 	assert(unmanaged->node);
+ 
++	portwyn_capture_popup_unmap(xsurface);
+ 	wl_list_remove(&unmanaged->link);
+ 	wl_list_remove(&unmanaged->set_geometry.link);
+ 

@@ -1,0 +1,435 @@
+#!/usr/bin/python3
+"""Searchable guest app catalogue using installed desktop entries."""
+
+from __future__ import annotations
+
+from math import pi
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+from dataclasses import dataclass
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+
+from portwyn_shell import attach_panel, monitor_geometry, run_panel
+
+TILE_SIZE = 128
+TILE_GAP = 8
+ICON_SIZE = 72
+PANEL_PADDING = 20
+# The gallery covers the desktop below the bar; its content keeps this
+# distance from the bar.
+CONTENT_TOP = 40
+
+INTERNAL_LAUNCHERS = {
+    "debian-uxterm.desktop", "debian-xterm.desktop", "firefox-esr.desktop", "chromium.desktop",
+    "foot.desktop", "foot-server.desktop", "footclient.desktop",
+    "pcmanfm.desktop", "pcmanfm-qt.desktop", "pcmanfm-desktop-pref.desktop",
+    "pcmanfm-qt-desktop-pref.desktop", "thunar.desktop", "thunar-settings.desktop",
+    "thunar-bulk-rename.desktop", "picom.desktop", "plank.desktop",
+    "tint2.desktop", "tint2conf.desktop",
+}
+CATEGORIES = ("All", "Games", "Internet", "Work", "Utilities", "Other")
+CATEGORY_KEYS = (
+    ("Games", {"Game"}),
+    ("Internet", {"Network", "WebBrowser", "Email"}),
+    ("Work", {"Office", "Graphics", "AudioVideo", "Development", "Education"}),
+    ("Utilities", {"Utility", "System", "Settings"}),
+)
+
+
+@dataclass(frozen=True)
+class HeroicApp:
+    title_id: str
+    name: str
+    art: Path | None
+    command: tuple[str, ...]
+
+    def get_id(self):
+        return self.title_id
+
+    def get_display_name(self):
+        return self.name
+
+    def get_description(self):
+        return "Heroic"
+
+    def get_categories(self):
+        return "Game;"
+
+    def get_icon(self):
+        return Gio.FileIcon.new(Gio.File.new_for_path(str(self.art))) if self.art else None
+
+    def should_show(self):
+        return True
+
+    def launch(self, _files, _context):
+        subprocess.Popen(self.command, stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def heroic_apps(home, keys, adapters=None):
+    result = []
+    for adapter in keys["adapters"]() if adapters is None else adapters:
+        if "installed_games" not in adapter or "launch_command" not in adapter:
+            continue
+        games = adapter["installed_games"](home, lambda store, app: keys["make"](store, app) is not None)
+        for game in games:
+            if game["installed"]:
+                name = "".join(c for c in game["title"] if c.isprintable()).strip()[:120]
+                title_id = keys["make"](game["store"], game["app"])
+                command = tuple(adapter["launch_command"](game["store"], game["app"]))
+                result.append(HeroicApp(title_id, name or game["app"], game["art"], command))
+    return result
+
+
+def app_category(app: Gio.AppInfo) -> str:
+    # DesktopAppInfo returns an unparsed, optional Categories string.
+    values = set((getattr(app, "get_categories", lambda: "")() or "").split(";"))
+    return next((label for label, keys in CATEGORY_KEYS if values & keys), "Other")
+
+
+def superseded_folder(app, visible_ids) -> bool:
+    # Refresh installs the Thunar shortcuts but may leave system entries
+    # for the previous desktop profile in place. Keep user launchers.
+    identifier = app.get_id() or ""
+    profile, _, suffix = identifier.rpartition("-")
+    if not profile or profile == "portwyn" or suffix not in ("files.desktop", "downloads.desktop"):
+        return False
+    if "portwyn-" + suffix not in visible_ids:
+        return False
+    if getattr(app, "get_filename", lambda: None)() != "/usr/share/applications/" + identifier:
+        return False
+    command = f"/usr/bin/pcmanfm-qt --profile={profile}"
+    if suffix == "downloads.desktop":
+        command += f" {Path('/home') / profile / 'Downloads'}"
+    return app.get_commandline() == command
+
+
+def visible_apps(apps) -> list:
+    found = []
+    seen = set()
+    for app in apps:
+        identifier = app.get_id()
+        if not app.should_show() or identifier in INTERNAL_LAUNCHERS:
+            continue
+        if identifier and identifier in seen:
+            continue
+        if identifier:
+            seen.add(identifier)
+        found.append(app)
+    current = (app for app in found if not superseded_folder(app, seen))
+    return sorted(current, key=lambda app: (natural_key(app.get_display_name()), app.get_id() or ""))
+
+
+def natural_key(name: str) -> list:
+    """"Game 2" before "Game 10"."""
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part)
+            for part in re.split(r"(\d+)", name.casefold()) if part]
+
+
+def matching_apps(apps, query: str, category: str) -> list:
+    words = query.casefold().split()
+    matches = []
+    for app in apps:
+        if category != "All" and app_category(app) != category:
+            continue
+        keywords = getattr(app, "get_keywords", lambda: [])() or []
+        text = " ".join((app.get_display_name(), app.get_description() or "",
+                         app.get_id() or "", *keywords)).casefold()
+        if all(word in text for word in words):
+            matches.append(app)
+    # Return opens the first tile: name matches before keyword matches.
+    return sorted(matches, key=lambda app: name_rank(app.get_display_name(), words))
+
+
+def name_rank(name: str, words: list) -> int:
+    name = name.casefold()
+    name_words = name.split()
+    if words and name.startswith(words[0]):
+        return 0
+    if all(any(part.startswith(word) for part in name_words) for word in words):
+        return 1
+    if all(word in name for word in words):
+        return 2
+    return 3
+
+
+def available_categories(apps) -> tuple[str, ...]:
+    populated = {app_category(app) for app in apps}
+    return tuple(category for category in CATEGORIES if category in populated or category == "All")
+
+
+def catalog_size(width: int, height: int) -> tuple[int, int]:
+    """Content width and height for a full-screen gallery on this output."""
+    return min(1040, width * 86 // 100), max(TILE_SIZE, height - CONTENT_TOP - 64)
+
+
+def app_image(app):
+    icon = app.get_icon()
+    if isinstance(icon, Gio.FileIcon) and (path := icon.get_file().get_path()):
+        # A file icon is store artwork. Clip the pixels as CSS border-radius
+        # only rounds Gtk.Image's background.
+        art = Gtk.DrawingArea(halign=Gtk.Align.CENTER)
+        art.set_size_request(ICON_SIZE, ICON_SIZE)
+        pixbuf = None
+        loaded_scale = None
+
+        def draw(widget, cr):
+            nonlocal pixbuf, loaded_scale
+            scale = widget.get_scale_factor()
+            if scale != loaded_scale:
+                try:
+                    pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, ICON_SIZE * scale, ICON_SIZE * scale, True)
+                except GLib.Error:
+                    pixbuf = Gtk.IconTheme.get_default().load_icon(
+                        "application-x-executable-symbolic", ICON_SIZE * scale, Gtk.IconLookupFlags.FORCE_SIZE)
+                loaded_scale = scale
+            width = pixbuf.get_width()
+            height = pixbuf.get_height()
+            radius = min(12 * scale, width / 2, height / 2)
+            cr.translate((ICON_SIZE - width / scale) / 2, (ICON_SIZE - height / scale) / 2)
+            cr.scale(1 / scale, 1 / scale)
+            cr.new_sub_path()
+            cr.arc(width - radius, radius, radius, -pi / 2, 0)
+            cr.arc(width - radius, height - radius, radius, 0, pi / 2)
+            cr.arc(radius, height - radius, radius, pi / 2, pi)
+            cr.arc(radius, radius, radius, pi, 3 * pi / 2)
+            cr.close_path()
+            cr.clip()
+            Gdk.cairo_set_source_pixbuf(cr, pixbuf, 0, 0)
+            cr.paint()
+            return False
+
+        art.connect("draw", draw)
+        return art
+    if icon is None or Gtk.IconTheme.get_default().lookup_by_gicon(icon, ICON_SIZE, 0) is None:
+        game = "Game" in (app.get_categories() or "").split(";")
+        icon = Gio.ThemedIcon.new("applications-games" if game else "application-x-executable")
+    image = Gtk.Image.new_from_gicon(icon, Gtk.IconSize.DIALOG)
+    image.get_style_context().add_class("gallery-art")
+    image.set_pixel_size(ICON_SIZE)
+    image.set_size_request(ICON_SIZE, ICON_SIZE)
+    return image
+
+
+class AppCatalog(Gtk.Window):
+    def __init__(self) -> None:
+        super().__init__(title="Apps")
+        self.connect("key-press-event", self.on_key)
+        self.keys = runpy.run_path(str(Path(__file__).resolve().with_name("portwyn-title-key")))
+        # Keep the metadata adapter cache alive across the gallery's timer.
+        self.heroic_adapters = tuple(self.keys["adapters"]())
+        self.heroic = heroic_apps(Path.home(), self.keys, self.heroic_adapters)
+        self.apps = visible_apps([*Gio.AppInfo.get_all(), *self.heroic])
+
+        Gtk.Settings.get_default().set_property("gtk-icon-theme-name", "Papirus")
+        bounds = monitor_geometry()
+        width, height = catalog_size(bounds.width, bounds.height)
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        frame.get_style_context().add_class("portwyn-panel")
+        frame.get_style_context().add_class("launcher")
+        frame.set_size_request(width, -1)
+        attach_panel(self, frame, centered=True, top=CONTENT_TOP)
+        self.get_style_context().add_class("launcher")
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, border_width=PANEL_PADDING)
+        frame.pack_start(outer, True, True, 0)
+        self.set_focus_visible(False)
+
+        self.search = Gtk.SearchEntry(placeholder_text="Search")
+        self.search.get_style_context().add_class("search")
+        self.search.set_halign(Gtk.Align.CENTER)
+        self.search.set_size_request(min(400, width - 2 * PANEL_PADDING), -1)
+        self.search.get_accessible().set_name("Search apps")
+        self.search.connect("changed", self.refresh)
+        self.search.connect("activate", self.activate_first)
+        self.search.connect("key-press-event", self.search_key)
+        outer.pack_start(self.search, False, False, 0)
+
+        self.filters = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, no_show_all=True)
+        self.filters.set_halign(Gtk.Align.CENTER)
+        self.categories = ()
+        self.category_name = "All"
+        outer.pack_start(self.filters, False, False, 0)
+
+        self.results = Gtk.Stack()
+        outer.pack_start(self.results, True, True, 0)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_propagate_natural_height(True)
+        # Search and categories take about 110 px of the height budget.
+        scroll.set_max_content_height(max(TILE_SIZE, height - 2 * PANEL_PADDING - 110))
+        scroll.set_overlay_scrolling(True)
+        scroll.set_min_content_height(TILE_SIZE)
+        self.results.add_named(scroll, "apps")
+        self.rows = Gtk.FlowBox()
+        self.rows.set_homogeneous(True)
+        self.rows.set_halign(Gtk.Align.CENTER)
+        self.rows.set_valign(Gtk.Align.START)
+        self.rows.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.rows.set_activate_on_single_click(True)
+        columns = max(1, (width - 2 * PANEL_PADDING - 2 + TILE_GAP) // (TILE_SIZE + TILE_GAP))
+        # Natural height is measured at the minimum line length; a minimum
+        # of one tile per line would size the panel for a single column.
+        self.columns = columns
+        self.fit_columns(columns)
+        self.rows.set_row_spacing(TILE_GAP)
+        self.rows.set_column_spacing(TILE_GAP)
+        self.rows.connect("child-activated", self.launch)
+        scroll.add(self.rows)
+        empty = Gtk.Label(label="No apps found")
+        empty.get_style_context().add_class("empty")
+        self.results.add_named(empty, "empty")
+        self.results.show_all()
+        self.update_categories()
+        self.refresh()
+        self.app_monitor = Gio.AppInfoMonitor.get()
+        self.monitor_handler = self.app_monitor.connect("changed", self.apps_changed)
+        self.heroic_timer = GLib.timeout_add_seconds(2, self.refresh_heroic)
+        self.connect("destroy", self.on_destroy)
+        self.connect("map-event", self.focus_search)
+
+    def focus_search(self, *_args: object) -> bool:
+        self.search.grab_focus()
+        return False
+
+    def apps_changed(self, *_args: object) -> None:
+        self.apps = visible_apps([*Gio.AppInfo.get_all(), *self.heroic])
+        self.update_categories()
+        self.refresh()
+
+    def refresh_heroic(self) -> bool:
+        heroic = heroic_apps(Path.home(), self.keys, self.heroic_adapters)
+        if heroic != self.heroic:
+            self.heroic = heroic
+            self.apps_changed()
+        return True
+
+    def on_destroy(self, *_args: object) -> None:
+        GLib.source_remove(self.heroic_timer)
+        self.app_monitor.disconnect(self.monitor_handler)
+
+    def update_categories(self) -> None:
+        categories = available_categories(self.apps)
+        if categories == self.categories:
+            return
+        self.categories = categories
+        if self.category_name not in categories:
+            self.category_name = "All"
+        for child in self.filters.get_children():
+            self.filters.remove(child)
+        self.filters.set_visible(len(categories) > 1)
+        if len(categories) == 1:
+            return
+        group = None
+        for label in categories:
+            pill = Gtk.RadioButton.new_with_label_from_widget(group, label)
+            pill.set_mode(False)
+            pill.get_style_context().add_class("pill")
+            if label == self.category_name:
+                pill.set_active(True)
+            self.filters.pack_start(pill, False, False, 0)
+            pill.show()
+            group = group or pill
+        for pill, label in zip(self.filters.get_children(), categories):
+            pill.connect("toggled", self.category_toggled, label)
+
+    def category_toggled(self, button: Gtk.RadioButton, label: str) -> None:
+        if button.get_active():
+            self.category_name = label
+            self.refresh()
+
+    def fit_columns(self, count: int) -> None:
+        # A short result list stays centred rather than starting a wide row.
+        columns = max(1, min(self.columns, count))
+        self.rows.set_min_children_per_line(columns)
+        self.rows.set_max_children_per_line(columns)
+        self.rows.set_size_request(columns * (TILE_SIZE + TILE_GAP) - TILE_GAP, -1)
+
+    def refresh(self, *_args: object) -> None:
+        focused = self.get_focus()
+        focused_tile = focused if isinstance(focused, Gtk.FlowBoxChild) else None
+        for child in self.rows.get_children():
+            self.rows.remove(child)
+        matches = matching_apps(self.apps, self.search.get_text(), self.category_name)
+        self.fit_columns(len(matches))
+        next_focus = None
+        for app in matches:
+            tile = Gtk.FlowBoxChild()
+            # Bind activation to the tile the player actually sees.
+            tile.app = app
+            tile.set_size_request(TILE_SIZE, -1)
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            content.set_valign(Gtk.Align.START)
+            content.pack_start(app_image(app), False, False, 0)
+            name = Gtk.Label(label=app.get_display_name(), justify=Gtk.Justification.CENTER)
+            name.set_line_wrap(True)
+            name.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            name.set_lines(2)
+            name.set_width_chars(1)
+            name.set_max_width_chars(13)
+            name.set_ellipsize(Pango.EllipsizeMode.END)
+            content.pack_start(name, False, False, 0)
+            tile.add(content)
+            tile.set_tooltip_text(app.get_display_name())
+            self.rows.add(tile)
+            if focused_tile is not None and app.get_id() == focused_tile.app.get_id():
+                next_focus = tile
+        self.rows.show_all()
+        self.results.set_visible_child_name("apps" if matches else "empty")
+        if focused_tile is not None:
+            (next_focus or self.search).grab_focus()
+
+    def activate_first(self, *_args: object) -> None:
+        tile = self.rows.get_child_at_index(0)
+        if tile is not None:
+            self.launch(self.rows, tile)
+
+    def launch(self, _grid: Gtk.FlowBox, tile: Gtk.FlowBoxChild) -> None:
+        app = tile.app
+        try:
+            app.launch([], None)
+        except (GLib.Error, OSError) as error:
+            dialog = Gtk.MessageDialog(
+                transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.CLOSE, text=f"Couldn’t open {app.get_display_name()}",
+            )
+            print(f"Portwyn Apps launch failed: {error}", file=sys.stderr)
+            dialog.format_secondary_text("Try again. If it keeps happening, choose Help → Report a Problem… in Portwyn.")
+            dialog.get_style_context().add_class("portwyn-dialog")
+            dialog.run()
+            dialog.destroy()
+            return
+        self.destroy()
+
+    def search_key(self, _entry: Gtk.Entry, event: Gdk.EventKey) -> bool:
+        if event.keyval == Gdk.KEY_Down:
+            tile = self.rows.get_child_at_index(0)
+            if tile is not None:
+                tile.grab_focus()
+            return True
+        return False
+
+    def on_key(self, _window: Gtk.Window, event: Gdk.EventKey) -> bool:
+        if event.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        if event.keyval == Gdk.KEY_f and event.state & Gdk.ModifierType.CONTROL_MASK:
+            self.search.grab_focus()
+            return True
+        return False
+
+
+def main() -> int:
+    return run_panel("org.portwyn.Apps", AppCatalog)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

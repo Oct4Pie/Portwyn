@@ -1,0 +1,672 @@
+Subject: kk: get the residency of images that shaders write
+
+Metal's residency for writable sparse textures is right only where tiles are
+square. It now comes from a second texture without write usage that maps the
+same pages. The image itself gives the color, read without residency.
+
+A shader that asks for residency also hangs the GPU when it reads a writable
+texture that is all mip tail. Such images now use the lower levels of a larger
+texture, whose upper levels have no memory.
+
+Only shaders that use the residency change. The second texture exists only for
+images with sparse residency and storage usage.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0344.
+Upstream: main has no sparse images. No request found.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_texture.h b/src/kosmickrisp/bridge/mtl_texture.h
+--- a/src/kosmickrisp/bridge/mtl_texture.h
++++ b/src/kosmickrisp/bridge/mtl_texture.h
+@@ -22,6 +22,9 @@ uint64_t mtl_texture_get_gpu_resource_id(mtl_texture *texture);
+  * when this base texture is in a residency set; the heap it was placed in or
+  * the buffer it was made from do not count. */
+ mtl_texture *mtl_texture_get_base(mtl_texture *texture);
++/* The whole texture from base_level on */
++mtl_texture *mtl_new_texture_levels_view(mtl_texture *texture,
++                                         uint32_t base_level);
+ 
+ uint32_t mtl_texture_first_mipmap_in_tail(mtl_texture *texture);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_texture.m b/src/kosmickrisp/bridge/mtl_texture.m
+--- a/src/kosmickrisp/bridge/mtl_texture.m
++++ b/src/kosmickrisp/bridge/mtl_texture.m
+@@ -110,6 +110,20 @@ mtl_new_texture_view_with_no_swizzle(mtl_texture *texture, const struct kk_view_
+    }
+ }
+ 
++mtl_texture *
++mtl_new_texture_levels_view(mtl_texture *texture, uint32_t base_level)
++{
++   @autoreleasepool {
++      id<MTLTexture> tex = (id<MTLTexture>)texture;
++      const bool cube = tex.textureType == MTLTextureTypeCube ||
++                        tex.textureType == MTLTextureTypeCubeArray;
++      return [tex newTextureViewWithPixelFormat:tex.pixelFormat
++                                    textureType:tex.textureType
++                                         levels:NSMakeRange(base_level, tex.mipmapLevelCount - base_level)
++                                         slices:NSMakeRange(0, tex.arrayLength * (cube ? 6 : 1))];
++   }
++}
++
+ mtl_texture *
+ mtl_new_texture_view_with_format(mtl_texture *texture, enum mtl_pixel_format format)
+ {
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_texture.c b/src/kosmickrisp/bridge/stubs/mtl_texture.c
+--- a/src/kosmickrisp/bridge/stubs/mtl_texture.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_texture.c
+@@ -40,6 +40,12 @@ mtl_new_texture_view_with_no_swizzle(mtl_texture *texture,
+    return NULL;
+ }
+ 
++mtl_texture *
++mtl_new_texture_levels_view(mtl_texture *texture, uint32_t base_level)
++{
++   return NULL;
++}
++
+ mtl_texture *
+ mtl_new_texture_view_with_format(mtl_texture *texture,
+                                  enum mtl_pixel_format format)
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -104,7 +104,8 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
+                view->planes[plane].sampled_gpu_resource_id;
+             desc[plane].residency_gpu_resource_id =
+                view->planes[plane].residency_sampled_gpu_resource_id;
+-            desc[plane].residency_base_level = view->vk.base_mip_level;
++            desc[plane].residency_base_level =
++               view->planes[plane].residency_base_level;
+          }
+ 
+          float min_lod = MAX2(view->vk.min_lod - view->vk.base_mip_level, 0.0);
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+--- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+@@ -31,9 +31,10 @@ struct kk_sampled_image_descriptor {
+ 
+    /* Views with baseMipLevel > 0 of sparse residency images: Metal reports
+     * the residency of such a view's level (or LOD) as that of the image's
+-    * level (LOD), without the base (the data is right). Sparse operations
+-    * take their residency from residency_gpu_resource_id, a view of the
+-    * same levels and all levels below them, at level (LOD) + base
++    * level (LOD), without the base (the data is right). For images that
++    * shaders write it is wrong in any view (struct kk_image_sparse). Sparse
++    * operations take their residency from residency_gpu_resource_id, a view
++    * of the same levels and all levels below them, at level (LOD) + base
+     * (residency_base_level), sampling with sampler_residency_index, the
+     * sampler without LOD clamps (sampler_index if its clamps can't matter;
+     * the shader applies them), gathers as bilinear samples of level base
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -72,6 +72,21 @@ struct kk_image_sparse {
+    /* The heap each page of the opaque layout maps, retained: memory may be
+     * freed while pages still map it. */
+    mtl_heap **page_heaps;
++
++   /* Images that shaders write: a second texture without that usage, which
++    * maps the same pages and is only asked for residency, else NULL. Metal
++    * (macOS 27, Apple M5) gives wrong residency for writable textures unless
++    * the tile is square. Shaders that ask for any residency also hang the GPU
++    * when they read a writable texture that is all mip tail: such images use
++    * the levels from base_level on of a larger texture. */
++   mtl_texture *residency;
++   uint32_t base_level;
++   /* In levels of the Metal textures, whose tails may start at different ones:
++    * from shared_level on, levels and tail of `residency` are one unit. */
++   uint32_t tail_level;
++   uint32_t residency_tail_level;
++   uint32_t residency_tail_pages;
++   uint32_t shared_level;
+ };
+ 
+ struct kk_image {
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -228,14 +228,20 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+ 
+       /* Metal reports the residency of a view with baseMipLevel > 0 for the
+        * image's levels from 0: sparse operations query a view that also has
+-       * the levels below (struct kk_sampled_image_descriptor). */
++       * the levels below (struct kk_sampled_image_descriptor), for images that
++       * shaders write one of the residency texture (struct kk_image_sparse). */
++      mtl_texture *residency_handle = image->sparse.residency;
+       const bool residency_view =
+          (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
+-         view_layout.base_level > 0;
++         (view_layout.base_level > 0 || residency_handle);
++      if (!residency_handle)
++         residency_handle = mtl_handle;
+       struct kk_view_layout residency_layout = view_layout;
+       residency_layout.base_level = 0;
+-      residency_layout.num_levels =
+-         view_layout.base_level + view_layout.num_levels;
++      const uint32_t residency_base =
++         image->sparse.base_level + view_layout.base_level;
++      residency_layout.num_levels = residency_base + view_layout.num_levels;
++      view->planes[view_plane].residency_base_level = residency_base;
+ 
+       if (view->vk.usage &
+           (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
+@@ -253,7 +259,7 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+                view->planes[view_plane].mtl_handle_sampled);
+          if (residency_view) {
+             view->planes[view_plane].mtl_handle_residency_sampled =
+-               mtl_new_texture_view_with(mtl_handle, &residency_layout);
++               mtl_new_texture_view_with(residency_handle, &residency_layout);
+             view->planes[view_plane].residency_sampled_gpu_resource_id =
+                mtl_texture_get_gpu_resource_id(
+                   view->planes[view_plane].mtl_handle_residency_sampled);
+@@ -283,7 +289,7 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+                view->planes[view_plane].mtl_handle_storage);
+          if (residency_view) {
+             view->planes[view_plane].mtl_handle_residency_storage =
+-               mtl_new_texture_view_with(mtl_handle, &residency_layout);
++               mtl_new_texture_view_with(residency_handle, &residency_layout);
+             view->planes[view_plane].residency_storage_gpu_resource_id =
+                mtl_texture_get_gpu_resource_id(
+                   view->planes[view_plane].mtl_handle_residency_storage);
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.h b/src/kosmickrisp/vulkan/kk_image_view.h
+--- a/src/kosmickrisp/vulkan/kk_image_view.h
++++ b/src/kosmickrisp/vulkan/kk_image_view.h
+@@ -54,6 +54,7 @@ struct kk_image_view {
+       mtl_texture *mtl_handle_residency_sampled;
+       mtl_texture *mtl_handle_residency_storage;
+       uint64_t residency_sampled_gpu_resource_id;
++      uint32_t residency_base_level;
+       uint64_t residency_storage_gpu_resource_id;
+ 
+       uint64_t sampled_gpu_resource_id;
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -425,32 +425,43 @@ and_sparse_residency(nir_builder *b, nir_instr *instr, nir_def *def,
+    nir_def_rewrite_uses_after(def, nir_vector_insert_imm(b, def, code, code_comp));
+ }
+ 
+-/* Replaces the residency code (last component, read as old_code right after
+- * def) of a sparse load's def with new_code, at the cursor: all other uses of
+- * def come after it (code emitted in between is in its own control flow). */
++/* Ends the else branch, which holds the sparse load of `def`. Its users get
++ * then_value, or the load, with `else_code` as its residency code if set. */
+ static void
+-replace_sparse_residency(nir_builder *b, nir_def *def, nir_def *old_code,
+-                         nir_def *new_code)
++finish_sparse_branches(nir_builder *b, nir_def *def, nir_def *then_value,
++                       nir_def *else_code)
+ {
+-   nir_def *val =
+-      nir_vector_insert_imm(b, def, new_code, def->num_components - 1);
++   nir_def *else_value =
++      else_code
++         ? nir_vector_insert_imm(b, def, else_code, def->num_components - 1)
++         : nir_mov(b, def);
++   nir_pop_if(b, NULL);
++   nir_def *value = nir_if_phi(b, then_value, else_value);
+    nir_foreach_use_including_if_safe(use, def) {
+       if (nir_src_is_if(use) ||
+-          (nir_src_use_instr(use) != nir_def_instr(val) &&
+-           nir_src_use_instr(use) != nir_def_instr(old_code)))
+-         nir_src_rewrite(use, val);
++          nir_src_use_instr(use) != nir_def_instr(else_value))
++         nir_src_rewrite(use, value);
+    }
+ }
+ 
++/* The result of a sparse load from a color without residency and a code */
++static nir_def *
++sparse_result(nir_builder *b, nir_def *color, nir_def *code)
++{
++   const unsigned n = color->num_components;
++   return nir_vector_insert_imm(b, nir_pad_vector(b, color, n + 1), code, n);
++}
++
+ static nir_def *
+ sparse_residency_code(nir_builder *b, nir_def *def)
+ {
+    return nir_channel(b, def, def->num_components - 1);
+ }
+ 
+-/* Residency of a sparse imageLoad through a storage view with
+- * baseMipLevel > 0 (struct kk_storage_image_descriptor): the same load from
+- * the residency view, at the level plus the base. */
++/* Residency of a sparse imageLoad through a storage view with a residency view
++ * (struct kk_storage_image_descriptor): the same load from the residency view,
++ * at the level plus the base. The view itself gives the color, by a load that
++ * doesn't ask for residency. */
+ static void
+ lower_storage_view_residency(nir_builder *b, nir_intrinsic_instr *intr,
+                              nir_deref_instr *deref, nir_alu_type type,
+@@ -461,12 +472,16 @@ lower_storage_view_residency(nir_builder *b, nir_intrinsic_instr *intr,
+    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+    const bool array = nir_intrinsic_image_array(intr);
+ 
+-   b->cursor = nir_after_instr(&intr->instr);
++   b->cursor = nir_before_instr(&intr->instr);
+    nir_def *id = load_resource_deref_desc(b, 2, 32, deref, offs, ctx);
+-   nir_def *code = sparse_residency_code(b, &intr->def);
+-   nir_push_if(
++   nir_if *nif = nir_push_if(
+       b, nir_ine_imm(
+             b, nir_ior(b, nir_channel(b, id, 0), nir_channel(b, id, 1)), 0));
++   nir_def *color = nir_bindless_image_load(
++      b, intr->def.num_components - 1, intr->def.bit_size, intr->src[0].ssa,
++      intr->src[1].ssa, intr->src[2].ssa, intr->src[3].ssa, .image_dim = dim,
++      .image_array = array, .dest_type = type,
++      .access = nir_intrinsic_access(intr));
+    nir_def *residency = nir_load_texture_handle_kk(
+       b, 1, 64, load_resource_addr(b, 1, 64, deref, offs, ctx),
+       .dest_type = type, .image_dim = dim, .image_array = array,
+@@ -483,10 +498,11 @@ lower_storage_view_residency(nir_builder *b, nir_intrinsic_instr *intr,
+       intr->src[1].ssa, intr->src[2].ssa,
+       nir_iadd(b, lod, nir_u2uN(b, base, lod->bit_size)), .image_dim = dim,
+       .image_array = array, .dest_type = type, .access = ACCESS_NON_WRITEABLE);
+-   nir_def *view_code = sparse_residency_code(b, read);
+-   nir_pop_if(b, NULL);
+-   replace_sparse_residency(b, &intr->def, code,
+-                            nir_if_phi(b, view_code, code));
++   nir_def *value = sparse_result(b, color, sparse_residency_code(b, read));
++   nir_push_else(b, nif);
++   nir_instr_move(b->cursor, &intr->instr);
++   b->cursor = nir_after_instr(&intr->instr);
++   finish_sparse_branches(b, &intr->def, value, NULL);
+ }
+ 
+ static bool
+@@ -722,12 +738,13 @@ gather_residency(nir_builder *b, nir_tex_instr *tex, nir_def *texture,
+                         NULL);
+ }
+ 
+-/* Residency of sparse samples and fetches through views with
+- * baseMipLevel > 0 (struct kk_sampled_image_descriptor): Metal measures it
+- * for the image's level or LOD without the base (gradient and implicit LODs
+- * are computed from the image's size, so only their clamps miss the base).
+- * The same operation on the residency view, which starts at level 0, at
+- * level/LOD + base gives it:
++/* Residency of sparse samples and fetches through views with a residency view
++ * (struct kk_sampled_image_descriptor): Metal measures it for the image's
++ * level or LOD without the base (gradient and implicit LODs are computed from
++ * the image's size, so only their clamps miss the base), and wrongly for
++ * images that shaders write. The view gives the color, by an operation that
++ * doesn't ask for residency. The same operation on the residency view, which
++ * starts at level 0, at level/LOD + base gives the residency:
+  *  - fetches: level + base;
+  *  - explicit LODs: max(LOD, the sampler's minLod and MinLod), then its
+  *    maxLod (Metal's order; the residency sampler has no clamps), + base;
+@@ -775,15 +792,18 @@ lower_sampled_view_residency(nir_builder *b, nir_tex_instr *tex,
+       }
+    }
+ 
+-   b->cursor = nir_after_instr(&tex->instr);
+    const unsigned offs =
+       plane_offset_B +
+       offsetof(struct kk_sampled_image_descriptor, residency_gpu_resource_id);
+    nir_def *id = load_resource_deref_desc(b, 2, 32, texture, offs, ctx);
+-   nir_def *code = sparse_residency_code(b, &tex->def);
+    nir_if *nif = nir_push_if(
+       b, nir_ine_imm(
+             b, nir_ior(b, nir_channel(b, id, 0), nir_channel(b, id, 1)), 0));
++   nir_tex_instr *plain =
++      nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
++   plain->is_sparse = false;
++   plain->def.num_components--;
++   nir_builder_instr_insert(b, &plain->instr);
+    nir_def *addr = load_resource_addr(b, 1, 64, texture, offs, ctx);
+    nir_def *residency =
+       tex->is_shadow
+@@ -892,15 +912,15 @@ lower_sampled_view_residency(nir_builder *b, nir_tex_instr *tex,
+          }
+       }
+    }
+-   nir_def *other_code = code;
+-   if (tex->op == nir_texop_tg4) {
+-      nir_push_else(b, nif);
+-      other_code = gather_residency(b, tex, view, sampler, nir_imm_float(b, 0),
+-                                    plane_offset_B, ctx);
+-   }
+-   nir_pop_if(b, nif);
+-   replace_sparse_residency(b, &tex->def, code,
+-                            nir_if_phi(b, view_code, other_code));
++   nir_def *value = sparse_result(b, &plain->def, view_code);
++   nir_push_else(b, nif);
++   nir_instr_move(b->cursor, &tex->instr);
++   b->cursor = nir_after_instr(&tex->instr);
++   nir_def *code = NULL;
++   if (tex->op == nir_texop_tg4)
++      code = gather_residency(b, tex, view, sampler, nir_imm_float(b, 0),
++                              plane_offset_B, ctx);
++   finish_sparse_branches(b, &tex->def, value, code);
+ }
+ 
+ /* Texel fetch `tex` (at Metal texel x) from an R32G32B32 texel buffer when
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -130,6 +130,46 @@ kk_sparse_image_supported(const struct kk_physical_device *pdev,
+    return true;
+ }
+ 
++/* The residency texture of an image that shaders write, and `layout` enlarged
++ * by base_level levels: the fewest that leave a level above the tail. */
++static VkResult
++kk_image_sparse_init_residency(struct kk_device *dev, struct kk_image *image,
++                               struct kk_image_layout *layout)
++{
++   struct kk_image_sparse *sparse = &image->sparse;
++   const uint32_t max_size = kk_image_max_dimension(kk_device_physical(dev),
++                                                    VK_IMAGE_TYPE_2D);
++   struct kk_image_layout read_layout = *layout;
++   read_layout.usage &= MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW;
++   read_layout.usage |= MTL_TEXTURE_USAGE_SHADER_READ;
++
++   while (true) {
++      sparse->residency =
++         mtl_new_placement_sparse_texture(dev->mtl_handle, &read_layout);
++      if (sparse->residency == NULL)
++         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      sparse->residency_tail_level =
++         MIN2(mtl_texture_get_first_mipmap_in_tail(sparse->residency),
++              read_layout.levels);
++      if (sparse->residency_tail_level > 0 ||
++          MAX2(read_layout.width_px, read_layout.height_px) > max_size / 2)
++         break;
++      mtl_release(sparse->residency);
++      sparse->base_level++;
++      read_layout.width_px *= 2;
++      read_layout.height_px *= 2;
++      read_layout.levels++;
++   }
++   if (sparse->residency_tail_level < read_layout.levels)
++      sparse->residency_tail_pages =
++         DIV_ROUND_UP(mtl_texture_get_tail_size_in_bytes(sparse->residency),
++                      KK_SPARSE_PAGE_SIZE_B);
++   layout->width_px = read_layout.width_px;
++   layout->height_px = read_layout.height_px;
++   layout->levels = read_layout.levels;
++   return VK_SUCCESS;
++}
++
+ VkResult
+ kk_image_sparse_init(struct kk_device *dev, struct kk_image *image)
+ {
+@@ -139,7 +179,16 @@ kk_image_sparse_init(struct kk_device *dev, struct kk_image *image)
+ 
+    assert(image->plane_count == 1);
+ 
+-   plane->mtl_handle = mtl_new_placement_sparse_texture(dev->mtl_handle, layout);
++   struct kk_image_layout mtl_layout = *layout;
++   if ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
++       (layout->usage & MTL_TEXTURE_USAGE_SHADER_WRITE)) {
++      VkResult result = kk_image_sparse_init_residency(dev, image, &mtl_layout);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   plane->mtl_handle =
++      mtl_new_placement_sparse_texture(dev->mtl_handle, &mtl_layout);
+    if (plane->mtl_handle == NULL)
+       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
+@@ -147,8 +196,12 @@ kk_image_sparse_init(struct kk_device *dev, struct kk_image *image)
+    sparse->tile = (VkExtent3D){tile.x, tile.y, tile.z};
+ 
+    const uint32_t levels = layout->levels;
++   sparse->tail_level =
++      MIN2(mtl_texture_get_first_mipmap_in_tail(plane->mtl_handle),
++           mtl_layout.levels);
++   sparse->shared_level = MIN2(sparse->tail_level, sparse->residency_tail_level);
+    sparse->mtl_tail_level =
+-      MIN2(mtl_texture_get_first_mipmap_in_tail(plane->mtl_handle), levels);
++      MAX2(sparse->tail_level, sparse->base_level) - sparse->base_level;
+    const uint64_t tail_pages =
+       sparse->mtl_tail_level < levels
+          ? DIV_ROUND_UP(mtl_texture_get_tail_size_in_bytes(plane->mtl_handle),
+@@ -185,6 +238,14 @@ kk_image_sparse_init(struct kk_device *dev, struct kk_image *image)
+    sparse->level_page[sparse->mtl_tail_level] = page;
+    sparse->layer_pages = page + tail_pages;
+ 
++   if (sparse->base_level) {
++      mtl_texture *texture = plane->mtl_handle;
++      plane->mtl_handle =
++         mtl_new_texture_levels_view(texture, sparse->base_level);
++      mtl_release(texture);
++      if (plane->mtl_handle == NULL)
++         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   }
+    return VK_SUCCESS;
+ }
+ 
+@@ -200,6 +261,8 @@ kk_image_sparse_init_pages(struct kk_device *dev, struct kk_image *image)
+    if (sparse->page_heaps == NULL)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   if (sparse->residency)
++      kk_device_add_allocation_to_residency_set(dev, sparse->residency);
+    return VK_SUCCESS;
+ }
+ 
+@@ -207,6 +270,9 @@ void
+ kk_image_sparse_finish(struct kk_device *dev, struct kk_image *image)
+ {
+    struct kk_image_sparse *sparse = &image->sparse;
++   kk_retire_object(dev, sparse->page_heaps ? sparse->residency : NULL,
++                    sparse->residency);
++   sparse->residency = NULL;
+    if (sparse->page_heaps == NULL)
+       return;
+ 
+@@ -834,7 +900,7 @@ kk_sparse_apply_unmaps(struct kk_queue *queue)
+ }
+ 
+ /* Page `page` of the opaque layout (see struct kk_image_sparse) as the start
+- * of a Metal mapping, at most `max_pages` long and within one tile row or
++ * of a mapping of the Metal texture, at most `max_pages` long and within one tile row or
+  * Metal's tail. */
+ static struct mtl_sparse_texture_mapping
+ kk_sparse_opaque_page_mapping(const struct kk_image_sparse *sparse,
+@@ -850,7 +916,7 @@ kk_sparse_opaque_page_mapping(const struct kk_image_sparse *sparse,
+       return (struct mtl_sparse_texture_mapping){
+          .origin = {tail_tile, 0, 0},
+          .size = {n, 1, 1},
+-         .level = tail_level,
++         .level = sparse->tail_level,
+          .slice = layer,
+       };
+    }
+@@ -867,7 +933,7 @@ kk_sparse_opaque_page_mapping(const struct kk_image_sparse *sparse,
+    return (struct mtl_sparse_texture_mapping){
+       .origin = {x, y, z},
+       .size = {MIN2(max_pages, tiles.width - x), 1, 1},
+-      .level = level,
++      .level = sparse->base_level + level,
+       .slice = layer,
+    };
+ }
+@@ -897,10 +963,105 @@ kk_sparse_image_writable(const struct kk_image *image)
+    return image->planes[0].layout.usage & MTL_TEXTURE_USAGE_SHADER_WRITE;
+ }
+ 
++/* Maps the levels and tail of the residency texture from shared_level on, in
++ * one layer: all to one page, as only residency is read, once the image has
++ * memory for all of them. */
++static void
++kk_sparse_map_residency_tail(struct kk_queue *queue, struct kk_image *image,
++                             uint32_t layer, mtl_heap *heap, uint64_t heap_page)
++{
++   const struct kk_image_sparse *sparse = &image->sparse;
++   const struct kk_image_layout *layout = &image->planes[0].layout;
++   const uint32_t base = sparse->base_level;
++   const uint32_t shared = MAX2(sparse->shared_level, base) - base;
++   mtl_heap **heaps = &sparse->page_heaps[layer * sparse->layer_pages];
++   for (uint64_t p = sparse->level_page[shared]; p < sparse->layer_pages; ++p) {
++      if (heaps[p] == NULL)
++         heap = NULL;
++   }
++
++   struct mtl_sparse_texture_mapping mapping = {
++      .unmap = heap == NULL,
++      .size = {1, 1, 1},
++      .slice = layer,
++      .heap_offset = heap ? heap_page : 0u,
++   };
++   for (uint32_t level = sparse->shared_level;
++        level <= sparse->residency_tail_level && level < base + layout->levels;
++        ++level) {
++      const bool tail = level == sparse->residency_tail_level;
++      if (!tail && level < base)
++         continue;
++      const uint32_t width =
++         tail ? sparse->residency_tail_pages
++              : DIV_ROUND_UP(u_minify(layout->width_px, level - base),
++                             sparse->tile.width);
++      const uint32_t height =
++         tail ? 1u
++              : DIV_ROUND_UP(u_minify(layout->height_px, level - base),
++                             sparse->tile.height);
++      mapping.level = level;
++      for (uint32_t i = 0; i < width * height; ++i) {
++         mapping.origin.x = i % width;
++         mapping.origin.y = i / width;
++         kk_sparse_update_texture(queue, sparse->residency, false, heap,
++                                  &mapping, 1u);
++      }
++   }
++}
++
++struct kk_sparse_residency_update {
++   struct kk_image *image;
++   mtl_heap *heap;
++   struct mtl_sparse_texture_mapping mapping;
++};
++
++static void
++kk_sparse_queue_residency(struct util_dynarray *updates, struct kk_image *image,
++                          mtl_heap *heap,
++                          const struct mtl_sparse_texture_mapping *mappings,
++                          uint32_t count)
++{
++   if (image->sparse.residency == NULL)
++      return;
++   for (uint32_t i = 0; i < count; ++i) {
++      const struct kk_sparse_residency_update update = {image, heap,
++                                                        mappings[i]};
++      util_dynarray_append(updates, update);
++   }
++}
++
++/* Repeats the submit's mappings of writable images for their residency
++ * textures, after all others: see kk_sparse_update_texture. */
++static void
++kk_sparse_map_residency(struct kk_queue *queue,
++                        const struct util_dynarray *updates)
++{
++   util_dynarray_foreach(updates, struct kk_sparse_residency_update, update) {
++      struct kk_image *image = update->image;
++      const struct mtl_sparse_texture_mapping *mapping = &update->mapping;
++      if (mapping->level < image->sparse.shared_level) {
++         kk_sparse_update_texture(queue, image->sparse.residency, false,
++                                  update->heap, mapping, 1u);
++         continue;
++      }
++      /* The last of the layer's updates from there on */
++      const struct kk_sparse_residency_update *next = update + 1;
++      if (next < (const struct kk_sparse_residency_update *)
++                    util_dynarray_end(updates) &&
++          next->image == image && next->mapping.slice == mapping->slice &&
++          next->mapping.level >= image->sparse.shared_level)
++         continue;
++      kk_sparse_map_residency_tail(queue, image, mapping->slice, update->heap,
++                                   mapping->heap_offset);
++   }
++}
++
+ static void
+ kk_sparse_bind_image_opaque(struct kk_queue *queue,
+                             const VkSparseImageOpaqueMemoryBindInfo *info,
+                             struct util_dynarray *mappings,
++                            struct util_dynarray *residency,
+                             struct util_dynarray *released)
+ {
+    VK_FROM_HANDLE(kk_image, image, info->image);
+@@ -929,19 +1090,25 @@ kk_sparse_bind_image_opaque(struct kk_queue *queue,
+       }
+ 
+       kk_sparse_update_texture(
+-         queue, image->planes[0].mtl_handle, kk_sparse_image_writable(image),
+-         kk_sparse_memory_heap(mem),
++         queue, mtl_texture_get_base(image->planes[0].mtl_handle),
++         kk_sparse_image_writable(image), kk_sparse_memory_heap(mem),
+          util_dynarray_begin(mappings),
+          util_dynarray_num_elements(mappings,
+                                     struct mtl_sparse_texture_mapping));
+       kk_sparse_image_hold_heap(image, first, count,
+                                 kk_sparse_memory_heap(mem), released);
++      kk_sparse_queue_residency(
++         residency, image, kk_sparse_memory_heap(mem),
++         util_dynarray_begin(mappings),
++         util_dynarray_num_elements(mappings,
++                                    struct mtl_sparse_texture_mapping));
+    }
+ }
+ 
+ static void
+ kk_sparse_bind_image(struct kk_queue *queue,
+                      const VkSparseImageMemoryBindInfo *info,
++                     struct util_dynarray *residency,
+                      struct util_dynarray *released)
+ {
+    VK_FROM_HANDLE(kk_image, image, info->image);
+@@ -966,7 +1133,7 @@ kk_sparse_bind_image(struct kk_queue *queue,
+          .size = {DIV_ROUND_UP(bind->extent.width, tile.width),
+                   DIV_ROUND_UP(bind->extent.height, tile.height),
+                   DIV_ROUND_UP(bind->extent.depth, tile.depth)},
+-         .level = bind->subresource.mipLevel,
++         .level = image->sparse.base_level + level,
+          .slice = bind->subresource.arrayLayer,
+          .heap_offset = mem ? bind->memoryOffset / KK_SPARSE_PAGE_SIZE_B : 0u,
+       };
+@@ -979,7 +1146,8 @@ kk_sparse_bind_image(struct kk_queue *queue,
+          (uint64_t)mapping.size.x * mapping.size.y * mapping.size.z;
+       if (!kk_sparse_range_valid(pages, 0, pages, mem, bind->memoryOffset))
+          continue;
+-      kk_sparse_update_texture(queue, image->planes[0].mtl_handle,
++      kk_sparse_update_texture(queue,
++                               mtl_texture_get_base(image->planes[0].mtl_handle),
+                                kk_sparse_image_writable(image),
+                                kk_sparse_memory_heap(mem), &mapping, 1u);
+ 
+@@ -996,6 +1164,8 @@ kk_sparse_bind_image(struct kk_queue *queue,
+                mapping.size.x, kk_sparse_memory_heap(mem), released);
+          }
+       }
++      kk_sparse_queue_residency(residency, image, kk_sparse_memory_heap(mem),
++                                &mapping, 1u);
+    }
+ }
+ 
+@@ -1040,15 +1210,19 @@ kk_queue_bind_sparse(struct kk_queue *queue,
+    for (uint32_t i = 0; i < submit->buffer_bind_count; ++i)
+       kk_sparse_bind_buffer_textures(queue, &submit->buffer_binds[i], true);
+ 
+-   struct util_dynarray mappings;
++   struct util_dynarray mappings, residency;
+    util_dynarray_init(&mappings, NULL);
++   util_dynarray_init(&residency, NULL);
+    for (uint32_t i = 0; i < submit->image_opaque_bind_count; ++i)
+       kk_sparse_bind_image_opaque(queue, &submit->image_opaque_binds[i],
+-                                  &mappings, &released);
++                                  &mappings, &residency, &released);
+    util_dynarray_fini(&mappings);
+ 
+    for (uint32_t i = 0; i < submit->image_bind_count; ++i)
+-      kk_sparse_bind_image(queue, &submit->image_binds[i], &released);
++      kk_sparse_bind_image(queue, &submit->image_binds[i], &residency,
++                           &released);
++   kk_sparse_map_residency(queue, &residency);
++   util_dynarray_fini(&residency);
+ 
+    if (unmapped)
+       kk_sparse_apply_unmaps(queue);

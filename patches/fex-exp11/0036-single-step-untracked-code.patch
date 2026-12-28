@@ -1,0 +1,26 @@
+Subject: Translate one instruction per untracked visit
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0035
+Upstream: no fix or report found
+
+Follows 0007 and 0022. Untracked pages have no write trap, so an instruction
+that changed the next one was missed when both were in the block.
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 7e2aec0..8485551 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1105,9 +1105,11 @@ std::optional<uintptr_t> ContextImpl::CompileVolatileBlock(FEXCore::Core::Intern
+   }
+ 
+   // Compile for this visit only: no lookup cache entry, no executable-range tracking (so no write trap).
+-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 2, false);
++  // Without a trap an instruction could change the next one unnoticed, so take them one at a time.
++  const uint64_t VisitInst = Eligible ? 2 : 1;
++  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, VisitInst, false);
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+-  auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, 2);
++  auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, VisitInst);
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+   if (CodePtr == nullptr) {
+     return 0;

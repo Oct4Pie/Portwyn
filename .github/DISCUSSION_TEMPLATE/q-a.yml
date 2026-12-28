@@ -1,0 +1,17 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Troubleshooting](https://portwyn.app/troubleshooting/) may already have the answer. For a bug, open an issue instead.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: What are you trying to do, and what have you tried?
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Mac and Portwyn version
+      placeholder: MacBook Air, M2, 16 GB, Portwyn 0.1.0-alpha.1

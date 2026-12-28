@@ -1,0 +1,77 @@
+#!/bin/sh
+# ABI-58 LGPL FFmpeg for the pinned Wine winedmo and gst-libav modules.
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+. "$project_dir/scripts/lib/ensure-pinned-container-image"
+revision=35a9fd4a68569d2ec99ae99b844110666cb5ad91
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:3a8199ffdd54c51f47e1b0d059e6fe583745214043f1f8c2e2e18377e72a3776
+source_dir="$project_dir/build/upstream/ffmpeg-4.4.9"
+build_dir="$project_dir/build/build/proton-media-4.4.9"
+output_dir="$project_dir/build/runtime/proton-media-4.4.9"
+jobs=${PORTWYN_BUILD_JOBS:-4}
+case "$jobs" in ''|*[!0-9]*|0) echo 'invalid PORTWYN_BUILD_JOBS' >&2; exit 2 ;; esac
+test "${PORTWYN_PREPARE_ONLY:-0}" != 0 || ensure_pinned_container_image "$sdk"
+if test ! -d "$source_dir/.git"; then
+    git init -q "$source_dir"
+    git -C "$source_dir" fetch --depth 1 https://github.com/FFmpeg/FFmpeg.git "$revision" || { rm -rf "$source_dir/.git"; exit 1; }
+    git -C "$source_dir" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+fi
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
+test -z "$(git -C "$source_dir" status --porcelain --untracked-files=no)"
+if test "${PORTWYN_PREPARE_ONLY:-0}" != 0; then
+    python3 "$project_dir/tools/build/check_patch_series.py" --revision "$revision" "$source_dir" \
+        "$project_dir"/patches/ffmpeg/*.patch
+    echo 'inputs ready'; exit 0
+fi
+recipe_hash=$(shasum -a 256 "$0" | awk '{print $1}')
+patches_hash=$(python3 "$project_dir/tools/lib/patch_identity.py" "$project_dir"/patches/ffmpeg/*.patch \
+    | awk '{print $1}' | shasum -a 256 | awk '{print $1}')
+if test -f "$output_dir/build.lock" && grep -Fqx "builder_sha256=$recipe_hash" "$output_dir/build.lock" &&
+    grep -Fqx "patches_sha256=$patches_hash" "$output_dir/build.lock"; then
+    (cd "$output_dir" && shasum -a 256 -c artifacts.sha256)
+    exit 0
+fi
+mkdir -p "$build_dir" "$output_dir"
+patched_source=$(mktemp -d "$build_dir/source.XXXXXX")
+trap 'rm -rf "${patched_source:?}"' EXIT
+git -C "$source_dir" archive "$revision" | tar -xf - -C "$patched_source"
+for patch in "$project_dir"/patches/ffmpeg/*.patch; do
+    GIT_CEILING_DIRECTORIES="$build_dir" git -C "$patched_source" apply "$patch"
+done
+# All built-in LGPL decoders/parsers/demuxers retain Wine's format coverage.
+# AV1 needs dav1d: FFmpeg 4.4's built-in AV1 entry only delegates to hardware.
+# The digest-pinned SDK and guest both supply Debian dav1d 1.5.1-1, LGPL-2.1+.
+# No autodetected external codecs, encoders, devices, network or programs.
+docker run --rm --platform linux/arm64 --network none --cpus "$jobs" --memory 4g \
+    -e JOBS="$jobs" -e SOURCE_DATE_EPOCH="$(git -C "$source_dir" show -s --format=%ct HEAD)" \
+    -e LC_ALL=C -e TZ=UTC -v "$patched_source:/source:ro" \
+    -v "$build_dir:/build" -v "$output_dir:/out" "$sdk" sh -ec '
+        cd /build
+        /source/configure --prefix=/out --libdir=/out/lib \
+            --enable-shared --disable-static --disable-autodetect \
+            --disable-gpl --disable-nonfree --disable-version3 \
+            --disable-programs --disable-doc --disable-network \
+            --disable-avdevice --disable-postproc \
+            --disable-encoders --disable-muxers --disable-debug \
+            --extra-cflags="-O2 -ffile-prefix-map=/source=. -ffile-prefix-map=/build=." \
+            --enable-libdav1d \
+            --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,null
+        make -j "$JOBS"
+        make install
+        ! grep -Eq "^#define CONFIG_(GPL|NONFREE|VERSION3) 1" config.h
+        readelf -h /out/lib/libavcodec.so.58 | grep "Machine:.*AArch64"
+        readelf -V /out/lib/libavcodec.so.58 | grep LIBAVCODEC_58
+        readelf -V /out/lib/libavutil.so.56 | grep LIBAVUTIL_56
+        dpkg-query -W -f="\${Package}=\${Version}\n" libdav1d7 libdav1d-dev > /out/dav1d.lock
+    ' > "$build_dir/build.log" 2>&1 || { tail -80 "$build_dir/build.log" >&2; exit 1; }
+mkdir -p "$output_dir/source"
+git -C "$source_dir" archive --format=tar --prefix=ffmpeg-4.4.9/ "$revision" | gzip -n > "$output_dir/source/ffmpeg-4.4.9.tar.gz"
+cp "$0" "$output_dir/source/build-proton-media"
+cp "$project_dir"/patches/ffmpeg/*.patch "$output_dir/source/"
+cp "$build_dir/config.h" "$build_dir/ffbuild/config.mak" "$output_dir/source/"
+cp "$source_dir/COPYING.LGPLv2.1" "$source_dir/LICENSE.md" "$output_dir/"
+{
+    printf 'version=4.4.9\nrevision=%s\nsdk=%s\nbuilder_sha256=%s\npatches_sha256=%s\nlicense=LGPL-2.1-or-later\n' "$revision" "$sdk" "$recipe_hash" "$patches_hash"
+} > "$output_dir/build.lock"
+(cd "$output_dir" && find lib source -type f -exec shasum -a 256 {} \; > artifacts.sha256)
+echo "Built Proton media in $output_dir"

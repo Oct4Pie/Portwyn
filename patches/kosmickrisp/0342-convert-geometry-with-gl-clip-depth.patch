@@ -1,0 +1,85 @@
+Subject: kk: convert geometry shaders with -1 to 1 clip depth
+
+Zink makes the clip depth range and the provoking vertex dynamic, so every
+OpenGL pipeline with a geometry shader was built as Metal text.
+
+Remap the depth in the geometry shader, which writes the position that is
+rasterized. With the last vertex provoking, use Metal text only when it can
+matter: for flat inputs, a layer or viewport from the geometry shader, or a
+fragment shader that isn't known yet. The key already holds both states and the
+shaders that are compiled together.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0341.
+Upstream: main has no shader converter path.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -2223,9 +2223,10 @@
+ }
+ 
+ static void
+-msc_lower_depth_clip_control(nir_shader *nir)
+-{
+-   if (nir->info.stage != MESA_SHADER_VERTEX)
++msc_lower_depth_clip_control(nir_shader *nir, bool emulated)
++{
++   /* Only the last stage before the rasterizer writes clip space. */
++   if (nir->info.stage != (emulated ? MESA_SHADER_GEOMETRY : MESA_SHADER_VERTEX))
+       return;
+    /* Assemble partial/conditional position writes before reading Z and W.
+     * Keep runtime UBO insertion before DXIL's resource-layout passes. */
+@@ -3123,7 +3124,7 @@
+    msc_lower_vertex_inputs(nir, msc_vertex_static_layout(info->nir, state, &vertex_static) ?
+                                 &vertex_static : NULL);
+    if (dev->vk.enabled_features.depthClipControl)
+-      msc_lower_depth_clip_control(nir);
++      msc_lower_depth_clip_control(nir, msc_tess_front);
+    msc_lower_buffer_addresses(nir);
+    if (info->stage == MESA_SHADER_COMPUTE)
+       NIR_PASS(_, nir, nir_lower_system_values);
+@@ -4291,6 +4292,20 @@
+    nir_shader_gather_info(tcs, nir_shader_get_entrypoint(tcs));
+ }
+ 
++/* Whether it matters which vertex provokes. */
++static bool
++msc_uses_provoking_vertex(nir_shader *gs, nir_shader *fs)
++{
++   if (!fs || (gs->info.outputs_written & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)))
++      return true;
++   nir_foreach_shader_in_variable(var, fs) {
++      if (var->data.interpolation == INTERP_MODE_FLAT || var->data.per_vertex ||
++          glsl_contains_integer(var->type))
++         return true;
++   }
++   return false;
++}
++
+ static bool
+ msc_compile_tess(struct kk_device *dev, uint32_t count, struct vk_shader_compile_info *infos,
+                  const struct vk_graphics_pipeline_state *state,
+@@ -4313,9 +4328,9 @@
+    *reason = "graphics pipeline state unsupported";
+    if (!state->vi || !state->rp || !state->ia || !state->mv || state->mv->view_mask ||
+        (state->rs && state->rs->polygon_mode != VK_POLYGON_MODE_FILL)) return false;
+-   /* The clip-space depth remap is only lowered in the vertex stage. */
+-   *reason = "MSC emulated stages with -1 to 1 clip depth unsupported";
+-   if (dev->vk.enabled_features.depthClipControl &&
++   /* The clip-space depth remap is not lowered in the evaluation stage. */
++   *reason = "MSC tessellation with -1 to 1 clip depth unsupported";
++   if (gs < 0 && dev->vk.enabled_features.depthClipControl &&
+        (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
+         (state->vp && state->vp->depth_clip_negative_one_to_one))) return false;
+    /* The fragment stage would read the emulated triangle's number. */
+@@ -4353,7 +4368,8 @@
+       if (tcs >= 0 && g->gs.vertices_out * MAX2(g->gs.invocations, 1) > 256) return false;
+       /* The converted mesh stage always takes flat inputs from the first vertex. */
+       *reason = "MSC geometry shader with the last vertex provoking unsupported";
+-      if (kk_provoking_vertex_may_be_last(state)) return false;
++      if (kk_provoking_vertex_may_be_last(state) &&
++          msc_uses_provoking_vertex(infos[gs].nir, fs >= 0 ? infos[fs].nir : NULL)) return false;
+       *reason = "MSC geometry primitive ID output unsupported";
+       if (g->outputs_written & VARYING_BIT_PRIMITIVE_ID) return false;
+       *reason = "MSC point size output unsupported";

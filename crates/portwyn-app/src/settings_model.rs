@@ -1,0 +1,5168 @@
+//! Native Settings state backed solely by `portwyn-core` preferences.
+
+use crate::bundle_resources::BundleResources;
+use crate::player_message::tell;
+use crate::settings_resources::{HostResources, choices};
+use anyhow::{Context, Result, bail};
+use portwyn_core::{
+    AppPreferences, AppWindowMode, ClipboardSharing, FexCachePolicy, GraphicsCatalogue,
+    GraphicsOption, GraphicsOptionValue, PreferencesError, PreferencesStore, ResizePolicy,
+    RetinaScale, resolve_graphics_preferences,
+};
+use std::path::{Path, PathBuf};
+
+const DISPLAY_PRESETS: &[(u16, u16)] = &[(1280, 720), (1920, 1080), (2560, 1440)];
+const DISPLAY_SIZES: &[(u16, u16)] = &[
+    (1280, 720),
+    (1280, 800),
+    (1440, 900),
+    (1600, 900),
+    (1680, 1050),
+    (1920, 1080),
+    (1920, 1200),
+    (2560, 1440),
+    (2560, 1600),
+    (2880, 1800),
+    (3200, 1800),
+    (3840, 2160),
+    (3840, 2400),
+    (5120, 2880),
+    (6016, 3384),
+];
+/// `None` is Automatic.
+const REFRESH_PRESETS: &[Option<u16>] = &[None, Some(30), Some(60), Some(120)];
+/// Windows pop out one at a time in either mode. A saved Drag out to Mac
+/// shows as In Portwyn window.
+const APP_WINDOW_CHOICES: [(AppWindowMode, &str); 2] = [
+    (AppWindowMode::Off, "In Portwyn window"),
+    (AppWindowMode::Always, "Always on Mac"),
+];
+pub const API_FAMILIES: [portwyn_core::GraphicsApiFamily; 7] = [
+    portwyn_core::GraphicsApiFamily::D3d8,
+    portwyn_core::GraphicsApiFamily::D3d9,
+    portwyn_core::GraphicsApiFamily::D3d10,
+    portwyn_core::GraphicsApiFamily::D3d11,
+    portwyn_core::GraphicsApiFamily::D3d12,
+    portwyn_core::GraphicsApiFamily::Vulkan,
+    portwyn_core::GraphicsApiFamily::OpenGl,
+];
+/// Linux disk sizes in GiB. The disk only grows; 32 is the size it's built at.
+pub(crate) const DISK_SIZE_PRESETS: [u32; 6] = [32, 64, 128, 256, 512, 1024];
+/// The smallest and largest Linux disk Settings accepts, in GiB. The window
+/// also caps it at the Mac drive's size (`storage_capacity::largest_disk_gib`).
+pub const DISK_SIZE_MIN_GIB: u32 = portwyn_core::MIN_DISK_GIB;
+pub const DISK_SIZE_MAX_GIB: u32 = portwyn_core::MAX_DISK_GIB;
+
+/// A catalogue option in the form the native Settings view needs to render it.
+///
+/// The option remains typed all the way through `select_graphics_option`; the
+/// strings here are labels only, never raw environment-variable values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphicsOptionSetting {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub values: Vec<String>,
+    pub selected_index: usize,
+    pub supported: bool,
+    pub restart_required: bool,
+}
+
+/// Controller-facing Settings data. It has no `AppKit`, VMM, or disk ownership.
+/// The window only edits this state and saves it through `PreferencesStore`.
+pub struct SettingsModel {
+    store: PreferencesStore,
+    catalogue: std::sync::Arc<GraphicsCatalogue>,
+    preferences: AppPreferences,
+    capabilities: Option<portwyn_core::RuntimeCapabilities>,
+    prerelease: Option<serde_json::Value>,
+    host: HostResources,
+    // Invalid resource fields are displayed verbatim. Valid placeholders used
+    // by the graphics resolver cannot be saved/launched until corrected.
+    invalid_resources: [Option<String>; 3],
+    bundled_cgl: bool,
+    /// Settings this start couldn't use, until shown.
+    reset: Option<ResetSettings>,
+}
+
+/// Saved settings that defaults replaced at this start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetSettings {
+    /// The copy of the old file.
+    pub kept: PathBuf,
+    /// The file was fine, but named a graphics choice this version lacks.
+    pub graphics_only: bool,
+}
+
+/// Builds before alpha.4 always saved Standard (1×), chosen or not. Move
+/// those settings to Automatic once; a later explicit choice is kept.
+fn adopt_automatic_scale_once(
+    store: &PreferencesStore,
+    preferences: &mut portwyn_core::AppPreferences,
+) -> Result<()> {
+    let marker = store
+        .app_preferences_path()
+        .with_file_name("interface-scale-automatic");
+    if marker.exists() {
+        return Ok(());
+    }
+    if preferences.display.retina_scale == Some(RetinaScale::Standard) {
+        preferences.display.retina_scale = None;
+        store.save_app(preferences)?;
+    }
+    std::fs::write(&marker, b"")
+        .with_context(|| format!("could not write {}", marker.display()))?;
+    Ok(())
+}
+
+impl SettingsModel {
+    #[must_use]
+    pub fn catalogue(&self) -> &GraphicsCatalogue {
+        &self.catalogue
+    }
+    /// Preview title choices through the exact Settings availability guards.
+    #[must_use]
+    pub fn with_title(mut self, title: Option<&portwyn_core::TitlePreferences>) -> Self {
+        if let Some(title) = title {
+            let mut overrides = std::collections::BTreeMap::new();
+            if let Some(id) = &title.graphics.stack
+                && let Some(stack) = self.catalogue.stacks.iter().find(|s| &s.id == id)
+            {
+                for api in &stack.requirements.api_families {
+                    if !stack.api_blockers.contains_key(api) {
+                        overrides.insert(*api, id.clone());
+                    }
+                }
+            }
+            overrides.extend(title.graphics.api_stacks.clone());
+            for (api, id) in &overrides {
+                if self.catalogue.stacks.iter().any(|s| {
+                    &s.id == id
+                        && s.launchable
+                        && s.requirements.api_families.contains(api)
+                        && !s.api_blockers.contains_key(api)
+                        && crate::vm_service::desktop_api_route_compatible(
+                            self.preferences.graphics.desktop,
+                            *api,
+                            s,
+                        )
+                }) {
+                    self.preferences
+                        .graphics
+                        .api_stacks
+                        .insert(*api, id.clone());
+                }
+            }
+        }
+        self
+    }
+    pub fn set_capabilities(&mut self, capabilities: Option<&portwyn_core::RuntimeCapabilities>) {
+        self.capabilities = capabilities.cloned();
+    }
+
+    /// Fill missing API choices using the report's supported defaults. A report
+    /// can be incomplete or describe a different runtime. It must never replace
+    /// an explicit saved choice just because that choice is unavailable now.
+    /// Launch and picker validation still report availability. No report means
+    /// no change, and a failed save restores all preferences.
+    /// # Errors
+    /// Returns preference-validation or persistence failures.
+    pub fn repair_unsupported_api_choices(&mut self) -> Result<Option<String>> {
+        if self.capabilities.is_none() {
+            return Ok(None);
+        }
+        let previous = self.preferences.clone();
+        let mut changed = Vec::new();
+        for (api, default) in FRESH_API_STACKS {
+            let choices = self.api_stack_choices(api);
+            let saved = self.preferences.graphics.stack_for_api(api);
+            if saved.is_some() || choices.is_empty() {
+                continue;
+            }
+            let recommended: Vec<_> = choices
+                .iter()
+                .filter(|s| crate::vm_service::api_route_warning(api, &s.id).is_none())
+                .collect();
+            let Some(replacement) = recommended
+                .iter()
+                .find(|s| s.id == default)
+                .or_else(|| recommended.first())
+            else {
+                continue;
+            };
+            let id = replacement.id.clone();
+            self.preferences.graphics.api_stacks.insert(api, id);
+            changed.push(api_display_name(api));
+        }
+        if changed.is_empty() {
+            return Ok(None);
+        }
+        if let Err(error) = self.save() {
+            self.preferences = previous;
+            return Err(error);
+        }
+        Ok(Some(format!(
+            "{} reset to supported defaults.",
+            changed.join(", ")
+        )))
+    }
+    /// Each picker names a complete implemented path. No API choice modifies
+    /// the separately selected desktop profile.
+    #[must_use]
+    pub fn api_stack_choices(
+        &self,
+        api: portwyn_core::GraphicsApiFamily,
+    ) -> Vec<&portwyn_core::GraphicsStack> {
+        if self.api_unavailable_reason(api).is_some() {
+            return Vec::new();
+        }
+        self.api_stack_entries(api)
+            .into_iter()
+            .filter(|stack| self.api_stack_rejection(api, stack).is_none())
+            .collect()
+    }
+
+    /// All catalogue routes for diagnostic inventories, never picker indices.
+    #[must_use]
+    pub fn api_stack_entries(
+        &self,
+        _api: portwyn_core::GraphicsApiFamily,
+    ) -> Vec<&portwyn_core::GraphicsStack> {
+        self.catalogue.stacks.iter().collect()
+    }
+
+    #[must_use]
+    pub fn api_stack_rejection(
+        &self,
+        api: portwyn_core::GraphicsApiFamily,
+        stack: &portwyn_core::GraphicsStack,
+    ) -> Option<String> {
+        if let Some(reason) = self.api_unavailable_reason(api) {
+            return Some(reason.to_owned());
+        }
+        if stack.host_target == "cgl" && !self.bundled_cgl {
+            return Some("not included in this app".into());
+        }
+        if !stack.requirements.api_families.contains(&api) {
+            return Some("doesn’t support this API".to_owned());
+        }
+        if !crate::vm_service::player_api_route(stack, api) {
+            return Some("Choose another graphics option.".into());
+        }
+        if !stack.launchable {
+            return Some(
+                stack
+                    .unavailable_reason
+                    .clone()
+                    .unwrap_or_else(|| "not available yet".to_owned()),
+            );
+        }
+        if let Some(reason) = stack.api_blockers.get(&api) {
+            return Some(reason.clone());
+        }
+        if self
+            .restricted_api_stacks()
+            .is_some_and(|stacks| stacks[api_key(api)].as_str() != Some(stack.id.as_str()))
+        {
+            return Some("not available in this version".to_owned());
+        }
+        if !self.api_choice_is_session_compatible(api, stack) {
+            return Some("needs different Desktop graphics".to_owned());
+        }
+        let Some(capabilities) = &self.capabilities else {
+            // The catalogue and shipped-resource guards above are useful
+            // before the first boot too. A report refines these provisional
+            // choices; launching still requires capabilities.
+            let saved = self.preferences.graphics.stack_for_api(api);
+            let default = FRESH_API_STACKS
+                .iter()
+                .find(|(key, _)| *key == api)
+                .map(|(_, id)| *id);
+            return (Some(stack.id.as_str()) != saved && Some(stack.id.as_str()) != default)
+                .then(|| "start Portwyn to check availability".into());
+        };
+        let reasons = self
+            .catalogue
+            .stack_capability_rejections(stack, capabilities);
+        (!reasons.is_empty()).then(|| reasons.join("; "))
+    }
+
+    #[must_use]
+    pub fn api_unavailable_reason(
+        &self,
+        api: portwyn_core::GraphicsApiFamily,
+    ) -> Option<&'static str> {
+        if self
+            .restricted_api_stacks()
+            .is_some_and(|stacks| stacks[api_key(api)].is_null())
+        {
+            return Some("Not available in this version");
+        }
+        None
+    }
+
+    fn api_choice_is_session_compatible(
+        &self,
+        api: portwyn_core::GraphicsApiFamily,
+        stack: &portwyn_core::GraphicsStack,
+    ) -> bool {
+        use portwyn_core::DesktopProfile;
+        let desktop = self.preferences.graphics.desktop;
+        // A VirGL route needs its own desktop's host GL. Neptune currently
+        // passes the live input/resize check on Zink; Venus can use either desktop.
+        if desktop != DesktopProfile::Unselected
+            && !crate::vm_service::desktop_api_route_compatible(desktop, api, stack)
+        {
+            return false;
+        }
+        let mut preferences = self.preferences.clone();
+        Self::assign_api_stack(&mut preferences, api, Some(stack.id.clone()));
+        portwyn_core::resolve_graphics_preferences(&self.catalogue, &preferences, None)
+            .ok()
+            .and_then(|selection| {
+                self.catalogue
+                    .stacks
+                    .iter()
+                    .find(|s| s.id == selection.stack)
+            })
+            .is_some_and(|launch| {
+                (preferences.graphics.desktop == portwyn_core::DesktopProfile::Unselected
+                    || crate::vm_service::validate_desktop_stack(
+                        &preferences,
+                        launch,
+                        &self.catalogue,
+                    )
+                    .is_ok())
+                    && portwyn_core::resolve_session_host_vulkan_lane(
+                        &self.catalogue,
+                        &preferences,
+                        launch,
+                    )
+                    .is_ok()
+            })
+    }
+
+    fn assign_api_stack(
+        preferences: &mut AppPreferences,
+        api: portwyn_core::GraphicsApiFamily,
+        id: Option<String>,
+    ) {
+        if let Some(id) = id {
+            preferences.graphics.api_stacks.insert(api, id);
+        } else {
+            preferences.graphics.api_stacks.remove(&api);
+        }
+    }
+
+    #[must_use]
+    pub fn selected_desktop_index(&self) -> usize {
+        match self.preferences.graphics.desktop {
+            portwyn_core::DesktopProfile::Unselected => 0,
+            portwyn_core::DesktopProfile::VirglCgl => 1,
+            portwyn_core::DesktopProfile::ZinkVenusKosmickrisp => 2,
+        }
+    }
+
+    #[must_use]
+    pub fn desktop_labels() -> [&'static str; 3] {
+        [
+            "Choose Desktop graphics",
+            "Experimental",
+            "Standard (Recommended)",
+        ]
+    }
+
+    /// The menu's second line for each desktop choice, for support.
+    #[must_use]
+    pub fn desktop_details() -> [&'static str; 3] {
+        [
+            "",
+            "OpenGL 4.1 · Apple OpenGL",
+            "Vulkan · Zink · KosmicKrisp",
+        ]
+    }
+
+    #[must_use]
+    pub fn desktop_choices(&self) -> Vec<usize> {
+        let Some(capabilities) = &self.capabilities else {
+            let saved = self.selected_desktop_index();
+            return if saved == 0 || (saved == 1 && !self.bundled_cgl) {
+                Vec::new()
+            } else {
+                vec![saved]
+            };
+        };
+        [(1, "virgl-cgl"), (2, "wined3d-zink-kosmickrisp")]
+            .into_iter()
+            .filter(|(index, id)| {
+                (*index != 1 || self.bundled_cgl)
+                    && self.choice_unavailable_reason("desktop", *index).is_none()
+                    && self
+                        .catalogue
+                        .stacks
+                        .iter()
+                        .find(|s| s.id == *id)
+                        .is_some_and(|s| {
+                            s.launchable
+                                && self
+                                    .catalogue
+                                    .stack_capability_rejections(s, capabilities)
+                                    .is_empty()
+                        })
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    #[must_use]
+    pub fn desktop_choice_labels(&self) -> Vec<&'static str> {
+        self.desktop_choices()
+            .iter()
+            .map(|index| Self::desktop_labels()[*index])
+            .collect()
+    }
+
+    #[must_use]
+    pub fn desktop_choice_details(&self) -> Vec<&'static str> {
+        self.desktop_choices()
+            .iter()
+            .map(|index| Self::desktop_details()[*index])
+            .collect()
+    }
+
+    #[must_use]
+    pub fn selected_desktop_choice_index(&self) -> Option<usize> {
+        self.desktop_choices()
+            .iter()
+            .position(|index| *index == self.selected_desktop_index())
+    }
+
+    /// # Errors
+    /// Rejects an index outside the currently supported desktop profiles.
+    pub fn select_desktop_choice(&mut self, index: usize) -> Result<()> {
+        let profile = *self
+            .desktop_choices()
+            .get(index)
+            .context("no supported desktop profile")?;
+        self.switch_desktop_profile(profile)
+    }
+
+    /// Read-only inventory from the same model used to populate Settings.
+    /// Eligibility is not a qualification result: callers must record live
+    /// acceptance separately, using capabilities from the selected runtime.
+    ///
+    /// # Errors
+    /// Returns an error if the selected stack's options cannot be resolved.
+    pub fn acceptance_inventory(&self) -> Result<serde_json::Value> {
+        use portwyn_core::GraphicsApiFamily;
+        let api_rows: Vec<_> = [
+            GraphicsApiFamily::D3d8,
+            GraphicsApiFamily::D3d9,
+            GraphicsApiFamily::D3d10,
+            GraphicsApiFamily::D3d11,
+            GraphicsApiFamily::Vulkan,
+            GraphicsApiFamily::OpenGl,
+            GraphicsApiFamily::D3d12,
+        ]
+        .into_iter()
+        .map(|api| {
+            let choices: Vec<_> = self
+                .api_stack_entries(api)
+                .into_iter()
+                .map(|stack| {
+                    serde_json::json!({"id": stack.id, "host_target": stack.host_target,
+                    "transport": stack.transport, "api_families": stack.requirements.api_families,
+                    "status": stack.status, "selectable": self.api_stack_rejection(api, stack).is_none(),
+                    "disabled_reason": self.api_stack_rejection(api, stack)})
+                })
+                .collect();
+            serde_json::json!({"api": api, "labels": self.api_stack_labels(api),
+                "details": self.api_stack_details(api),
+                "disabled_reason": self.api_unavailable_reason(api),
+                "enabled": !self.api_stack_choices(api).is_empty(), "choices": choices})
+        })
+        .collect();
+        let options: Vec<_> = self
+            .graphics_option_settings()?
+            .into_iter()
+            .map(|option| {
+                let availability: Vec<_> = (0..option.values.len()).map(|index| {
+                    let reason = self.choice_unavailable_reason(&option.id, index);
+                    serde_json::json!({"index": index, "enabled": option.supported && reason.is_none(), "disabled_reason": reason})
+                }).collect();
+                serde_json::json!({"id": option.id, "values": option.values,
+                "enabled": option.supported, "value_availability": availability,
+                "restart_required": option.restart_required})
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "preferences": self.preferences,
+            "capabilities_supplied": self.capabilities.is_some(),
+            "desktop": Self::desktop_labels(), "visible_desktop_indices": self.desktop_choices(), "api_rows": api_rows, "options": options,
+            "resolution": self.resolution_choice_labels(), "retina": Self::retina_scale_labels(),
+            "fullscreen": Self::fullscreen_labels(), "resize": Self::resize_policy_labels(),
+            "app_windows": Self::app_window_labels(),
+            "refresh_target": Self::refresh_target_labels(), "cpu_cores": self.cpu_labels(), "memory_mib": self.memory_labels(), "graphics_memory": self.graphics_memory_labels(), "resource_notice": self.resource_notice(), "disk_size": self.disk_size_choice_labels(),
+            "network_audio_input": Self::enabled_labels(), "clipboard": Self::clipboard_labels(),
+            "fex_cache": Self::fex_cache_policy_labels(), "game_logs": Self::game_log_labels(),
+            "sharing": {"access": Self::shared_folder_access_labels(), "maximum_folders": 8},
+            "no_separate_ui_picker": ["host driver lane", "objective"],
+            "qualified": false
+            ,"prerelease_policy": self.prerelease
+        }))
+    }
+
+    /// # Errors
+    /// Rejects unknown desktop choices. Zink glamor is not qualified yet.
+    pub fn select_desktop_profile(&mut self, index: usize) -> Result<()> {
+        self.preferences.graphics.desktop = match index {
+            0 => portwyn_core::DesktopProfile::Unselected,
+            1 => portwyn_core::DesktopProfile::VirglCgl,
+            2 => portwyn_core::DesktopProfile::ZinkVenusKosmickrisp,
+            _ => anyhow::bail!("unknown desktop profile"),
+        };
+        Ok(())
+    }
+
+    /// Change only routes whose `VirGL` host cannot serve the new desktop.
+    /// Independent API choices and compatibility options remain intact.
+    ///
+    /// # Errors
+    /// Rejects unknown indices or an invalid resulting graphics selection.
+    pub fn switch_desktop_profile(&mut self, index: usize) -> Result<()> {
+        use portwyn_core::{DesktopProfile, GraphicsApiFamily};
+        self.select_desktop_profile(index)?;
+        let desktop = self.preferences.graphics.desktop;
+        if desktop == DesktopProfile::Unselected {
+            return Ok(());
+        }
+        let gl = match desktop {
+            DesktopProfile::VirglCgl => "virgl-cgl",
+            DesktopProfile::ZinkVenusKosmickrisp => "wined3d-zink-kosmickrisp",
+            DesktopProfile::Unselected => unreachable!(),
+        };
+        for (api, id) in &mut self.preferences.graphics.api_stacks {
+            let stack = self
+                .catalogue
+                .stacks
+                .iter()
+                .find(|stack| stack.id == *id)
+                .with_context(|| format!("Unknown saved route {id}"))?;
+            if !crate::vm_service::desktop_api_route_compatible(desktop, *api, stack) {
+                if *api == GraphicsApiFamily::OpenGl {
+                    gl
+                } else {
+                    "dxvk-kosmickrisp"
+                }
+                .clone_into(id);
+            }
+        }
+        crate::vm_service::validate_desktop_stack(
+            &self.preferences,
+            self.selected_graphics_stack()?,
+            &self.catalogue,
+        )?;
+        portwyn_core::resolve_session_host_vulkan_lane(
+            &self.catalogue,
+            &self.preferences,
+            self.selected_graphics_stack()?,
+        )?;
+        Ok(())
+    }
+
+    /// Describe exactly which saved routes a desktop change adjusted.
+    #[must_use]
+    pub fn desktop_switch_summary(&self, previous: &AppPreferences) -> Option<String> {
+        if previous.graphics.desktop == self.preferences.graphics.desktop {
+            return None;
+        }
+        let apis: Vec<_> = self
+            .preferences
+            .graphics
+            .api_stacks
+            .iter()
+            .filter(|(api, id)| previous.graphics.api_stacks.get(api) != Some(id))
+            .map(|(api, _)| api_display_name(*api))
+            .collect();
+        (!apis.is_empty()).then(|| format!("{} reset to match Desktop graphics.", apis.join(", ")))
+    }
+
+    /// Plain picker titles, in [`Self::api_stack_choices`] order.
+    #[must_use]
+    pub fn api_stack_labels(&self, api: portwyn_core::GraphicsApiFamily) -> Vec<String> {
+        let recommended = recommended_api_stack(api);
+        self.api_stack_choices(api)
+            .iter()
+            .enumerate()
+            .map(|(index, stack)| {
+                api_choice_title(
+                    api,
+                    stack,
+                    index + 1,
+                    Some(stack.id.as_str()) == recommended,
+                )
+            })
+            .collect()
+    }
+
+    /// The route behind each picker title, for the menu's second line.
+    #[must_use]
+    pub fn api_stack_details(&self, api: portwyn_core::GraphicsApiFamily) -> Vec<String> {
+        self.api_stack_choices(api)
+            .iter()
+            .map(|stack| friendly_stack_label(&stack.label))
+            .collect()
+    }
+
+    #[must_use]
+    /// One-based model index; zero means no supported saved selection. Native
+    /// pickers contain concrete choices only and translate this at the edge.
+    pub fn selected_api_stack_index(&self, api: portwyn_core::GraphicsApiFamily) -> usize {
+        let id = self.preferences.graphics.stack_for_api(api);
+        self.api_stack_choices(api)
+            .iter()
+            .position(|stack| Some(stack.id.as_str()) == id)
+            .map_or(0, |index| index + 1)
+    }
+
+    /// # Errors
+    /// Rejects stale picker indices and incompatible session host drivers.
+    pub fn select_api_stack(
+        &mut self,
+        api: portwyn_core::GraphicsApiFamily,
+        index: usize,
+    ) -> Result<()> {
+        if self.api_stack_choices(api).is_empty() {
+            bail!(tell("Start Portwyn to check graphics support."));
+        }
+        let id = if index == 0 {
+            None
+        } else {
+            Some(
+                self.api_stack_choices(api)
+                    .get(index - 1)
+                    .context("no implemented stack for this API")?
+                    .id
+                    .clone(),
+            )
+        };
+        if self.preferences.graphics.api_stacks.get(&api) == id.as_ref() {
+            return Ok(());
+        }
+        if let Some(id) = &id {
+            let stack = self
+                .catalogue
+                .stacks
+                .iter()
+                .find(|s| &s.id == id)
+                .context("unknown route")?;
+            if let Some(reason) = self.api_stack_rejection(api, stack) {
+                bail!(tell(reason));
+            }
+        }
+        let previous = self.preferences.clone();
+        Self::assign_api_stack(&mut self.preferences, api, id);
+        let result = self.selected_graphics_stack().and_then(|stack| {
+            if self.preferences.graphics.desktop != portwyn_core::DesktopProfile::Unselected {
+                crate::vm_service::validate_desktop_stack(
+                    &self.preferences,
+                    stack,
+                    &self.catalogue,
+                )?;
+            }
+            portwyn_core::resolve_session_host_vulkan_lane(
+                &self.catalogue,
+                &self.preferences,
+                stack,
+            )
+            .map_err(Into::into)
+        });
+        if let Err(error) = result {
+            self.preferences = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+    /// Open global preferences below an absolute Application Support directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unreadable/invalid catalogue or preferences data,
+    /// or for a relative application-support root.
+    pub fn open(application_support: PathBuf, catalogue_path: &Path) -> Result<Self> {
+        Self::open_with_host(
+            application_support,
+            catalogue_path,
+            HostResources::detect()?,
+        )
+    }
+
+    fn open_with_host(
+        application_support: PathBuf,
+        catalogue_path: &Path,
+        host: HostResources,
+    ) -> Result<Self> {
+        let store = PreferencesStore::new(application_support)?;
+        let catalogue_source = std::fs::read_to_string(catalogue_path).with_context(|| {
+            format!(
+                "could not read graphics catalogue {}",
+                catalogue_path.display()
+            )
+        })?;
+        let catalogue = crate::bundle_resources::catalogue_from_source(&catalogue_source)?;
+        let bundled_cgl = catalogue_path
+            .ancestors()
+            .nth(3)
+            .filter(|contents| contents.join("MacOS/Portwyn").is_file())
+            .is_none_or(|contents| {
+                BundleResources::from_executable(&contents.join("MacOS/Portwyn"))
+                    .is_ok_and(|resources| resources.cgl_launch_artifacts().is_ok())
+            });
+        let policy_path = catalogue_path.with_file_name("prerelease-settings.json");
+        let prerelease = if policy_path.is_file() {
+            Some(serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(policy_path)?,
+            )?)
+        } else {
+            None
+        };
+        let mut reset = None;
+        let (mut preferences, invalid_resources) = match load_resource_preferences(&store) {
+            Ok(loaded) => loaded,
+            Err(error) if is_damage(&error) => {
+                reset = Some(ResetSettings {
+                    kept: keep_damaged_preferences(&store, &error)?,
+                    graphics_only: false,
+                });
+                let fresh = fresh_preferences(host, prerelease.as_ref())?;
+                store.save_app(&fresh)?;
+                (fresh, [None, None, None])
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !store.app_preferences_path().exists() {
+            preferences = fresh_preferences(host, prerelease.as_ref())?;
+            store.save_app(&preferences)?;
+        }
+        // Saving would replace the values the player still has to correct.
+        if invalid_resources.iter().all(Option::is_none) {
+            adopt_automatic_scale_once(&store, &mut preferences)?;
+        }
+        if let Err(error) = resolve_graphics_preferences(&catalogue, &preferences, None) {
+            preferences.graphics = fresh_preferences(host, prerelease.as_ref())?.graphics;
+            resolve_graphics_preferences(&catalogue, &preferences, None)?;
+            if invalid_resources.iter().all(Option::is_none) {
+                reset = Some(ResetSettings {
+                    kept: keep_damaged_preferences(&store, &error)?,
+                    graphics_only: true,
+                });
+                store.save_app(&preferences)?;
+            }
+        }
+        Ok(Self {
+            store,
+            catalogue,
+            preferences,
+            capabilities: None,
+            prerelease,
+            host,
+            invalid_resources,
+            bundled_cgl,
+            reset,
+        })
+    }
+
+    /// The settings that this start replaced with defaults, once.
+    pub fn take_reset_settings(&mut self) -> Option<ResetSettings> {
+        self.reset.take()
+    }
+
+    #[must_use]
+    pub fn display_summary(&self) -> String {
+        let display = &self.preferences.display;
+        let scale = match display.retina_scale {
+            None => "Automatic",
+            Some(RetinaScale::Standard) => "Standard",
+            Some(RetinaScale::Retina) => "Retina",
+        };
+        let resize = match display.resize_policy {
+            ResizePolicy::Fixed => "Fixed resolution",
+            ResizePolicy::FollowWindow => "Matches window size",
+        };
+        format!(
+            "{} × {} · {scale} · {resize} · {} Hz{}",
+            display.width,
+            display.height,
+            display.refresh_hz(),
+            if display.fullscreen {
+                " · Full screen"
+            } else {
+                ""
+            },
+        )
+    }
+
+    #[must_use]
+    pub fn vm_summary(&self) -> String {
+        let vm = &self.preferences.vm;
+        format!(
+            "{} CPU cores · {} memory · {} graphics memory · Network {} · Audio {} · Input {} · Clipboard: {} · Shared folders: {} · Translation cache: {}",
+            self.invalid_resources[0]
+                .clone()
+                .unwrap_or_else(|| vm.cpus.to_string()),
+            self.invalid_resources[1].as_ref().map_or_else(
+                || crate::storage_capacity::memory_label(vm.memory_mib),
+                |raw| format!("invalid ({raw})")
+            ),
+            self.invalid_resources[2].as_ref().map_or_else(
+                || crate::storage_capacity::memory_label(
+                    self.host
+                        .effective_graphics_memory_mib(vm.memory_mib, vm.graphics_memory_mib)
+                ),
+                |raw| format!("invalid ({raw})")
+            ),
+            if vm.networking { "on" } else { "off" },
+            if vm.audio { "on" } else { "off" },
+            if vm.input { "on" } else { "off" },
+            Self::clipboard_labels()[self.selected_clipboard_index()],
+            vm.shared_folders.len(),
+            match vm.fex_cache_policy {
+                FexCachePolicy::Persistent => "on",
+                FexCachePolicy::Off => "off",
+                FexCachePolicy::EphemeralBounded => "boot-local",
+            },
+        )
+    }
+
+    /// Describe the selected named stack without offering component versions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if saved settings cannot resolve to the catalogue.
+    pub fn graphics_summary(&self) -> Result<String> {
+        let stack = self.selected_graphics_stack()?;
+        Ok(format!(
+            "{} · {:?} · {} / {} / {}",
+            stack.label,
+            stack.status,
+            stack.translator_label,
+            stack.transport_label,
+            stack.host_driver,
+        ))
+    }
+
+    /// Borrow the currently saved global preferences for a one-time VM start.
+    #[must_use]
+    pub fn preferences(&self) -> &AppPreferences {
+        &self.preferences
+    }
+
+    #[must_use]
+    pub fn update_channel_index(&self) -> usize {
+        channel_index(self.preferences.updates.channel)
+    }
+
+    /// The chosen channel, or the running build’s channel before a choice.
+    #[must_use]
+    pub fn shown_update_channel_index(
+        &self,
+        installed: Option<portwyn_core::updates::UpdateChannel>,
+    ) -> usize {
+        channel_index(self.preferences.updates.selected(installed))
+    }
+
+    /// Change which release channels can be offered.
+    ///
+    /// # Errors
+    /// Returns an error when the picker index is unknown.
+    pub fn select_update_channel(&mut self, index: usize) -> Result<()> {
+        self.preferences.updates.channel = match index {
+            0 => portwyn_core::updates::UpdateChannel::Stable,
+            1 => portwyn_core::updates::UpdateChannel::Beta,
+            2 => portwyn_core::updates::UpdateChannel::Alpha,
+            _ => bail!("unknown update channel"),
+        };
+        self.preferences.updates.channel_chosen = true;
+        Ok(())
+    }
+
+    /// Opt in or out of checking when the app starts.
+    ///
+    /// # Errors
+    /// Returns an error when the picker index is unknown.
+    pub fn select_update_checks(&mut self, index: usize) -> Result<()> {
+        if index > 1 {
+            bail!("unknown update check setting");
+        }
+        self.preferences.updates.check_at_startup = index == 1;
+        Ok(())
+    }
+
+    /// Settings → General → **Start Steam automatically**: Off, On.
+    ///
+    /// # Errors
+    /// Returns an error when the picker index is unknown.
+    pub fn select_start_steam(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.start_steam = enabled_from_index(index, "Start Steam automatically")?;
+        Ok(())
+    }
+
+    /// Settings → Sharing → **Menu bar icons**: Off, On.
+    ///
+    /// # Errors
+    /// Returns an error when the picker index is unknown.
+    pub fn select_menu_bar_icons(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.menu_bar_icons = enabled_from_index(index, "Menu bar icons")?;
+        Ok(())
+    }
+
+    /// **Turn On Clipboard**: add Mac → Portwyn to the clipboard choice.
+    pub fn allow_paste_from_mac(&mut self) -> ClipboardSharing {
+        self.preferences.vm.clipboard =
+            crate::first_hour::clipboard_with_paste(self.preferences.vm.clipboard);
+        self.preferences.vm.clipboard
+    }
+
+    /// Resolve the complete named graphics stack selected for the next start.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the persisted choice does not resolve against the
+    /// shared catalogue. It never accepts an arbitrary component combination.
+    pub fn selected_graphics_stack(&self) -> Result<&portwyn_core::GraphicsStack> {
+        let resolved = resolve_graphics_preferences(&self.catalogue, &self.preferences, None)?;
+        self.catalogue
+            .stacks
+            .iter()
+            .find(|candidate| candidate.id == resolved.stack)
+            .context("resolved graphics stack disappeared from catalogue")
+    }
+
+    /// Labels for the native stack picker, in the catalogue's stable order.
+    /// These are complete paths, not separately selectable component versions.
+    #[must_use]
+    pub fn graphics_stack_labels(&self) -> Vec<String> {
+        self.catalogue
+            .stacks
+            .iter()
+            .map(|stack| {
+                let label = friendly_stack_label(&stack.label);
+                if !stack.launchable {
+                    format!("{label} (Unavailable)")
+                } else if stack.status == portwyn_core::GraphicsStackStatus::Diagnostic {
+                    format!("{label} (Troubleshooting)")
+                } else {
+                    label
+                }
+            })
+            .collect()
+    }
+
+    /// Labels of changed catalogue options that a running VM can't pick up,
+    /// so Settings can say a restart is needed instead of implying it applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the saved graphics selection cannot be resolved.
+    pub fn restart_required_changes(&self, previous: &AppPreferences) -> Result<Vec<String>> {
+        Ok(self
+            .graphics_option_settings()?
+            .into_iter()
+            .filter(|option| {
+                option.restart_required
+                    && previous.graphics.option_values.get(&option.id)
+                        != self.preferences.graphics.option_values.get(&option.id)
+            })
+            .map(|option| option.label)
+            .collect())
+    }
+
+    /// Return every option declared by the shared catalogue, in stable
+    /// catalogue order. Options not supported by the selected stack remain in
+    /// the list but are marked unavailable so a stack change cannot make the
+    /// Settings layout jump or silently discard a control.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the saved graphics selection cannot be resolved
+    /// against the bundled catalogue.
+    pub fn graphics_option_settings(&self) -> Result<Vec<GraphicsOptionSetting>> {
+        let mut options: Vec<GraphicsOptionSetting> = self
+            .catalogue
+            .options
+            .iter()
+            .map(|(id, option)| {
+                let resolved = resolve_for_option(&self.catalogue, &self.preferences, None, id)?;
+                let supported = resolved.option_values.contains_key(id);
+                let values = option_values(id, option);
+                let selected = resolved
+                    .option_values
+                    .get(id)
+                    .and_then(|value| option_value_index(option, value))
+                    .unwrap_or_else(|| default_option_index(option));
+                Ok(GraphicsOptionSetting {
+                    id: id.clone(),
+                    label: option_label(option).to_owned(),
+                    description: option_description(option).to_owned(),
+                    values,
+                    selected_index: selected,
+                    supported,
+                    restart_required: option_restart_required(option),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let path = self.store.app_preferences_path();
+        let root = path.parent().context("missing preferences root")?;
+        let pref = crate::prepared_shaders::preferences(root)?;
+        options.push(GraphicsOptionSetting {
+            id: "download-prepared-shaders".into(),
+            label: "Download prepared shaders".into(),
+            description: "Less stutter the first time you play a game".into(),
+            values: vec!["On".into(), "Off".into()],
+            selected_index: usize::from(!pref.download),
+            supported: true,
+            restart_required: false,
+        });
+        options.push(GraphicsOptionSetting {
+            id: "share-prepared-shaders".into(),
+            label: "Share shaders".into(),
+            description: "Less stutter for others · Off stops all sharing".into(),
+            values: if pref.exceptions() == 0 {
+                vec!["On".into(), "Off".into()]
+            } else {
+                vec![
+                    "On".into(),
+                    "Off".into(),
+                    format!("Selected games only ({})", pref.exceptions()),
+                ]
+            },
+            selected_index: if pref.exceptions() > 0 {
+                2
+            } else {
+                usize::from(!pref.share_decided || !pref.share_default)
+            },
+            supported: true,
+            restart_required: false,
+        });
+        Ok(options)
+    }
+
+    #[must_use]
+    pub fn resolution_labels() -> Vec<String> {
+        DISPLAY_PRESETS
+            .iter()
+            .map(|(width, height)| format!("{width} × {height}"))
+            .collect()
+    }
+
+    fn native_display_size(&self) -> Option<(u16, u16)> {
+        let (width, height) = self.host.display_pixels?;
+        let (width, height) =
+            crate::desktop_geometry::align_guest_mode(u32::from(width), u32::from(height));
+        Some((u16::try_from(width).ok()?, u16::try_from(height).ok()?))
+    }
+
+    fn display_presets(&self) -> Vec<(u16, u16)> {
+        let Some((max_width, max_height)) = self.native_display_size() else {
+            return DISPLAY_PRESETS.to_vec();
+        };
+        let mut values: Vec<_> = DISPLAY_SIZES
+            .iter()
+            .copied()
+            .filter(|&(width, height)| width <= max_width && height <= max_height)
+            .collect();
+        if values.is_empty() {
+            values.push(DISPLAY_SIZES[0]);
+        }
+        if !values.contains(&(max_width, max_height)) {
+            values.push((max_width, max_height));
+        }
+        values
+    }
+
+    fn resolution_choices(&self) -> Vec<(u16, u16)> {
+        let saved = (
+            self.preferences.display.width,
+            self.preferences.display.height,
+        );
+        let mut values = self.display_presets();
+        if !values.contains(&saved) {
+            values.push(saved);
+        }
+        values
+    }
+
+    #[must_use]
+    pub fn resolution_choice_labels(&self) -> Vec<String> {
+        let presets = self.display_presets();
+        let native = self.native_display_size();
+        self.resolution_choices()
+            .iter()
+            .map(|&(width, height)| {
+                let note = if native == Some((width, height)) {
+                    " (This Display)"
+                } else if presets.contains(&(width, height)) {
+                    ""
+                } else {
+                    " (custom)"
+                };
+                format!("{width} × {height}{note}")
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn retina_scale_labels() -> [&'static str; 3] {
+        ["Automatic", "Retina (2×)", "Standard (1×)"]
+    }
+
+    /// Resolve a launch copy only; never rewrite a saved Automatic or explicit choice.
+    #[must_use]
+    pub fn resolve_interface_scale(
+        &self,
+        preferences: &AppPreferences,
+        backing: f64,
+        screen_points: (u32, u32),
+        preboot: crate::display_scale::PrebootMemory,
+    ) -> RetinaScale {
+        crate::display_scale::resolve(self.host, preferences, backing, screen_points, preboot)
+    }
+
+    /// Prepare the exact copy consumed by the guest boot request and the host surface pool.
+    #[must_use]
+    pub fn preferences_for_boot(
+        &self,
+        preferences: &AppPreferences,
+        backing: f64,
+        screen_points: (u32, u32),
+        memory: crate::display_scale::PrebootMemory,
+    ) -> AppPreferences {
+        let scale = self.resolve_interface_scale(preferences, backing, screen_points, memory);
+        let mut resolved = preferences.clone();
+        resolved.display.retina_scale = Some(scale);
+        resolved
+    }
+
+    /// The Interface scale row's detail for the same choice sent to the VM.
+    #[must_use]
+    pub fn retina_scale_detail(&self, scale: RetinaScale) -> String {
+        if self.preferences.display.retina_scale.is_some() {
+            return "Size of text and controls".to_owned();
+        }
+        let picked = match scale {
+            RetinaScale::Retina => "Retina (2×)",
+            RetinaScale::Standard => "Standard (1×)",
+        };
+        format!("{picked} on this display")
+    }
+
+    /// The Display refresh row's detail. Automatic is decided when Portwyn
+    /// starts, so there's a rate to name only while it runs.
+    #[must_use]
+    pub fn refresh_detail(&self, running: bool) -> String {
+        let display = &self.preferences.display;
+        match (display.fixed_refresh_hz, running) {
+            (Some(_), _) => "Applies right away".to_owned(),
+            (None, true) => format!("{} Hz now. Set when Portwyn starts", display.refresh_hz()),
+            (None, false) => "Follows your display when Portwyn starts".to_owned(),
+        }
+    }
+
+    /// Under Match Window Size the desktop takes the window's size, so the
+    /// Resolution row shows only this and the fixed sizes wait for Fixed
+    /// Resolution.
+    pub const MATCHES_WINDOW: &'static str = "Matches window";
+
+    #[must_use]
+    pub fn resolution_follows_window(&self) -> bool {
+        self.preferences.display.resize_policy == ResizePolicy::FollowWindow
+    }
+
+    #[must_use]
+    pub fn fullscreen_labels() -> [&'static str; 2] {
+        ["Windowed", "Full Screen"]
+    }
+
+    #[must_use]
+    pub fn resize_policy_labels() -> [&'static str; 2] {
+        ["Match Window Size", "Fixed Resolution"]
+    }
+
+    #[must_use]
+    pub fn refresh_target_labels() -> Vec<String> {
+        REFRESH_PRESETS
+            .iter()
+            .map(|refresh| refresh.map_or_else(|| "Automatic".to_owned(), |hz| format!("{hz} Hz")))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn app_window_labels() -> [&'static str; 2] {
+        APP_WINDOW_CHOICES.map(|(_, label)| label)
+    }
+
+    #[must_use]
+    pub fn cpu_labels(&self) -> Vec<String> {
+        self.cpu_choices().0
+    }
+
+    #[must_use]
+    pub fn memory_labels(&self) -> Vec<String> {
+        self.memory_choices().0
+    }
+
+    fn cpu_choices(&self) -> (Vec<String>, Vec<u32>, usize) {
+        let saved = u32::from(self.preferences.vm.cpus);
+        // A count above this Mac's limit (carried over from a bigger Mac) is
+        // kept and shown; the boot uses the limit and Settings warns.
+        let raw = self.invalid_resources[0].clone();
+        choices((1..=self.host.max_cpus()).collect(), saved, raw.as_deref())
+    }
+
+    fn memory_choices(&self) -> (Vec<String>, Vec<u32>, usize) {
+        let saved = self.preferences.vm.memory_mib;
+        let maximum = self.host.max_memory_mib();
+        let raw = self.invalid_resources[1].clone();
+        let mut values: Vec<_> = (1024..=maximum).step_by(1024).collect();
+        // The Mac's own default is off the whole-GB grid on small Macs (3.5 GB
+        // on 8 GB), so offer it and the largest size explicitly.
+        for extra in [maximum, self.host.default_memory_mib()] {
+            if (1024..=maximum).contains(&extra) && !values.contains(&extra) {
+                values.push(extra);
+            }
+        }
+        values.sort_unstable();
+        let (mut labels, values, selected) = choices(values, saved, raw.as_deref());
+        for (label, mib) in labels.iter_mut().zip(&values) {
+            *label = crate::storage_capacity::memory_label(*mib);
+        }
+        (labels, values, selected)
+    }
+
+    #[must_use]
+    pub fn graphics_memory_labels(&self) -> Vec<String> {
+        self.graphics_memory_choices().0
+    }
+
+    #[must_use]
+    pub fn selected_graphics_memory_index(&self) -> usize {
+        self.graphics_memory_choices().2
+    }
+
+    /// Automatic first, then the sizes that fit beside the chosen memory.
+    /// A saved size that no longer fits stays selected; the boot reduces it
+    /// and `resource_warning` says so.
+    fn graphics_memory_choices(&self) -> (Vec<String>, Vec<u32>, usize) {
+        let guest = self.preferences.vm.memory_mib;
+        let saved = self.preferences.vm.graphics_memory_mib;
+        let mut values = vec![portwyn_core::AUTOMATIC_GRAPHICS_MEMORY];
+        values.extend(self.host.graphics_memory_presets(guest));
+        let raw = self.invalid_resources[2].clone();
+        let (mut labels, values, selected) = choices(values, saved, raw.as_deref());
+        for (label, mib) in labels.iter_mut().zip(&values) {
+            *label = if *mib == portwyn_core::AUTOMATIC_GRAPHICS_MEMORY {
+                format!(
+                    "Automatic ({})",
+                    crate::storage_capacity::memory_label(
+                        self.host.automatic_graphics_memory_mib(guest)
+                    )
+                )
+            } else {
+                crate::storage_capacity::memory_label(*mib)
+            };
+        }
+        (labels, values, selected)
+    }
+
+    /// Only values Portwyn can't read block saving. Sizes that don't fit this
+    /// Mac are warnings: the boot reduces them (`start_adjustments`).
+    /// # Errors
+    /// Requires explicit correction of every unreadable resource field.
+    pub fn validate_vm_resources(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.invalid_resources.iter().all(Option::is_none),
+            tell(
+                "The CPU or memory setting can’t be read. Choose new values in Settings. Changes are not saved until both are valid."
+            )
+        );
+        Ok(())
+    }
+
+    /// A plain warning for CPU and memory choices that don't fit this Mac
+    /// or leave macOS little memory. Never blocks saving or starting.
+    #[must_use]
+    pub fn resource_warning(&self) -> Option<String> {
+        crate::start_adjustments::resource_warning(self.host, &self.preferences.vm)
+    }
+
+    #[must_use]
+    pub fn resource_notice(&self) -> String {
+        let rule = format!(
+            // One line; each row already says when a change applies.
+            "Portwyn can use up to {} of this Mac’s {} cores and {} of its {} memory.",
+            self.host.max_cpus(),
+            self.host.cores,
+            crate::storage_capacity::memory_label(self.host.max_memory_mib()),
+            crate::storage_capacity::memory_label(self.host.memory_mib)
+        );
+        match self.validate_vm_resources() {
+            Ok(()) => match self.resource_warning() {
+                Some(warning) => format!("{warning}\n{rule}"),
+                None => rule,
+            },
+            Err(error) => format!("{error}\n{rule}"),
+        }
+    }
+
+    #[must_use]
+    pub fn disk_size_labels() -> Vec<String> {
+        DISK_SIZE_PRESETS
+            .iter()
+            .map(|gib| crate::storage_capacity::disk_size_label(*gib))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn enabled_labels() -> [&'static str; 2] {
+        ["Off", "On"]
+    }
+
+    #[must_use]
+    pub fn clipboard_labels() -> [&'static str; 4] {
+        ["Off", "Mac → Portwyn", "Portwyn → Mac", "Both Directions"]
+    }
+
+    /// Settings → Sharing → Clipboard's hint. The text limit is the guest
+    /// agent's `MAX_CLIPBOARD_TEXT_BYTES`.
+    #[must_use]
+    pub fn clipboard_hint() -> String {
+        format!(
+            "Shares copied text up to {} KB and images up to {} MB",
+            CLIPBOARD_TEXT_BYTES / 1024,
+            portwyn_protocol::MAX_CLIPBOARD_IMAGE_BYTES >> 20
+        )
+    }
+
+    #[must_use]
+    pub fn fex_cache_policy_labels() -> [&'static str; 2] {
+        ["On", "Off"]
+    }
+
+    #[must_use]
+    pub fn selected_resolution_index(&self) -> usize {
+        let saved = (
+            self.preferences.display.width,
+            self.preferences.display.height,
+        );
+        let choices = self.resolution_choices();
+        choices
+            .iter()
+            .position(|candidate| *candidate == saved)
+            .unwrap_or(choices.len().saturating_sub(1))
+    }
+
+    #[must_use]
+    pub fn selected_retina_scale_index(&self) -> usize {
+        match self.preferences.display.retina_scale {
+            None => 0,
+            Some(RetinaScale::Retina) => 1,
+            Some(RetinaScale::Standard) => 2,
+        }
+    }
+
+    #[must_use]
+    pub fn selected_fullscreen_index(&self) -> usize {
+        usize::from(self.preferences.display.fullscreen)
+    }
+
+    #[must_use]
+    pub fn selected_resize_policy_index(&self) -> usize {
+        usize::from(matches!(
+            self.preferences.display.resize_policy,
+            ResizePolicy::Fixed
+        ))
+    }
+
+    #[must_use]
+    pub fn selected_refresh_target_index(&self) -> usize {
+        REFRESH_PRESETS
+            .iter()
+            .position(|candidate| *candidate == self.preferences.display.fixed_refresh_hz)
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn selected_app_window_index(&self) -> usize {
+        APP_WINDOW_CHOICES
+            .iter()
+            .position(|(mode, _)| *mode == self.preferences.display.app_windows)
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn selected_cpu_index(&self) -> usize {
+        self.cpu_choices().2
+    }
+
+    #[must_use]
+    pub fn selected_memory_index(&self) -> usize {
+        self.memory_choices().2
+    }
+
+    fn disk_size_choices(&self) -> Vec<u32> {
+        let mut values = DISK_SIZE_PRESETS.to_vec();
+        if !values.contains(&self.preferences.vm.disk_gib) {
+            values.push(self.preferences.vm.disk_gib);
+        }
+        values
+    }
+
+    #[must_use]
+    pub fn disk_size_choice_labels(&self) -> Vec<String> {
+        let mut labels = Self::disk_size_labels();
+        if !DISK_SIZE_PRESETS.contains(&self.preferences.vm.disk_gib) {
+            labels.push(format!(
+                "{} (Custom)",
+                crate::storage_capacity::disk_size_label(self.preferences.vm.disk_gib)
+            ));
+        }
+        labels
+    }
+
+    #[must_use]
+    pub fn selected_disk_size_index(&self) -> usize {
+        DISK_SIZE_PRESETS
+            .iter()
+            .position(|gib| *gib == self.preferences.vm.disk_gib)
+            .unwrap_or(DISK_SIZE_PRESETS.len())
+    }
+
+    #[must_use]
+    pub fn selected_networking_index(&self) -> usize {
+        usize::from(self.preferences.vm.networking)
+    }
+
+    /// Local-network access for the guest: 0 is off (the default), 1 is on.
+    #[must_use]
+    pub fn selected_local_network_index(&self) -> usize {
+        usize::from(self.preferences.vm.local_network)
+    }
+
+    /// # Errors
+    /// Rejects unknown picker values.
+    pub fn select_local_network(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.local_network = enabled_from_index(index, "local network")?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn selected_developer_ssh_index(&self) -> usize {
+        usize::from(self.preferences.vm.developer_ssh)
+    }
+
+    #[must_use]
+    pub fn selected_developer_console_index(&self) -> usize {
+        usize::from(self.preferences.vm.developer_console)
+    }
+
+    /// # Errors
+    /// Rejects unknown picker values.
+    pub fn select_developer_ssh(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.developer_ssh = enabled_from_index(index, "developer SSH")?;
+        Ok(())
+    }
+
+    /// # Errors
+    /// Rejects unknown picker values.
+    pub fn select_developer_console(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.developer_console = enabled_from_index(index, "developer console")?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn selected_audio_index(&self) -> usize {
+        usize::from(self.preferences.vm.audio)
+    }
+
+    #[must_use]
+    pub fn selected_input_index(&self) -> usize {
+        usize::from(self.preferences.vm.input)
+    }
+
+    #[must_use]
+    pub fn selected_clipboard_index(&self) -> usize {
+        match self.preferences.vm.clipboard {
+            ClipboardSharing::Off => 0,
+            ClipboardSharing::MacToLinux => 1,
+            ClipboardSharing::LinuxToMac => 2,
+            ClipboardSharing::Bidirectional => 3,
+        }
+    }
+
+    #[must_use]
+    pub fn selected_fex_cache_policy_index(&self) -> usize {
+        // The boot-local diagnostic isn't offered here; it also keeps a cache.
+        usize::from(self.preferences.vm.fex_cache_policy == FexCachePolicy::Off)
+    }
+
+    /// Current drawable-depth picker index, if the selected stack supports it.
+    /// The picker is absent for a stack without this typed option.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stack has no drawable-depth option or its
+    /// persisted value cannot be resolved.
+    pub fn selected_drawable_depth_index(&self) -> Result<usize> {
+        let resolved = resolve_graphics_preferences(&self.catalogue, &self.preferences, None)?;
+        match resolved.option_values.get("drawable-count") {
+            Some(GraphicsOptionValue::Integer(2)) => Ok(0),
+            Some(GraphicsOptionValue::Integer(3)) => Ok(1),
+            Some(GraphicsOptionValue::Integer(value)) => {
+                bail!("unsupported selected drawable depth {value}")
+            }
+            _ => bail!("selected stack has no typed drawable-depth option"),
+        }
+    }
+
+    /// Select an explicit display preset rather than cycling a hidden order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_resolution(&mut self, index: usize) -> Result<()> {
+        let (width, height) = *self
+            .resolution_choices()
+            .get(index)
+            .context("selected display resolution is no longer available")?;
+        (
+            self.preferences.display.width,
+            self.preferences.display.height,
+        ) = (width, height);
+        Ok(())
+    }
+
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_retina_scale(&mut self, index: usize) -> Result<()> {
+        self.preferences.display.retina_scale = match index {
+            0 => None,
+            1 => Some(RetinaScale::Retina),
+            2 => Some(RetinaScale::Standard),
+            _ => bail!("selected display scale is no longer available"),
+        };
+        Ok(())
+    }
+
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_fullscreen(&mut self, index: usize) -> Result<()> {
+        self.preferences.display.fullscreen = match index {
+            0 => false,
+            1 => true,
+            _ => bail!("selected window mode is no longer available"),
+        };
+        Ok(())
+    }
+
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_resize_policy(&mut self, index: usize) -> Result<()> {
+        self.preferences.display.resize_policy = match index {
+            0 => ResizePolicy::FollowWindow,
+            1 => ResizePolicy::Fixed,
+            _ => bail!("selected resize policy is no longer available"),
+        };
+        Ok(())
+    }
+
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_refresh_target(&mut self, index: usize) -> Result<()> {
+        self.preferences.display.fixed_refresh_hz = *REFRESH_PRESETS
+            .get(index)
+            .context("selected refresh target is no longer available")?;
+        Ok(())
+    }
+
+    /// Save the App windows mode a View or app menu switch chose.
+    ///
+    /// # Errors
+    ///
+    /// Returns the save error; the model keeps the saved value then.
+    pub fn save_app_window_mode(&mut self, mode: AppWindowMode) -> Result<()> {
+        if self.preferences.display.app_windows == mode {
+            return Ok(());
+        }
+        self.change_and_save(|model| {
+            model.preferences.display.app_windows = mode;
+            Ok(())
+        })
+    }
+
+    /// Select the app window preference for the next session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_app_window_mode(&mut self, index: usize) -> Result<()> {
+        self.preferences.display.app_windows = APP_WINDOW_CHOICES
+            .get(index)
+            .context("selected app window mode is no longer available")?
+            .0;
+        Ok(())
+    }
+
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_cpu_cores(&mut self, index: usize) -> Result<()> {
+        let cpus = *self
+            .cpu_choices()
+            .1
+            .get(index)
+            .context("Choose a valid CPU core count")?;
+        self.preferences.vm.cpus = u8::try_from(cpus)?;
+        self.invalid_resources[0] = None;
+        Ok(())
+    }
+
+    /// Select memory without changing CPU cores.
+    /// # Errors
+    /// Rejects invalid and stale picker entries.
+    pub fn select_memory(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.memory_mib = *self
+            .memory_choices()
+            .1
+            .get(index)
+            .context("Choose a valid memory size")?;
+        self.invalid_resources[1] = None;
+        Ok(())
+    }
+
+    /// Choose graphics memory (Automatic or a size) without changing memory.
+    /// # Errors
+    /// Rejects invalid and stale picker entries.
+    pub fn select_graphics_memory(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.graphics_memory_mib = *self
+            .graphics_memory_choices()
+            .1
+            .get(index)
+            .context("Choose a valid graphics memory size")?;
+        self.invalid_resources[2] = None;
+        Ok(())
+    }
+
+    /// Choose the Linux disk size. It takes effect at the next VM start and
+    /// never shrinks an existing disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_disk_size(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.disk_gib = *self
+            .disk_size_choices()
+            .get(index)
+            .context("selected disk size is no longer available")?;
+        Ok(())
+    }
+
+    /// Set the Linux disk to a typed size. Like `select_disk_size`, it takes
+    /// effect at the next VM start; the caller rejects sizes below the disk
+    /// that already exists, since a disk never shrinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error outside 32 GiB to 4 TiB.
+    pub fn set_disk_size_gib(&mut self, gib: u32) -> Result<()> {
+        anyhow::ensure!(
+            (DISK_SIZE_MIN_GIB..=DISK_SIZE_MAX_GIB).contains(&gib),
+            tell(format!(
+                "Choose a size from {} to {}.",
+                crate::storage_capacity::disk_size_label(DISK_SIZE_MIN_GIB),
+                crate::storage_capacity::disk_size_label(DISK_SIZE_MAX_GIB),
+            ))
+        );
+        self.preferences.vm.disk_gib = gib;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn disk_size_gib(&self) -> u32 {
+        self.preferences.vm.disk_gib
+    }
+
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_networking(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.networking = enabled_from_index(index, "networking")?;
+        Ok(())
+    }
+
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_audio(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.audio = enabled_from_index(index, "audio")?;
+        Ok(())
+    }
+
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_input(&mut self, index: usize) -> Result<()> {
+        let enabled = enabled_from_index(index, "input")?;
+        anyhow::ensure!(
+            enabled,
+            "Portwyn needs keyboard and mouse input, so it can’t be turned off."
+        );
+        self.preferences.vm.input = enabled;
+        Ok(())
+    }
+
+    /// One line per shared folder for the Sharing picker.
+    #[must_use]
+    pub fn shared_folder_labels(&self) -> Vec<String> {
+        let folders = &self.preferences.vm.shared_folders;
+        if folders.is_empty() {
+            return vec!["No shared folders".to_owned()];
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        folders
+            .iter()
+            .map(|folder| {
+                let path = home
+                    .as_deref()
+                    .and_then(|home| folder.path.strip_prefix(home).ok())
+                    .map_or_else(
+                        || folder.path.display().to_string(),
+                        |relative| format!("~/{}", relative.display()),
+                    );
+                format!(
+                    "{} — {path}{}",
+                    folder.guest_path(),
+                    if folder.read_only { " (read only)" } else { "" }
+                )
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn shared_folder_access_labels() -> [&'static str; 2] {
+        ["Read and Write", "Read Only"]
+    }
+
+    #[must_use]
+    pub fn shared_folder_access_index(&self, folder: usize) -> usize {
+        self.preferences
+            .vm
+            .shared_folders
+            .get(folder)
+            .map_or(0, |folder| usize::from(folder.read_only))
+    }
+
+    /// Share another Mac folder, named after the folder itself.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a relative path, a folder that is already shared, or a list
+    /// that is already full.
+    pub fn add_shared_folder(&mut self, path: PathBuf) -> Result<usize> {
+        let folders = &self.preferences.vm.shared_folders;
+        if let Some(existing) = folders.iter().find(|folder| folder.path == path) {
+            bail!(tell(format!(
+                "{} is already shared as “{}”.",
+                path.display(),
+                existing.guest_path()
+            )));
+        }
+        if folders.len() >= portwyn_core::MAX_SHARED_FOLDERS {
+            bail!(tell(format!(
+                "Portwyn can share up to {} folders. Remove one to add another.",
+                portwyn_core::MAX_SHARED_FOLDERS
+            )));
+        }
+        let folder = portwyn_core::SharedFolder {
+            name: portwyn_core::SharedFolder::suggested_name(&path, folders),
+            path,
+            // Read and Write is a deliberate choice in Access.
+            read_only: true,
+        };
+        let mut candidate = folders.clone();
+        candidate.push(folder);
+        portwyn_core::SharedFolder::validate_all(&candidate)?;
+        self.preferences.vm.shared_folders = candidate;
+        Ok(self.preferences.vm.shared_folders.len() - 1)
+    }
+
+    /// # Errors
+    /// Rejects a stale picker index.
+    pub fn remove_shared_folder(&mut self, index: usize) -> Result<()> {
+        if index >= self.preferences.vm.shared_folders.len() {
+            bail!("that shared folder is no longer in the list");
+        }
+        self.preferences.vm.shared_folders.remove(index);
+        Ok(())
+    }
+
+    /// # Errors
+    /// Rejects a stale folder or access index.
+    pub fn select_shared_folder_access(&mut self, folder: usize, access: usize) -> Result<()> {
+        let folder = self
+            .preferences
+            .vm
+            .shared_folders
+            .get_mut(folder)
+            .context("that shared folder is no longer in the list")?;
+        folder.read_only = match access {
+            0 => false,
+            1 => true,
+            _ => bail!("selected access is no longer available"),
+        };
+        Ok(())
+    }
+
+    /// Select which way text and images may cross the host/guest clipboard.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable picker index.
+    pub fn select_clipboard(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.clipboard = match index {
+            0 => ClipboardSharing::Off,
+            1 => ClipboardSharing::MacToLinux,
+            2 => ClipboardSharing::LinuxToMac,
+            3 => ClipboardSharing::Bidirectional,
+            _ => bail!("selected clipboard direction is no longer available"),
+        };
+        Ok(())
+    }
+
+    /// Select the only two cache policies the guest implements. The bounded
+    /// mode is diagnostic and disappears at guest shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_game_logs(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.game_logs = match index {
+            0 => portwyn_core::GameLogs::Verbose,
+            1 => portwyn_core::GameLogs::Minimal,
+            _ => bail!("selected game-log level is no longer available"),
+        };
+        Ok(())
+    }
+
+    fn game_logs_end_path(&self) -> std::path::PathBuf {
+        self.store
+            .app_preferences_path()
+            .with_file_name("detailed-app-logs.json")
+    }
+
+    /// Detailed app logs last a day from the first start that uses them. Call
+    /// before a start; returns whether they were turned off.
+    /// # Errors
+    /// Returns an error if the setting or its end can't be saved.
+    pub fn end_game_logs(&mut self, now: u64) -> Result<bool> {
+        const DAY: u64 = 86_400;
+        if self.preferences.vm.game_logs != portwyn_core::GameLogs::Verbose
+            || self.choice_unavailable_reason("game_logs", 1).is_some()
+        {
+            return Ok(false);
+        }
+        let path = self.game_logs_end_path();
+        let end = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<u64>(&bytes).ok());
+        let Some(end) = end else {
+            crate::telemetry_store::atomic_json(&path, &(now + DAY))?;
+            return Ok(false);
+        };
+        // An end more than a day away means the clock was set back.
+        if now < end && end - now <= DAY {
+            return Ok(false);
+        }
+        self.change_and_save(|model| model.select_game_logs(1))?;
+        Ok(true)
+    }
+
+    #[must_use]
+    pub fn game_log_labels() -> [&'static str; 2] {
+        ["Detailed for Every App (Slower)", "Minimal (Recommended)"]
+    }
+
+    #[must_use]
+    pub fn selected_game_logs_index(&self) -> usize {
+        usize::from(self.preferences.vm.game_logs == portwyn_core::GameLogs::Minimal)
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable picker index.
+    pub fn select_fex_cache_policy(&mut self, index: usize) -> Result<()> {
+        self.preferences.vm.fex_cache_policy = match index {
+            0 => FexCachePolicy::Persistent,
+            1 => FexCachePolicy::Off,
+            _ => bail!("selected FEX cache policy is no longer available"),
+        };
+        Ok(())
+    }
+
+    /// Apply one catalogue option selected by its stable ID.
+    ///
+    /// The selected stack must declare the option. Integer options use the
+    /// catalogue's exact value list and booleans use Off/On, so future options
+    /// can be added to the manifest-backed catalogue without another Settings
+    /// implementation branch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the selected stack does not support the option,
+    /// the option is absent from the catalogue, or the picker index is invalid.
+    pub fn select_graphics_option(&mut self, option_id: &str, index: usize) -> Result<()> {
+        if option_id == "download-prepared-shaders" {
+            anyhow::ensure!(index <= 1, "invalid prepared shader choice");
+            let path = self.store.app_preferences_path();
+            let root = path.parent().context("missing preferences root")?;
+            return crate::prepared_shaders::edit(root, |p| p.download = index == 0);
+        }
+        if option_id == "share-prepared-shaders" {
+            let path = self.store.app_preferences_path();
+            let root = path.parent().context("missing preferences root")?;
+            if index == 2 && crate::prepared_shaders::preferences(root)?.exceptions() > 0 {
+                return Ok(());
+            }
+            anyhow::ensure!(index <= 1, "invalid shader sharing choice");
+            return crate::prepared_shaders::edit(root, |p| p.decide(index == 0));
+        }
+        let resolved = resolve_for_option(&self.catalogue, &self.preferences, None, option_id)?;
+        if !resolved.option_values.contains_key(option_id) {
+            bail!("selected stack does not support graphics option {option_id:?}");
+        }
+        let option =
+            self.catalogue.options.get(option_id).with_context(|| {
+                format!("graphics option {option_id:?} is not in the catalogue")
+            })?;
+        let value = option_value_at(option, index).with_context(|| {
+            format!("selected value for graphics option {option_id:?} is unavailable")
+        })?;
+        self.preferences
+            .graphics
+            .option_values
+            .insert(option_id.to_owned(), value);
+        // Keep the model transactional: an invalid catalogue edit cannot be
+        // persisted just because it was selected through the UI.
+        resolve_graphics_preferences(&self.catalogue, &self.preferences, None)?;
+        Ok(())
+    }
+
+    /// Index of the resolved stack in [`Self::graphics_stack_labels`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when persisted preferences no longer resolve against
+    /// the shared catalogue.
+    pub fn selected_graphics_stack_index(&self) -> Result<usize> {
+        let current = resolve_graphics_preferences(&self.catalogue, &self.preferences, None)?.stack;
+        self.catalogue
+            .stacks
+            .iter()
+            .position(|candidate| candidate.id == current)
+            .context("resolved graphics stack disappeared from catalogue")
+    }
+
+    /// Select one complete stack from the native picker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range picker value rather than treating
+    /// it as a backend name or silently keeping the old stack.
+    pub fn select_graphics_stack(&mut self, index: usize) -> Result<()> {
+        let stack = self
+            .catalogue
+            .stacks
+            .get(index)
+            .context("selected graphics stack is no longer in the catalogue")?;
+        anyhow::ensure!(
+            !Self::vulkan_only(stack),
+            tell(format!(
+                "{} works only with Vulkan apps. Choose it under Vulkan.",
+                stack.label
+            ))
+        );
+        anyhow::ensure!(
+            stack.launchable,
+            "{}",
+            stack
+                .unavailable_reason
+                .as_deref()
+                .unwrap_or("This graphics option isn’t available yet.")
+        );
+        anyhow::ensure!(
+            crate::vm_service::player_graphics_route(stack),
+            tell("Choose another graphics option.")
+        );
+        self.preferences
+            .graphics
+            .api_stacks
+            .insert(portwyn_core::GraphicsApiFamily::D3d11, stack.id.clone());
+        Ok(())
+    }
+
+    fn vulkan_only(stack: &portwyn_core::GraphicsStack) -> bool {
+        stack.requirements.api_families == [portwyn_core::GraphicsApiFamily::Vulkan]
+    }
+
+    /// # Errors
+    /// Returns an error if the preference cannot be saved.
+    pub fn decline_legacy_cleanup(&mut self) -> Result<()> {
+        self.store.save_legacy_cleanup_decline()?;
+        self.preferences.legacy_cleanup_declined = true;
+        Ok(())
+    }
+
+    /// Apply a Settings action and persist it as one transaction. While resource
+    /// corrections are incomplete, keep edits in memory and leave the file
+    /// untouched; callers must display `validate_vm_resources`' pending notice.
+    ///
+    /// # Errors
+    /// Returns the action or save error. A rejected choice must not remain in
+    /// the live model that Home will use for its next launch.
+    pub fn change_and_save(&mut self, change: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let previous = self.preferences.clone();
+        let previous_invalid = self.invalid_resources.clone();
+        let result = change(self).and_then(|()| {
+            // Let both invalid fields be corrected one at a time. Keep the
+            // original file intact until all resource choices are valid.
+            if self.validate_vm_resources().is_err() {
+                return Ok(());
+            }
+            self.save()
+        });
+        if result.is_err() {
+            self.preferences = previous;
+            self.invalid_resources = previous_invalid;
+        } else if self.preferences.vm.game_logs != previous.vm.game_logs {
+            // Detailed logs chosen again get a new day.
+            let _ = std::fs::remove_file(self.game_logs_end_path());
+        }
+        result
+    }
+
+    /// Save atomically after checking the same typed resolver a launch uses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid settings, catalogue mismatch, or a failed
+    /// atomic preference write.
+    pub fn save(&self) -> Result<()> {
+        self.validate()?;
+        self.store.save_app(&self.preferences)?;
+        Ok(())
+    }
+
+    /// Whether these settings can be saved and started.
+    ///
+    /// # Errors
+    /// Returns an error for a choice this version can't use.
+    pub fn validate(&self) -> Result<()> {
+        self.validate_vm_resources()?;
+        self.validate_prerelease_choices()?;
+        self.preferences.validate()?;
+        resolve_graphics_preferences(&self.catalogue, &self.preferences, None)?;
+        if self.preferences.graphics.desktop != portwyn_core::DesktopProfile::Unselected {
+            crate::vm_service::validate_desktop_stack(
+                &self.preferences,
+                self.selected_graphics_stack()?,
+                &self.catalogue,
+            )?;
+        }
+        portwyn_core::resolve_session_host_vulkan_lane(
+            &self.catalogue,
+            &self.preferences,
+            self.selected_graphics_stack()?,
+        )?;
+        Ok(())
+    }
+
+    /// Bundled rc policy restricts choices before saving, without changing the
+    /// developer catalogue. The same reasons drive disabled native menu items.
+    #[must_use]
+    pub fn choice_unavailable_reason(&self, group: &str, index: usize) -> Option<&str> {
+        let policy = self.prerelease.as_ref()?;
+        let entry = &policy["pickers"][group];
+        if entry.is_null()
+            || entry["indices"]
+                .as_array()?
+                .iter()
+                .any(|value| value.as_u64() == u64::try_from(index).ok())
+        {
+            return None;
+        }
+        entry["reason"].as_str()
+    }
+
+    fn validate_prerelease_choices(&self) -> Result<()> {
+        if self.prerelease.is_none() {
+            return Ok(());
+        }
+        if let Some(reason) = self.sharing_unavailable_reason() {
+            anyhow::ensure!(self.preferences.vm.shared_folders.is_empty(), "{reason}");
+        }
+        for (group, index) in self.selected_picker_indices() {
+            if let Some(reason) = self.choice_unavailable_reason(group, index) {
+                bail!(tell(reason));
+            }
+        }
+        if let Some(stacks) = self.restricted_api_stacks() {
+            for api in [
+                portwyn_core::GraphicsApiFamily::D3d11,
+                portwyn_core::GraphicsApiFamily::OpenGl,
+                portwyn_core::GraphicsApiFamily::Vulkan,
+                portwyn_core::GraphicsApiFamily::D3d12,
+            ] {
+                anyhow::ensure!(
+                    self.preferences.graphics.stack_for_api(api) == stacks[api_key(api)].as_str(),
+                    "This version of Portwyn uses a fixed graphics option for {}.",
+                    api_display_name(api)
+                );
+            }
+            anyhow::ensure!(
+                self.preferences
+                    .graphics
+                    .api_stacks
+                    .keys()
+                    .all(|api| stacks[api_key(*api)].is_string()),
+                "This version of Portwyn doesn’t support that graphics API."
+            );
+        }
+        for option in self.graphics_option_settings()? {
+            if let Some(reason) = self.choice_unavailable_reason(&option.id, option.selected_index)
+            {
+                bail!(tell(reason));
+            }
+        }
+        Ok(())
+    }
+
+    /// A policy without `api_stacks` seeds fresh defaults but leaves every
+    /// launchable API stack selectable, for builds meant to test each option.
+    fn restricted_api_stacks(&self) -> Option<&serde_json::Value> {
+        self.prerelease
+            .as_ref()
+            .map(|policy| &policy["api_stacks"])
+            .filter(|stacks| !stacks.is_null())
+    }
+
+    #[must_use]
+    pub fn sharing_unavailable_reason(&self) -> Option<&str> {
+        self.prerelease.as_ref()?["sharing_disabled_reason"].as_str()
+    }
+
+    fn selected_picker_indices(&self) -> [(&str, usize); 19] {
+        [
+            ("desktop", self.selected_desktop_index()),
+            ("resolution", self.selected_resolution_index()),
+            ("retina", self.selected_retina_scale_index()),
+            ("fullscreen", self.selected_fullscreen_index()),
+            ("resize", self.selected_resize_policy_index()),
+            ("refresh", self.selected_refresh_target_index()),
+            ("app_windows", self.selected_app_window_index()),
+            ("cpu_cores", self.selected_cpu_index()),
+            ("memory_mib", self.selected_memory_index()),
+            ("graphics_memory", self.selected_graphics_memory_index()),
+            ("disk", self.selected_disk_size_index()),
+            ("network", self.selected_networking_index()),
+            ("developer_ssh", self.selected_developer_ssh_index()),
+            ("developer_console", self.selected_developer_console_index()),
+            ("audio", self.selected_audio_index()),
+            ("input", self.selected_input_index()),
+            ("clipboard", self.selected_clipboard_index()),
+            ("fex", self.selected_fex_cache_policy_index()),
+            ("game_logs", self.selected_game_logs_index()),
+        ]
+    }
+}
+
+/// The routes a fresh install starts with: every API on the `KosmicKrisp` host
+/// driver, with `MoltenVK` available as the native Vulkan fallback. All remain
+/// experimental.
+const FRESH_API_STACKS: [(portwyn_core::GraphicsApiFamily, &str); 7] = [
+    (portwyn_core::GraphicsApiFamily::D3d8, "dxvk-kosmickrisp"),
+    (portwyn_core::GraphicsApiFamily::D3d9, "dxvk-kosmickrisp"),
+    (portwyn_core::GraphicsApiFamily::D3d10, "dxvk-kosmickrisp"),
+    (portwyn_core::GraphicsApiFamily::D3d11, "dxvk-kosmickrisp"),
+    (
+        portwyn_core::GraphicsApiFamily::D3d12,
+        "vkd3d-proton-kosmickrisp",
+    ),
+    (
+        portwyn_core::GraphicsApiFamily::OpenGl,
+        "wined3d-zink-kosmickrisp",
+    ),
+    (portwyn_core::GraphicsApiFamily::Vulkan, "venus-kosmickrisp"),
+];
+
+/// Saved once on first launch, so later Portwyn defaults or a RAM upgrade
+/// never silently change an existing machine. A policy that restricts API
+/// stacks seeds exactly its own list instead.
+fn fresh_preferences(
+    host: HostResources,
+    prerelease: Option<&serde_json::Value>,
+) -> Result<AppPreferences> {
+    let mut preferences = AppPreferences::default();
+    preferences.vm.cpus = host.default_cpus();
+    preferences.vm.memory_mib = host.default_memory_mib();
+    preferences.vm.disk_gib =
+        host.default_disk_gib(crate::settings_resources::home_drive_free_bytes());
+    (preferences.display.width, preferences.display.height) = host.default_resolution();
+    preferences.graphics.desktop = portwyn_core::DesktopProfile::ZinkVenusKosmickrisp;
+    let restricted = prerelease
+        .and_then(|policy| policy["api_stacks"].as_object())
+        .map(|stacks| {
+            stacks
+                .iter()
+                .map(|(api, id)| {
+                    Ok((
+                        serde_json::from_value(serde_json::Value::String(api.clone()))?,
+                        id.as_str()
+                            .context("policy API stack must be a string")?
+                            .to_owned(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    preferences.graphics.api_stacks = restricted.map_or_else(
+        || {
+            FRESH_API_STACKS
+                .iter()
+                .map(|(api, id)| (*api, (*id).to_owned()))
+                .collect()
+        },
+        |stacks| stacks.into_iter().collect(),
+    );
+    Ok(preferences)
+}
+
+/// Not a passing read failure, which must not replace the player's settings.
+fn is_damage(error: &PreferencesError) -> bool {
+    !matches!(error, PreferencesError::Io(error) if error.kind() != std::io::ErrorKind::InvalidData)
+}
+
+/// Keep a copy beside the settings before defaults replace them.
+fn keep_damaged_preferences(store: &PreferencesStore, error: &PreferencesError) -> Result<PathBuf> {
+    let path = store.app_preferences_path();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs());
+    let kept = path.with_file_name(format!("preferences.damaged-{now}.toml"));
+    std::fs::copy(&path, &kept).context("could not keep the damaged settings")?;
+    eprintln!(
+        "PORTWYN_SETTINGS_DAMAGED:defaults are in use:kept={}:{error}",
+        kept.display()
+    );
+    Ok(kept)
+}
+
+/// Recover only invalid CPU/memory fields. All other schema validation stays
+/// strict; the original file remains untouched until the player fixes both.
+fn load_resource_preferences(
+    store: &PreferencesStore,
+) -> Result<(AppPreferences, [Option<String>; 3]), PreferencesError> {
+    store.load_app_with(correct_resources)
+}
+
+fn correct_resources(document: &mut toml::Table) -> [Option<String>; 3] {
+    let mut invalid = [None, None, None];
+    if let Some(vm) = document.get_mut("vm").and_then(toml::Value::as_table_mut) {
+        for (index, name, min, max, default) in [
+            (0, "cpus", 1, 64, 4),
+            (1, "memory_mib", 1024, i64::from(u32::MAX), 8192),
+        ] {
+            if let Some(value) = vm.get(name)
+                && !value
+                    .as_integer()
+                    .is_some_and(|number| (min..=max).contains(&number))
+            {
+                invalid[index] = Some(value.to_string());
+                vm.insert(name.into(), toml::Value::Integer(default));
+            }
+        }
+        // 0 is Automatic; explicit sizes have their own range.
+        if let Some(value) = vm.get("graphics_memory_mib")
+            && !value.as_integer().is_some_and(|number| {
+                number == i64::from(portwyn_core::AUTOMATIC_GRAPHICS_MEMORY)
+                    || (i64::from(portwyn_core::MIN_GRAPHICS_MEMORY_MIB)
+                        ..=i64::from(portwyn_core::MAX_GRAPHICS_MEMORY_MIB))
+                        .contains(&number)
+            })
+        {
+            invalid[2] = Some(value.to_string());
+            vm.insert(
+                "graphics_memory_mib".into(),
+                toml::Value::Integer(i64::from(portwyn_core::AUTOMATIC_GRAPHICS_MEMORY)),
+            );
+        }
+    }
+    invalid
+}
+
+#[must_use]
+pub fn api_display_name(api: portwyn_core::GraphicsApiFamily) -> &'static str {
+    use portwyn_core::GraphicsApiFamily;
+    match api {
+        GraphicsApiFamily::D3d8 => "Direct3D 8",
+        GraphicsApiFamily::D3d9 => "Direct3D 9",
+        GraphicsApiFamily::D3d10 => "Direct3D 10",
+        GraphicsApiFamily::D3d11 => "Direct3D 11",
+        GraphicsApiFamily::D3d12 => "Direct3D 12",
+        GraphicsApiFamily::Vulkan => "Vulkan",
+        GraphicsApiFamily::OpenGl => "OpenGL",
+    }
+}
+
+/// The short name a player picks from: translator and Mac graphics driver,
+/// e.g. `DXVK · KosmicKrisp`. Transports appear only to tell apart two
+/// choices that would otherwise read the same.
+#[must_use]
+pub fn friendly_stack_label(label: &str) -> String {
+    let parts: Vec<&str> = label.split(" / ").map(str::trim).collect();
+    let translator = match parts.first().copied().unwrap_or_default() {
+        "Neptune" | "DXMT" => return "DXMT".into(),
+        "Venus" | "Vulkan" => "Vulkan",
+        "OpenGL" => "OpenGL",
+        name if name.starts_with("Wine vkd3d") => "Wine vkd3d",
+        name => name,
+    };
+    let zink = parts.iter().any(|part| part.ends_with("Zink"));
+    let driver = parts.last().copied().unwrap_or_default();
+    let driver = match driver {
+        "LLVMpipe" | "Lavapipe" => "Software",
+        "KosmicKrisp" | "MoltenVK" | "MoltenVK (fallback)" | "Apple OpenGL" => driver,
+        _ => "",
+    };
+    let mut name = translator.to_owned();
+    if zink && translator != "Zink" {
+        name.push_str(" (Zink)");
+    }
+    if !driver.is_empty() && parts.len() > 1 {
+        name.push_str(" · ");
+        name.push_str(driver);
+    }
+    name
+}
+
+/// Portwyn's own choice for `api` on a new install.
+#[must_use]
+pub fn recommended_api_stack(api: portwyn_core::GraphicsApiFamily) -> Option<&'static str> {
+    FRESH_API_STACKS
+        .iter()
+        .find(|(key, _)| *key == api)
+        .map(|(_, id)| *id)
+}
+
+/// A graphics choice as players see it: "Option 2", marked
+/// "(Recommended)" for Portwyn's choice. Route names stay in the menu's
+/// second line and in History.
+#[must_use]
+pub fn api_choice_title(
+    api: portwyn_core::GraphicsApiFamily,
+    stack: &portwyn_core::GraphicsStack,
+    number: usize,
+    recommended: bool,
+) -> String {
+    let suffix = if crate::vm_service::api_route_warning(api, &stack.id).is_some() {
+        " (Not recommended)"
+    } else if recommended {
+        " (Recommended)"
+    } else if stack.status == portwyn_core::GraphicsStackStatus::Diagnostic {
+        " (Troubleshooting)"
+    } else {
+        ""
+    };
+    format!("Option {number}{suffix}")
+}
+
+/// Expert label: the route's short name, plus a warning where one applies.
+/// Status words like "Experimental" add nothing when every choice carries them.
+#[must_use]
+pub fn api_stack_label(
+    api: portwyn_core::GraphicsApiFamily,
+    stack: &portwyn_core::GraphicsStack,
+) -> String {
+    let suffix = if crate::vm_service::api_route_warning(api, &stack.id).is_some() {
+        " (Not recommended)"
+    } else if stack.status == portwyn_core::GraphicsStackStatus::Diagnostic {
+        " (Troubleshooting)"
+    } else {
+        ""
+    };
+    format!("{}{suffix}", friendly_stack_label(&stack.label))
+}
+
+fn api_key(api: portwyn_core::GraphicsApiFamily) -> &'static str {
+    use portwyn_core::GraphicsApiFamily;
+    match api {
+        GraphicsApiFamily::D3d11 => "d3d11",
+        GraphicsApiFamily::OpenGl => "open-gl",
+        GraphicsApiFamily::Vulkan => "vulkan",
+        GraphicsApiFamily::D3d12 => "d3d12",
+        _ => "unsupported",
+    }
+}
+
+/// An option's label and the text of this value, or of its default.
+pub(crate) fn option_name_and_value(
+    id: &str,
+    option: &GraphicsOption,
+    value: Option<&GraphicsOptionValue>,
+) -> (String, String) {
+    let index = value
+        .and_then(|value| option_value_index(option, value))
+        .unwrap_or_else(|| default_option_index(option));
+    let value = option_values(id, option).get(index).cloned();
+    (option_label(option).to_owned(), value.unwrap_or_default())
+}
+
+fn option_label(option: &GraphicsOption) -> &str {
+    match option {
+        GraphicsOption::Integer { label, .. }
+        | GraphicsOption::Boolean { label, .. }
+        | GraphicsOption::Choice { label, .. } => label,
+    }
+}
+
+fn option_description(option: &GraphicsOption) -> &str {
+    match option {
+        GraphicsOption::Integer { description, .. }
+        | GraphicsOption::Boolean { description, .. }
+        | GraphicsOption::Choice { description, .. } => description,
+    }
+}
+
+fn option_restart_required(option: &GraphicsOption) -> bool {
+    match option {
+        GraphicsOption::Integer {
+            restart_required, ..
+        }
+        | GraphicsOption::Boolean {
+            restart_required, ..
+        }
+        | GraphicsOption::Choice {
+            restart_required, ..
+        } => *restart_required,
+    }
+}
+
+/// The settings of the stack that `option_id` acts on: Direct3D 12 options
+/// follow the Direct3D 12 stack, the others the main one.
+///
+/// # Errors
+/// Returns an error for invalid saved preferences or catalogue values.
+pub(crate) fn resolve_for_option(
+    catalogue: &GraphicsCatalogue,
+    app: &AppPreferences,
+    title: Option<&portwyn_core::TitlePreferences>,
+    option_id: &str,
+) -> Result<portwyn_core::ResolvedGraphicsPreferences> {
+    if option_id.starts_with("d3d12-")
+        && let Ok(resolved) = portwyn_core::resolve_graphics_preferences_for_api(
+            catalogue,
+            app,
+            title,
+            Some(portwyn_core::GraphicsApiFamily::D3d12),
+        )
+    {
+        return Ok(resolved);
+    }
+    Ok(resolve_graphics_preferences(catalogue, app, title)?)
+}
+
+/// Why an option's menu is off.
+#[must_use]
+pub fn unavailable_option_hint(id: &str) -> &'static str {
+    if id.starts_with("d3d12-") {
+        "Not available with the selected Direct3D 12 graphics."
+    } else {
+        "Not available with the selected graphics."
+    }
+}
+
+/// Display text for an option's values, in catalogue order. Only the text
+/// changes; saved values stay the catalogue's own.
+pub(crate) fn option_values(id: &str, option: &GraphicsOption) -> Vec<String> {
+    match option {
+        GraphicsOption::Integer { values, .. } => values
+            .iter()
+            .map(|value| match (id, value) {
+                ("drawable-count", 2) => "2 frames".to_owned(),
+                ("drawable-count", 3) => "3 frames (recommended)".to_owned(),
+                _ => value.to_string(),
+            })
+            .collect(),
+        GraphicsOption::Boolean { .. } => vec!["Off".to_owned(), "On".to_owned()],
+        GraphicsOption::Choice { values, .. } => values
+            .iter()
+            .map(|value| {
+                match value.as_str() {
+                    "actual" if values.iter().any(|value| value == "amd-rx-6800") => "This Mac",
+                    "actual" => "Off",
+                    "12_0" => "12.0",
+                    "12_1" => "12.1",
+                    "amd-rx-6800" => "AMD Radeon RX 6800",
+                    "nvidia-rtx-3070" => "NVIDIA GeForce RTX 3070",
+                    "intel-arc-a770" => "Intel Arc A770",
+                    "auto" => "Automatic (up to 60 fps)",
+                    "display" => "Match display",
+                    "unlimited" => "Unlimited",
+                    "fps-30" => "30 fps",
+                    "fps-40" => "40 fps",
+                    "fps-60" => "60 fps",
+                    _ => value,
+                }
+                .to_owned()
+            })
+            .collect(),
+    }
+}
+
+fn default_option_index(option: &GraphicsOption) -> usize {
+    match option {
+        GraphicsOption::Integer {
+            values, default, ..
+        } => values
+            .iter()
+            .position(|value| value == default)
+            .unwrap_or(0),
+        GraphicsOption::Boolean { default, .. } => usize::from(*default),
+        GraphicsOption::Choice {
+            values, default, ..
+        } => values
+            .iter()
+            .position(|value| value == default)
+            .unwrap_or(0),
+    }
+}
+
+fn option_value_index(option: &GraphicsOption, value: &GraphicsOptionValue) -> Option<usize> {
+    match (option, value) {
+        (GraphicsOption::Integer { values, .. }, GraphicsOptionValue::Integer(value)) => {
+            values.iter().position(|candidate| candidate == value)
+        }
+        (GraphicsOption::Boolean { .. }, GraphicsOptionValue::Boolean(value)) => {
+            Some(usize::from(*value))
+        }
+        (GraphicsOption::Choice { values, .. }, GraphicsOptionValue::Choice(value)) => {
+            values.iter().position(|candidate| candidate == value)
+        }
+        _ => None,
+    }
+}
+
+fn option_value_at(option: &GraphicsOption, index: usize) -> Option<GraphicsOptionValue> {
+    match option {
+        GraphicsOption::Integer { values, .. } => {
+            values.get(index).copied().map(GraphicsOptionValue::Integer)
+        }
+        GraphicsOption::Boolean { .. } => match index {
+            0 => Some(GraphicsOptionValue::Boolean(false)),
+            1 => Some(GraphicsOptionValue::Boolean(true)),
+            _ => None,
+        },
+        GraphicsOption::Choice { values, .. } => {
+            values.get(index).cloned().map(GraphicsOptionValue::Choice)
+        }
+    }
+}
+
+fn enabled_from_index(index: usize, setting: &str) -> Result<bool> {
+    match index {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => bail!("selected {setting} value is no longer available"),
+    }
+}
+
+#[must_use]
+pub fn default_application_support(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Portwyn")
+}
+
+/// Locate the bundle resource catalogue, falling back to the development tree.
+///
+/// # Errors
+///
+/// Returns an error if neither the executable's bundle resource nor the
+/// checked-out development catalogue exists.
+pub fn default_catalogue_path() -> Result<PathBuf> {
+    if let Ok(executable) = std::env::current_exe()
+        && let Ok(resources) = BundleResources::from_executable(&executable)
+    {
+        return Ok(resources.graphics_catalogue());
+    }
+    #[cfg(any(test, debug_assertions, feature = "developer-tools"))]
+    {
+        let development_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/graphics-catalogue-product.toml");
+        if development_path.is_file() {
+            return Ok(development_path);
+        }
+    }
+    bail!("graphics catalogue is missing from the app bundle")
+}
+
+/// Settings → General → **Update channel**: Stable, Beta, Alpha.
+const fn channel_index(channel: portwyn_core::updates::UpdateChannel) -> usize {
+    match channel {
+        portwyn_core::updates::UpdateChannel::Stable => 0,
+        portwyn_core::updates::UpdateChannel::Beta => 1,
+        portwyn_core::updates::UpdateChannel::Alpha => 2,
+    }
+}
+
+/// portwyn-agent refuses clipboard text larger than this.
+const CLIPBOARD_TEXT_BYTES: usize = 64 * 1024;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clipboard_hint_matches_the_guest_limits() {
+        let agent = include_str!("../../portwyn-agent/src/main.rs");
+        assert!(agent.contains(&format!(
+            "const MAX_CLIPBOARD_TEXT_BYTES: usize = {} * 1024;",
+            CLIPBOARD_TEXT_BYTES / 1024
+        )));
+        assert_eq!(
+            SettingsModel::clipboard_hint(),
+            "Shares copied text up to 64 KB and images up to 16 MB"
+        );
+    }
+
+    use super::*;
+    use tempfile::tempdir;
+
+    const TEST_HOST: HostResources = HostResources {
+        cores: 16,
+        memory_mib: 65_536,
+        gpu_working_set_mib: 49_152,
+        drive_gib: 1024,
+        display_pixels: None,
+    };
+
+    fn resource_model(root: &Path) -> SettingsModel {
+        SettingsModel::open_with_host(
+            root.to_owned(),
+            &default_catalogue_path().unwrap(),
+            TEST_HOST,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn legacy_cleanup_decline_defaults_off_and_is_saved_once_set() {
+        let root = tempdir().unwrap();
+        let model = resource_model(root.path());
+        assert!(!model.preferences().legacy_cleanup_declined);
+        model.save().unwrap();
+        let path = model.store.app_preferences_path();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("legacy_cleanup_declined")
+        );
+        let mut model = resource_model(root.path());
+        assert!(!model.preferences().legacy_cleanup_declined);
+        model.decline_legacy_cleanup().unwrap();
+        assert!(
+            resource_model(root.path())
+                .preferences()
+                .legacy_cleanup_declined
+        );
+        assert!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .contains("legacy_cleanup_declined = true")
+        );
+    }
+
+    #[test]
+    fn cleanup_decline_does_not_save_placeholder_resource_values() {
+        let root = tempdir().unwrap();
+        let model = resource_model(root.path());
+        let path = model.store.app_preferences_path();
+        model.save().unwrap();
+        let mut source: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        source
+            .get_mut("vm")
+            .unwrap()
+            .as_table_mut()
+            .unwrap()
+            .insert("cpus".into(), toml::Value::String("invalid".into()));
+        std::fs::write(&path, toml::to_string(&source).unwrap()).unwrap();
+        let mut model = resource_model(root.path());
+        assert!(model.validate_vm_resources().is_err());
+        model.decline_legacy_cleanup().unwrap();
+        let reopened = resource_model(root.path());
+        assert!(reopened.preferences().legacy_cleanup_declined);
+        assert!(reopened.validate_vm_resources().is_err());
+        let saved: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved["vm"]["cpus"].as_str(), Some("invalid"));
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_kept_and_named_once() {
+        let root = tempfile::tempdir().unwrap();
+        let model = resource_model(root.path());
+        let path = model.store.app_preferences_path();
+        model.save().unwrap();
+        let broken = "schema_version = [";
+        std::fs::write(&path, broken).unwrap();
+        let mut opened = resource_model(root.path());
+        let reset = opened.take_reset_settings().unwrap();
+        assert!(!reset.graphics_only);
+        assert_eq!(std::fs::read_to_string(&reset.kept).unwrap(), broken);
+        assert!(opened.take_reset_settings().is_none());
+        assert!(resource_model(root.path()).take_reset_settings().is_none());
+    }
+
+    #[test]
+    fn a_graphics_choice_this_version_lacks_resets_only_graphics() {
+        let root = tempdir().unwrap();
+        let model = resource_model(root.path());
+        let path = model.store.app_preferences_path();
+        let mut saved = model.preferences().clone();
+        saved.vm.memory_mib = 5120;
+        saved
+            .graphics
+            .api_stacks
+            .insert(portwyn_core::GraphicsApiFamily::D3d11, "from-later".into());
+        model.store.save_app(&saved).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut opened = resource_model(root.path());
+        assert_eq!(opened.preferences().vm.memory_mib, 5120);
+        assert_eq!(
+            opened.preferences().graphics.api_stacks,
+            model.preferences().graphics.api_stacks
+        );
+        let reset = opened.take_reset_settings().unwrap();
+        assert!(reset.graphics_only);
+        assert_eq!(std::fs::read_to_string(&reset.kept).unwrap(), before);
+        assert!(resource_model(root.path()).take_reset_settings().is_none());
+    }
+
+    #[test]
+    fn an_8_gb_mac_can_always_choose_its_default_memory() {
+        let directory = tempdir().unwrap();
+        let mut model = SettingsModel::open_with_host(
+            directory.path().to_owned(),
+            &default_catalogue_path().unwrap(),
+            HostResources {
+                cores: 8,
+                memory_mib: 8192,
+                gpu_working_set_mib: 5461,
+                drive_gib: 1024,
+                display_pixels: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(model.preferences().vm.memory_mib, 3584);
+        model.preferences.vm.memory_mib = 1024;
+        let (labels, values, _) = model.memory_choices();
+        assert_eq!(values, [1024, 2048, 3072, 3584, 4096]);
+        assert_eq!(labels[3], "3.5 GB");
+    }
+
+    #[test]
+    fn app_window_choice_defaults_off_and_round_trips_through_settings() {
+        let (mut model, root) = model();
+        assert_eq!(model.selected_app_window_index(), 0);
+        for index in [1, 0] {
+            model
+                .change_and_save(|model| model.select_app_window_mode(index))
+                .unwrap();
+            let reopened =
+                SettingsModel::open(root.clone(), &default_catalogue_path().unwrap()).unwrap();
+            assert_eq!(reopened.selected_app_window_index(), index);
+        }
+        assert!(model.select_app_window_mode(2).is_err());
+        assert_eq!(model.selected_app_window_index(), 0);
+        model.preferences.display.app_windows = AppWindowMode::DragOut;
+        assert_eq!(model.selected_app_window_index(), 0);
+    }
+
+    #[test]
+    fn exiting_always_on_mac_from_a_menu_saves_the_portwyn_window() {
+        let (mut model, root) = model();
+        model.save_app_window_mode(AppWindowMode::Always).unwrap();
+        let reopen = || SettingsModel::open(root.clone(), &default_catalogue_path().unwrap());
+        assert_eq!(reopen().unwrap().selected_app_window_index(), 1);
+        model.save_app_window_mode(AppWindowMode::Off).unwrap();
+        assert_eq!(model.selected_app_window_index(), 0);
+        assert_eq!(
+            reopen().unwrap().preferences().display.app_windows,
+            AppWindowMode::Off
+        );
+    }
+
+    #[test]
+    fn legacy_alpha_follows_its_build_until_the_player_explicitly_selects_stable() {
+        use portwyn_core::updates::UpdateChannel::{Alpha, Stable};
+        let (mut settings, root) = model();
+        settings.save().unwrap();
+        assert_eq!(settings.shown_update_channel_index(Some(Alpha)), 2);
+        settings.select_update_channel(0).unwrap();
+        settings.save().unwrap();
+        let store = PreferencesStore::new(root.clone()).unwrap();
+        store.save_legacy_cleanup_decline().unwrap(); // unrelated writer preserves the choice
+        let reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(reopened.preferences().updates.selected(Some(Alpha)), Stable);
+        let text = std::fs::read_to_string(store.app_preferences_path()).unwrap();
+        assert!(text.contains("# Explicit update channel: stable"));
+        // An older app still sees its original schema; a manual change to the stored
+        // channel cannot revive a stale explicit marker for another channel.
+        let old: AppPreferences = toml::from_str(&text).unwrap();
+        assert!(!old.updates.channel_chosen);
+        let changed = text.replace(
+            "# Explicit update channel: stable",
+            "# Explicit update channel: beta",
+        );
+        assert!(
+            !AppPreferences::from_toml(&changed)
+                .unwrap()
+                .updates
+                .channel_chosen
+        );
+    }
+
+    #[test]
+    fn update_choices_default_on_and_persist_without_changing_games() {
+        let (mut model, root) = model();
+        assert_eq!(model.update_channel_index(), 0);
+        assert!(model.preferences().updates.check_at_startup);
+        let graphics = model.preferences().graphics.clone();
+        model.select_update_channel(2).unwrap();
+        model.select_update_checks(0).unwrap();
+        model.save().unwrap();
+        let reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(reopened.update_channel_index(), 2);
+        assert!(!reopened.preferences().updates.check_at_startup);
+        assert_eq!(reopened.preferences().graphics, graphics);
+        assert!(model.select_update_channel(3).is_err());
+        assert!(model.select_update_checks(2).is_err());
+    }
+
+    #[test]
+    fn capability_refresh_preserves_explicit_api_choices_across_reopen() {
+        use portwyn_core::GraphicsApiFamily;
+        let (mut model, root) = model();
+        model.select_desktop_profile(2).unwrap();
+        for api in API_FAMILIES {
+            let id = match api {
+                GraphicsApiFamily::D3d12 => "vkd3d-proton-kosmickrisp",
+                GraphicsApiFamily::Vulkan => "venus-kosmickrisp",
+                GraphicsApiFamily::OpenGl => "wined3d-zink-kosmickrisp",
+                _ => "dxvk-kosmickrisp",
+            };
+            model.preferences.graphics.api_stacks.insert(api, id.into());
+        }
+        model.save().unwrap();
+        let saved = model.preferences().clone();
+        let source = std::fs::read_to_string(root.join("preferences.toml")).unwrap();
+        assert!(model.repair_unsupported_api_choices().unwrap().is_none());
+        let caps =
+            serde_json::from_str(include_str!("../tests/fixtures/example-capabilities.json"))
+                .unwrap();
+        model.set_capabilities(Some(&caps));
+        assert!(model.repair_unsupported_api_choices().unwrap().is_none());
+        assert_eq!(model.preferences(), &saved);
+        assert_eq!(
+            std::fs::read_to_string(root.join("preferences.toml")).unwrap(),
+            source
+        );
+        let mut reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        reopened.set_capabilities(Some(&caps));
+        assert!(reopened.repair_unsupported_api_choices().unwrap().is_none());
+        assert_eq!(reopened.preferences(), &saved);
+    }
+
+    #[test]
+    fn resource_defaults_and_all_legacy_presets_load_exactly() {
+        let root = tempdir().unwrap();
+        let model = resource_model(root.path());
+        assert_eq!(
+            (model.preferences.vm.cpus, model.preferences.vm.memory_mib),
+            (8, 16_384)
+        );
+        assert_eq!(
+            resource_model(root.path()).preferences(),
+            model.preferences()
+        );
+        for (cpus, memory_mib) in [(2, 4096), (4, 8192), (8, 16_384)] {
+            let mut preferences = AppPreferences::default();
+            preferences.vm.cpus = cpus;
+            preferences.vm.memory_mib = memory_mib;
+            let source = toml::to_string(&preferences).unwrap();
+            std::fs::write(root.path().join("preferences.toml"), &source).unwrap();
+            let model = resource_model(root.path());
+            assert_eq!(model.preferences(), &preferences);
+            assert_eq!(
+                model.cpu_labels()[model.selected_cpu_index()],
+                cpus.to_string()
+            );
+            assert_eq!(
+                model.memory_labels()[model.selected_memory_index()],
+                crate::storage_capacity::memory_label(memory_mib)
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("preferences.toml")).unwrap(),
+                source
+            );
+            model.save().unwrap();
+            assert_eq!(resource_model(root.path()).preferences(), &preferences);
+        }
+    }
+
+    #[test]
+    fn resource_choices_are_independent_and_round_trip() {
+        let root = tempdir().unwrap();
+        let mut model = resource_model(root.path());
+        for cpu in [0, 3, 13] {
+            for memory in [0, 7, 15, 47] {
+                let old_memory = model.preferences.vm.memory_mib;
+                model
+                    .change_and_save(|model| model.select_cpu_cores(cpu))
+                    .unwrap();
+                assert_eq!(model.preferences.vm.memory_mib, old_memory);
+                let old_cpu = model.preferences.vm.cpus;
+                model
+                    .change_and_save(|model| model.select_memory(memory))
+                    .unwrap();
+                assert_eq!(model.preferences.vm.cpus, old_cpu);
+                assert_eq!(
+                    resource_model(root.path()).preferences(),
+                    model.preferences()
+                );
+            }
+        }
+        assert!(model.select_cpu_cores(14).is_err());
+        assert!(model.select_memory(48).is_err());
+        // Arbitrary valid saved MiB values keep their exact selected value.
+        model.preferences.vm.memory_mib = 9001;
+        model.save().unwrap();
+        let model = resource_model(root.path());
+        assert_eq!(
+            model.memory_labels()[model.selected_memory_index()],
+            "8.7 GB"
+        );
+        assert_eq!(model.preferences.vm.memory_mib, 9001);
+    }
+
+    #[test]
+    fn graphics_memory_is_automatic_by_default_and_never_overcommits_unified_memory() {
+        let root = tempdir().unwrap();
+        let mut model = resource_model(root.path());
+        // A 64 GB Mac with 16 GB of Linux memory: Automatic is what the
+        // macOS reserve leaves (64 - 16 - 16 = 32 GB) and isn't written.
+        model
+            .change_and_save(|model| {
+                model.preferences.vm.memory_mib = 16_384;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(model.selected_graphics_memory_index(), 0);
+        assert_eq!(model.graphics_memory_labels()[0], "Automatic (32 GB)");
+        assert!(
+            !std::fs::read_to_string(model.store.app_preferences_path())
+                .unwrap()
+                .contains("graphics_memory_mib")
+        );
+        // Every size offered fits; choosing one round-trips exactly.
+        let labels = model.graphics_memory_labels();
+        assert_eq!(labels.last().map(String::as_str), Some("32 GB"));
+        let index = labels.iter().position(|label| label == "4 GB").unwrap();
+        model
+            .change_and_save(|model| model.select_graphics_memory(index))
+            .unwrap();
+        assert_eq!(model.preferences.vm.graphics_memory_mib, 4096);
+        let reopened = resource_model(root.path());
+        assert_eq!(reopened.preferences(), model.preferences());
+        assert!(reopened.vm_summary().contains("4 GB graphics memory"));
+        // Raising Linux memory past what leaves room for a chosen size saves;
+        // the boot reduces graphics memory and Settings says so.
+        let big = model
+            .graphics_memory_labels()
+            .iter()
+            .position(|label| label == "32 GB")
+            .unwrap();
+        model
+            .change_and_save(|model| model.select_graphics_memory(big))
+            .unwrap();
+        let largest = model.memory_choices().1.len() - 1;
+        model
+            .change_and_save(|model| model.select_memory(largest))
+            .unwrap();
+        assert!(model.validate_vm_resources().is_ok());
+        assert!(
+            model
+                .resource_notice()
+                .contains("Graphics memory is reduced to")
+        );
+        assert_eq!(
+            model.graphics_memory_labels()[model.selected_graphics_memory_index()],
+            "32 GB"
+        );
+        let saved = resource_model(root.path()).preferences.vm;
+        assert_eq!(
+            (saved.memory_mib, saved.graphics_memory_mib),
+            (model.preferences.vm.memory_mib, 32_768)
+        );
+        model
+            .change_and_save(|model| model.select_graphics_memory(0))
+            .unwrap();
+        assert!(model.validate_vm_resources().is_ok());
+        assert_eq!(
+            resource_model(root.path()).preferences.vm.memory_mib,
+            model.preferences.vm.memory_mib
+        );
+    }
+
+    #[test]
+    fn invalid_saved_graphics_memory_is_visible_until_corrected() {
+        let root = tempdir().unwrap();
+        let path = resource_model(root.path()).store.app_preferences_path();
+        let source = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("memory_mib = ", "graphics_memory_mib = 100\nmemory_mib = ");
+        std::fs::write(&path, &source).unwrap();
+        let mut model = resource_model(root.path());
+        assert!(model.validate_vm_resources().is_err());
+        assert!(model.vm_summary().contains("invalid (100)"));
+        model
+            .change_and_save(|model| model.select_graphics_memory(0))
+            .unwrap();
+        assert!(model.validate_vm_resources().is_ok());
+        assert_eq!(
+            resource_model(root.path())
+                .preferences
+                .vm
+                .graphics_memory_mib,
+            0
+        );
+    }
+
+    #[test]
+    fn resource_invalid_fields_are_visible_and_require_explicit_correction() {
+        for (cpu, memory) in [("0", "0"), ("65", "512"), ("9999", "-1"), ("'oops'", "1.5")] {
+            let root = tempdir().unwrap();
+            let source = toml::to_string(&AppPreferences::default())
+                .unwrap()
+                .replace("cpus = 4", &format!("cpus = {cpu}"))
+                .replace("memory_mib = 8192", &format!("memory_mib = {memory}"));
+            let path = root.path().join("preferences.toml");
+            std::fs::write(&path, &source).unwrap();
+            let mut model = resource_model(root.path());
+            assert!(model.cpu_labels()[model.selected_cpu_index()].contains("Saved:"));
+            assert!(model.memory_labels()[model.selected_memory_index()].contains("Saved:"));
+            assert!(model.resource_notice().contains("Changes are not saved"));
+            assert!(model.vm_summary().contains(cpu.trim_matches('\'')));
+            assert!(model.save().is_err());
+            assert!(model.select_cpu_cores(model.selected_cpu_index()).is_err());
+            model
+                .change_and_save(|model| model.select_cpu_cores(3))
+                .unwrap();
+            assert!(model.save().is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+            model
+                .change_and_save(|model| model.select_memory(7))
+                .unwrap();
+            assert!(model.validate_vm_resources().is_ok());
+            let restored = resource_model(root.path());
+            assert_eq!(
+                (
+                    restored.preferences.vm.cpus,
+                    restored.preferences.vm.memory_mib
+                ),
+                (4, 8192)
+            );
+            assert!(!restored.resource_notice().contains("not saved"));
+        }
+    }
+
+    #[test]
+    fn resource_correction_save_failure_restores_warning() {
+        let root = tempdir().unwrap();
+        let source = toml::to_string(&AppPreferences::default())
+            .unwrap()
+            .replace("cpus = 4", "cpus = -1");
+        std::fs::write(root.path().join("preferences.toml"), source).unwrap();
+        let mut model = resource_model(root.path());
+        // Force a reliable atomic-write failure, even when tests run as root.
+        std::fs::remove_file(root.path().join("preferences.toml")).unwrap();
+        std::fs::create_dir(root.path().join("preferences.toml")).unwrap();
+        assert!(
+            model
+                .change_and_save(|model| model.select_cpu_cores(3))
+                .is_err()
+        );
+        assert!(model.cpu_labels()[model.selected_cpu_index()].contains("Saved: -1"));
+    }
+
+    #[test]
+    fn resource_defaults_are_not_clamped_on_a_small_host() {
+        let small = HostResources {
+            cores: 4,
+            memory_mib: 8192,
+            gpu_working_set_mib: 5461,
+            drive_gib: 1024,
+            display_pixels: None,
+        };
+        let open = |root: &Path| {
+            SettingsModel::open_with_host(
+                root.to_owned(),
+                &default_catalogue_path().unwrap(),
+                small,
+            )
+            .unwrap()
+        };
+        let fresh = tempdir().unwrap();
+        let model = open(fresh.path());
+        // 8 GB: 3.5 GB of Linux memory and Automatic (1 GB) graphics memory.
+        assert_eq!(
+            (
+                model.preferences.vm.cpus,
+                model.preferences.vm.memory_mib,
+                model.preferences.vm.graphics_memory_mib
+            ),
+            (2, 3584, 0)
+        );
+        assert_eq!(model.graphics_memory_labels()[0], "Automatic (1 GB)");
+        model.save().unwrap();
+        // A file saved on a bigger Mac keeps its values; Portwyn warns and
+        // starts with what fits.
+        let root = tempdir().unwrap();
+        let mut preferences = AppPreferences::default();
+        preferences.vm.cpus = 4;
+        preferences.vm.memory_mib = 8192;
+        PreferencesStore::new(root.path().to_owned())
+            .unwrap()
+            .save_app(&preferences)
+            .unwrap();
+        let model = open(root.path());
+        assert_eq!(
+            (model.preferences.vm.cpus, model.preferences.vm.memory_mib),
+            (4, 8192)
+        );
+        assert_eq!(model.cpu_labels()[model.selected_cpu_index()], "4");
+        assert_eq!(model.memory_labels()[model.selected_memory_index()], "8 GB");
+        let notice = model.resource_notice();
+        assert!(notice.contains("Portwyn uses 2 CPU cores. 4 is more than this Mac can spare."));
+        assert!(
+            notice.contains("Portwyn uses 4 GB of memory. 8 GB is more than this Mac can spare.")
+        );
+        model.save().unwrap();
+    }
+
+    #[test]
+    fn first_launch_seeds_routes_desktop_and_light_logging_once() {
+        let root = tempdir().unwrap();
+        let model = resource_model(root.path());
+        let graphics = &model.preferences().graphics;
+        assert_eq!(
+            graphics.desktop,
+            portwyn_core::DesktopProfile::ZinkVenusKosmickrisp
+        );
+        for (api, id) in FRESH_API_STACKS {
+            assert_eq!(graphics.stack_for_api(api), Some(id));
+        }
+        assert_eq!(
+            graphics.stack_for_api(portwyn_core::GraphicsApiFamily::Vulkan),
+            Some("venus-kosmickrisp")
+        );
+        assert_eq!(
+            model.preferences().vm.game_logs,
+            portwyn_core::GameLogs::Minimal
+        );
+        // The fixture Mac has 16 cores and a 1 TB drive.
+        assert_eq!(model.preferences().vm.disk_gib, 128);
+        assert_eq!(
+            (
+                model.preferences().display.width,
+                model.preferences().display.height
+            ),
+            (1920, 1080)
+        );
+        model.save().unwrap();
+        // The seed is written once; a later different host doesn't rewrite it.
+        let reopened = SettingsModel::open_with_host(
+            root.path().to_owned(),
+            &default_catalogue_path().unwrap(),
+            HostResources {
+                cores: 8,
+                memory_mib: 16_384,
+                gpu_working_set_mib: 10_922,
+                drive_gib: 1024,
+                display_pixels: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(reopened.preferences(), model.preferences());
+    }
+
+    #[test]
+    fn saved_native_vulkan_fallback_survives_new_defaults() {
+        let (mut model, root) = model();
+        model.preferences.graphics.api_stacks.insert(
+            portwyn_core::GraphicsApiFamily::Vulkan,
+            "venus-moltenvk".into(),
+        );
+        model.save().unwrap();
+        let reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(
+            reopened
+                .preferences()
+                .graphics
+                .stack_for_api(portwyn_core::GraphicsApiFamily::Vulkan),
+            Some("venus-moltenvk")
+        );
+        assert!(
+            reopened
+                .api_stack_details(portwyn_core::GraphicsApiFamily::Vulkan)
+                .iter()
+                .any(|label| label == "Vulkan · MoltenVK (fallback)")
+        );
+    }
+
+    /// An existing machine whose saved preferences made no choices yet;
+    /// a first launch is covered by `first_launch_seeds_*` instead.
+    #[test]
+    fn steam_start_and_paste_choices_persist() {
+        let (mut model, root) = model();
+        assert!(model.preferences().vm.start_steam);
+        model.select_start_steam(0).unwrap();
+        assert!(model.select_start_steam(2).is_err());
+        assert!(model.preferences().vm.menu_bar_icons);
+        model.select_menu_bar_icons(0).unwrap();
+        assert!(!model.preferences().vm.menu_bar_icons);
+        assert!(model.select_menu_bar_icons(2).is_err());
+        assert_eq!(
+            model.preferences().vm.clipboard,
+            ClipboardSharing::Bidirectional
+        );
+        model.select_clipboard(0).unwrap();
+        assert_eq!(model.allow_paste_from_mac(), ClipboardSharing::MacToLinux);
+        model.save().unwrap();
+        let mut reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert!(!reopened.preferences().vm.start_steam);
+        assert_eq!(
+            reopened.preferences().vm.clipboard,
+            ClipboardSharing::MacToLinux
+        );
+        reopened.select_clipboard(2).unwrap();
+        assert_eq!(
+            reopened.allow_paste_from_mac(),
+            ClipboardSharing::Bidirectional
+        );
+    }
+
+    fn model() -> (SettingsModel, PathBuf) {
+        let directory = tempdir().unwrap();
+        let root = directory.keep();
+        PreferencesStore::new(root.clone())
+            .unwrap()
+            .save_app(&AppPreferences::default())
+            .unwrap();
+        let model = SettingsModel::open(root.clone(), &default_catalogue_path().unwrap()).unwrap();
+        (model, root)
+    }
+
+    #[test]
+    fn api_changes_preserve_options_and_same_route_is_noop() {
+        use portwyn_core::{GraphicsApiFamily, RuntimeCapabilities};
+        let (mut model, root) = model();
+        model
+            .preferences
+            .graphics
+            .api_stacks
+            .insert(GraphicsApiFamily::D3d11, "dxvk-moltenvk".to_owned());
+        model.select_graphics_option("drawable-count", 0).unwrap();
+        model.select_graphics_option("reported-gpu", 1).unwrap();
+        model
+            .select_graphics_option("d3d12-shader-model-66", 1)
+            .unwrap();
+        model
+            .select_graphics_option("d3d12-claimed-feature-level", 2)
+            .unwrap();
+        let before = model.preferences.clone();
+        let current = model.selected_api_stack_index(GraphicsApiFamily::D3d11);
+        // Selecting the provisional saved/default row remains a no-op.
+        model
+            .select_api_stack(GraphicsApiFamily::D3d11, current)
+            .unwrap();
+        assert_eq!(model.preferences, before);
+
+        let capabilities: RuntimeCapabilities =
+            serde_json::from_str(include_str!("../tests/fixtures/example-capabilities.json"))
+                .unwrap();
+        model.set_capabilities(Some(&capabilities));
+        let index = model
+            .api_stack_choices(GraphicsApiFamily::D3d11)
+            .iter()
+            .position(|stack| stack.id == "dxvk-kosmickrisp")
+            .unwrap();
+        model
+            .change_and_save(|model| model.select_api_stack(GraphicsApiFamily::D3d11, index + 1))
+            .unwrap();
+        assert_eq!(
+            model.preferences.graphics.option_values,
+            before.graphics.option_values
+        );
+        let legacy_index = model
+            .catalogue
+            .stacks
+            .iter()
+            .position(|s| s.id == "dxvk-kosmickrisp")
+            .unwrap();
+        model.select_graphics_stack(legacy_index).unwrap();
+        assert_eq!(
+            model.preferences.graphics.option_values,
+            before.graphics.option_values
+        );
+        let reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(reopened.preferences(), model.preferences());
+
+        let software = model
+            .catalogue
+            .stacks
+            .iter()
+            .position(|stack| stack.id == "wined3d-llvmpipe")
+            .unwrap();
+        let before = model.preferences.clone();
+        let error = model
+            .change_and_save(|model| model.select_graphics_stack(software))
+            .unwrap_err();
+        assert!(error.to_string().contains("Choose another graphics option"));
+        assert_eq!(model.preferences, before);
+    }
+
+    #[test]
+    fn desktop_change_keeps_other_apis_and_lists_only_adjusted_route() {
+        use portwyn_core::{DesktopProfile, GraphicsApiFamily};
+        let (mut model, root) = model();
+        model.preferences.graphics.desktop = DesktopProfile::VirglCgl;
+        model.preferences.graphics.api_stacks = [
+            (GraphicsApiFamily::D3d11, "dxvk-kosmickrisp".to_owned()),
+            (GraphicsApiFamily::OpenGl, "virgl-cgl".to_owned()),
+            (
+                GraphicsApiFamily::D3d12,
+                "vkd3d-proton-kosmickrisp".to_owned(),
+            ),
+            (GraphicsApiFamily::Vulkan, "venus-moltenvk".to_owned()),
+        ]
+        .into();
+        model
+            .select_graphics_option("d3d12-shader-model-66", 1)
+            .unwrap();
+        let before = model.preferences.clone();
+        model
+            .change_and_save(|model| model.switch_desktop_profile(2))
+            .unwrap();
+        assert_eq!(
+            model.preferences.graphics.api_stacks[&GraphicsApiFamily::OpenGl],
+            "wined3d-zink-kosmickrisp"
+        );
+        for api in [
+            GraphicsApiFamily::D3d11,
+            GraphicsApiFamily::D3d12,
+            GraphicsApiFamily::Vulkan,
+        ] {
+            assert_eq!(
+                model.preferences.graphics.api_stacks[&api],
+                before.graphics.api_stacks[&api]
+            );
+        }
+        assert_eq!(
+            model.preferences.graphics.option_values,
+            before.graphics.option_values
+        );
+        assert_eq!(
+            model.desktop_switch_summary(&before).unwrap(),
+            "OpenGL reset to match Desktop graphics."
+        );
+        let reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(reopened.preferences(), model.preferences());
+    }
+
+    #[test]
+    fn nonrepresentative_api_conflict_fails_save_and_start() {
+        use portwyn_core::{DesktopProfile, GraphicsApiFamily};
+        let (mut model, root) = model();
+        let saved = std::fs::read_to_string(root.join("preferences.toml")).unwrap();
+        model.preferences.graphics.desktop = DesktopProfile::ZinkVenusKosmickrisp;
+        model
+            .preferences
+            .graphics
+            .api_stacks
+            .insert(GraphicsApiFamily::D3d11, "dxvk-kosmickrisp".to_owned());
+        model
+            .preferences
+            .graphics
+            .api_stacks
+            .insert(GraphicsApiFamily::OpenGl, "virgl-cgl".to_owned());
+        assert!(
+            model
+                .save()
+                .unwrap_err()
+                .to_string()
+                .contains("WineD3D · Apple OpenGL")
+        );
+        assert!(
+            crate::vm_service::validate_start_settings(
+                model.preferences(),
+                model.selected_graphics_stack().unwrap()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("WineD3D · Apple OpenGL")
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("preferences.toml")).unwrap(),
+            saved
+        );
+    }
+
+    #[test]
+    fn typed_disk_sizes_are_bounded_and_kept_exactly() {
+        let (mut model, _root) = model();
+        assert!(model.set_disk_size_gib(DISK_SIZE_MIN_GIB - 1).is_err());
+        assert!(model.set_disk_size_gib(DISK_SIZE_MAX_GIB + 1).is_err());
+        model.set_disk_size_gib(559).unwrap();
+        assert_eq!(model.disk_size_gib(), 559);
+        assert_eq!(
+            model.disk_size_choice_labels()[model.selected_disk_size_index()],
+            "600 GB (Custom)"
+        );
+    }
+
+    #[test]
+    fn earlier_standard_moves_to_automatic_once_and_a_later_choice_stays() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let mut earlier = AppPreferences::default();
+        earlier.display.retina_scale = Some(RetinaScale::Standard);
+        PreferencesStore::new(root.clone())
+            .unwrap()
+            .save_app(&earlier)
+            .unwrap();
+        let open = || SettingsModel::open(root.clone(), &default_catalogue_path().unwrap());
+        let mut model = open().unwrap();
+        assert_eq!(model.preferences().display.retina_scale, None);
+        model
+            .change_and_save(|model| {
+                model.preferences.display.retina_scale = Some(RetinaScale::Standard);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            open().unwrap().preferences().display.retina_scale,
+            Some(RetinaScale::Standard)
+        );
+    }
+
+    #[test]
+    fn interface_scale_offers_automatic_first_and_says_what_it_picked() {
+        let directory = tempdir().unwrap();
+        // A fresh install saves Automatic, which is a missing key.
+        let fresh = SettingsModel::open(
+            directory.path().to_path_buf(),
+            &default_catalogue_path().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fresh.preferences().display.retina_scale, None);
+        assert!(
+            !std::fs::read_to_string(directory.path().join("preferences.toml"))
+                .unwrap()
+                .contains("retina_scale")
+        );
+
+        let (mut model, _) = model();
+        assert_eq!(
+            SettingsModel::retina_scale_labels(),
+            ["Automatic", "Retina (2×)", "Standard (1×)"]
+        );
+        assert_eq!(model.selected_retina_scale_index(), 0);
+        assert_eq!(
+            model.retina_scale_detail(RetinaScale::Retina),
+            "Retina (2×) on this display"
+        );
+        assert_eq!(
+            model.retina_scale_detail(RetinaScale::Standard),
+            "Standard (1×) on this display"
+        );
+        for (index, scale) in [
+            (1, Some(RetinaScale::Retina)),
+            (2, Some(RetinaScale::Standard)),
+            (0, None),
+        ] {
+            model
+                .change_and_save(|model| model.select_retina_scale(index))
+                .unwrap();
+            assert_eq!(model.preferences().display.retina_scale, scale);
+            assert_eq!(model.selected_retina_scale_index(), index);
+            if scale.is_some() {
+                assert_eq!(
+                    model.retina_scale_detail(RetinaScale::Retina),
+                    "Size of text and controls"
+                );
+            }
+        }
+        assert!(model.select_retina_scale(3).is_err());
+    }
+
+    #[test]
+    fn fixed_sizes_apply_only_to_fixed_resolution() {
+        let (mut model, _) = model();
+        assert_eq!(
+            model.preferences().display.resize_policy,
+            ResizePolicy::FollowWindow
+        );
+        assert!(model.resolution_follows_window());
+        model.select_resize_policy(1).unwrap();
+        assert!(!model.resolution_follows_window());
+    }
+
+    #[test]
+    fn resolution_choices_reach_the_mac_display_native_size() {
+        let directory = tempdir().unwrap();
+        let mut model = SettingsModel::open_with_host(
+            directory.path().to_owned(),
+            &default_catalogue_path().unwrap(),
+            HostResources {
+                display_pixels: Some((3024, 1964)),
+                ..TEST_HOST
+            },
+        )
+        .unwrap();
+        let labels = model.resolution_choice_labels();
+        assert_eq!(labels.first().unwrap(), "1280 × 720");
+        assert_eq!(labels.last().unwrap(), "3024 × 1964 (This Display)");
+        assert!(labels.contains(&"2880 × 1800".to_owned()));
+        assert!(!labels.iter().any(|label| label.starts_with("3200 × 1800")));
+        model.select_resolution(labels.len() - 1).unwrap();
+        assert_eq!(
+            (
+                model.preferences.display.width,
+                model.preferences.display.height
+            ),
+            (3024, 1964)
+        );
+        assert_eq!(model.selected_resolution_index(), labels.len() - 1);
+    }
+
+    #[test]
+    fn display_refresh_names_the_rate_automatic_uses() {
+        let (mut model, _root) = model();
+        let hz = model.preferences().display.refresh_hz();
+        assert!(
+            model
+                .refresh_detail(true)
+                .starts_with(&format!("{hz} Hz now"))
+        );
+        assert_eq!(
+            model.refresh_detail(false),
+            "Follows your display when Portwyn starts"
+        );
+        model.select_refresh_target(3).unwrap();
+        assert_eq!(model.refresh_detail(true), "Applies right away");
+    }
+
+    #[test]
+    fn a_native_size_off_the_guest_grid_is_aligned() {
+        let directory = tempdir().unwrap();
+        let model = SettingsModel::open_with_host(
+            directory.path().to_owned(),
+            &default_catalogue_path().unwrap(),
+            HostResources {
+                cores: 8,
+                display_pixels: Some((1366, 769)),
+                ..TEST_HOST
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            model.resolution_choice_labels(),
+            ["1280 × 720", "1360 × 768 (This Display)"]
+        );
+    }
+
+    #[test]
+    fn custom_resolution_and_disk_choices_are_exact_and_persist() {
+        let (mut model, root) = model();
+        model.preferences.display.width = 1600;
+        model.preferences.display.height = 900;
+        model.preferences.vm.disk_gib = 96;
+        assert_eq!(
+            model.resolution_choice_labels()[model.selected_resolution_index()],
+            "1600 × 900 (custom)"
+        );
+        assert_eq!(
+            model.disk_size_choice_labels()[model.selected_disk_size_index()],
+            "103 GB (Custom)"
+        );
+        model
+            .select_resolution(model.selected_resolution_index())
+            .unwrap();
+        model
+            .select_disk_size(model.selected_disk_size_index())
+            .unwrap();
+        model
+            .change_and_save(|model| model.select_audio(0))
+            .unwrap();
+        let reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(
+            (
+                reopened.preferences.display.width,
+                reopened.preferences.display.height,
+                reopened.preferences.vm.disk_gib
+            ),
+            (1600, 900, 96)
+        );
+        assert_eq!(
+            reopened.resolution_choice_labels()[reopened.selected_resolution_index()],
+            "1600 × 900 (custom)"
+        );
+        assert_eq!(
+            reopened.disk_size_choice_labels()[reopened.selected_disk_size_index()],
+            "103 GB (Custom)"
+        );
+    }
+
+    #[test]
+    fn local_network_access_defaults_off_and_persists() {
+        let (mut model, root) = model();
+        assert_eq!(model.selected_local_network_index(), 0);
+        model.select_desktop_profile(1).unwrap();
+        model
+            .change_and_save(|model| model.select_local_network(1))
+            .unwrap();
+        assert!(model.select_local_network(2).is_err());
+        let reopened =
+            SettingsModel::open(root.clone(), &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(reopened.selected_local_network_index(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn developer_access_defaults_off_and_persists_both_switches() {
+        let (mut model, root) = model();
+        assert_eq!(model.selected_developer_ssh_index(), 0);
+        assert_eq!(model.selected_developer_console_index(), 0);
+        model.select_desktop_profile(1).unwrap();
+        model
+            .change_and_save(|model| model.select_developer_ssh(1))
+            .unwrap();
+        model
+            .change_and_save(|model| model.select_developer_console(1))
+            .unwrap();
+        assert!(model.select_developer_ssh(2).is_err());
+        assert!(model.select_developer_console(2).is_err());
+        let reopened =
+            SettingsModel::open(root.clone(), &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(reopened.selected_developer_ssh_index(), 1);
+        assert_eq!(reopened.selected_developer_console_index(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rc2_policy_rejects_unqualified_settings_without_saving_them() {
+        let root = tempdir().unwrap();
+        let catalogue = root.path().join("graphics-catalogue.toml");
+        std::fs::copy(default_catalogue_path().unwrap(), &catalogue).unwrap();
+        std::fs::write(
+            root.path().join("prerelease-settings.json"),
+            include_str!("../tests/fixtures/settings-policy.json"),
+        )
+        .unwrap();
+        let mut model = SettingsModel::open(root.path().join("data"), &catalogue).unwrap();
+        let capabilities: portwyn_core::RuntimeCapabilities =
+            serde_json::from_str(include_str!("../tests/fixtures/example-capabilities.json"))
+                .unwrap();
+        model.set_capabilities(Some(&capabilities));
+        // Retain the saved 2560x1440 Retina preference.
+        model.preferences.display.width = 2560;
+        model.preferences.display.height = 1440;
+        model.preferences.display.retina_scale = Some(portwyn_core::RetinaScale::Retina);
+        model.preferences.display.fixed_refresh_hz = Some(60);
+        // ...and the then-fixed 4-core/8 GiB VM with verbose game logs.
+        model.preferences.vm.cpus = 4;
+        model.preferences.vm.memory_mib = 8192;
+        model.preferences.vm.game_logs = portwyn_core::GameLogs::Verbose;
+        model.save().unwrap();
+        let before = model.preferences.clone();
+        assert!(
+            model
+                .change_and_save(|model| model.select_cpu_cores(1))
+                .is_err()
+        );
+        assert!(
+            model
+                .change_and_save(|model| model.select_memory(3))
+                .is_err()
+        );
+        assert!(
+            model
+                .change_and_save(|model| model.switch_desktop_profile(1))
+                .unwrap_err()
+                .to_string()
+                .contains("isn’t ready for games")
+        );
+        assert_eq!(model.preferences, before);
+        assert!(
+            model
+                .change_and_save(|model| model.select_retina_scale(0))
+                .is_err()
+        );
+        assert!(
+            model
+                .change_and_save(|model| model.select_graphics_option("drawable-count", 0))
+                .is_err()
+        );
+        assert!(
+            model
+                .change_and_save(|model| model.select_fex_cache_policy(0))
+                .is_err()
+        );
+        assert!(
+            model
+                .change_and_save(
+                    |model| model.select_api_stack(portwyn_core::GraphicsApiFamily::D3d11, 0)
+                )
+                .is_err()
+        );
+        assert_eq!(model.preferences, before);
+        assert!(
+            model
+                .api_stack_choices(portwyn_core::GraphicsApiFamily::Vulkan)
+                .is_empty()
+        );
+        assert_eq!(
+            model
+                .api_stack_choices(portwyn_core::GraphicsApiFamily::D3d11)
+                .len(),
+            1
+        );
+        for index in 0..4 {
+            model
+                .change_and_save(|model| model.select_clipboard(index))
+                .unwrap();
+        }
+        assert_eq!(model.store.load_app().unwrap(), model.preferences);
+        assert!(model.acceptance_inventory().unwrap()["prerelease_policy"].is_object());
+    }
+
+    #[test]
+    fn test_all_policy_seeds_zink_but_respects_live_quarantines() {
+        let root = tempdir().unwrap();
+        let catalogue = root.path().join("graphics-catalogue.toml");
+        std::fs::copy(default_catalogue_path().unwrap(), &catalogue).unwrap();
+        std::fs::write(
+            root.path().join("prerelease-settings.json"),
+            include_str!("../../../config/prerelease-settings-test-all.json"),
+        )
+        .unwrap();
+        let mut model = SettingsModel::open(root.path().join("data"), &catalogue).unwrap();
+        assert_eq!(
+            model.preferences.graphics.desktop,
+            portwyn_core::DesktopProfile::ZinkVenusKosmickrisp
+        );
+        let capabilities: portwyn_core::RuntimeCapabilities =
+            serde_json::from_str(include_str!("../tests/fixtures/example-capabilities.json"))
+                .unwrap();
+        model.set_capabilities(Some(&capabilities));
+        model.save().unwrap();
+        assert!(
+            !model
+                .api_stack_choices(portwyn_core::GraphicsApiFamily::D3d11)
+                .is_empty()
+        );
+        assert!(model.choice_unavailable_reason("desktop", 1).is_none());
+        assert!(model.choice_unavailable_reason("input", 0).is_some());
+        assert!(model.choice_unavailable_reason("input", 1).is_none());
+        model
+            .change_and_save(|model| model.select_retina_scale(0))
+            .unwrap();
+        model
+            .change_and_save(|model| model.select_fex_cache_policy(1))
+            .unwrap();
+    }
+
+    #[test]
+    fn cgl_desktop_offers_dxvk_for_d3d11() {
+        use portwyn_core::GraphicsApiFamily;
+        let (mut model, _) = model();
+        model.select_desktop_profile(1).unwrap();
+        let capabilities: portwyn_core::RuntimeCapabilities =
+            serde_json::from_str(include_str!("../tests/fixtures/example-capabilities.json"))
+                .unwrap();
+        model.set_capabilities(Some(&capabilities));
+        // the CGL desktop imports Venus frames.
+        let choices = model.api_stack_choices(GraphicsApiFamily::D3d11);
+        assert!(choices.iter().any(|stack| stack.transport == "venus"));
+        assert!(
+            choices
+                .iter()
+                .all(|stack| stack.transport != "virgl" || stack.host_target == "cgl")
+        );
+        assert!(
+            model
+                .api_unavailable_reason(GraphicsApiFamily::D3d11)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rejected_settings_action_restores_live_and_saved_preferences() {
+        let (mut model, root) = model();
+        model.select_desktop_profile(1).unwrap();
+        model.save().unwrap();
+        let previous = model.preferences().clone();
+        // The desktop needs virtual input devices, so Input Off is rejected.
+        assert!(
+            model
+                .change_and_save(|model| model.select_input(0))
+                .is_err()
+        );
+        assert_eq!(model.preferences(), &previous);
+        let reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(reopened.preferences(), &previous);
+    }
+
+    #[test]
+    fn save_rejects_desktop_transport_conflicts_before_persistence() {
+        let (mut model, root) = model();
+        let saved = std::fs::read_to_string(root.join("preferences.toml")).unwrap();
+        model.select_desktop_profile(1).unwrap();
+        model
+            .preferences
+            .graphics
+            .api_stacks
+            .insert(portwyn_core::GraphicsApiFamily::D3d11, "dxmt".to_owned());
+        assert!(model.save().is_err(), "CGL desktop saved with DXMT");
+        assert_eq!(
+            std::fs::read_to_string(root.join("preferences.toml")).unwrap(),
+            saved
+        );
+        model.preferences.graphics.api_stacks.insert(
+            portwyn_core::GraphicsApiFamily::D3d11,
+            "virgl-cgl".to_owned(),
+        );
+        model.select_desktop_profile(2).unwrap();
+        assert!(
+            model.save().is_err(),
+            "Zink desktop saved with VirGL API stack"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("preferences.toml")).unwrap(),
+            saved
+        );
+    }
+
+    #[test]
+    fn desktop_input_off_is_rejected_without_changing_saved_preferences() {
+        let (mut model, root) = model();
+        model.switch_desktop_profile(2).unwrap();
+        model.save().unwrap();
+        let before = model.preferences().clone();
+        let error = model
+            .change_and_save(|model| model.select_input(0))
+            .unwrap_err();
+        assert!(error.to_string().contains("keyboard and mouse"));
+        assert_eq!(model.preferences(), &before);
+        let reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(reopened.preferences(), &before);
+    }
+
+    #[test]
+    fn every_desktop_switch_saves_a_boot_compatible_selection() {
+        for first in 1..=2 {
+            for second in 1..=2 {
+                let (mut model, root) = model();
+                model
+                    .change_and_save(|model| model.switch_desktop_profile(first))
+                    .unwrap();
+                let before = model.preferences().clone();
+                model
+                    .change_and_save(|model| model.switch_desktop_profile(second))
+                    .unwrap();
+                assert_eq!(model.selected_desktop_index(), second);
+                crate::vm_service::validate_desktop_stack(
+                    model.preferences(),
+                    model.selected_graphics_stack().unwrap(),
+                    &model.catalogue,
+                )
+                .unwrap();
+                if first == second {
+                    assert_eq!(model.preferences(), &before);
+                }
+                let reopened =
+                    SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+                assert_eq!(model.preferences(), reopened.preferences());
+            }
+        }
+    }
+
+    /// Synthetic policy control, never reported as probed hardware support.
+    /// Satisfy each launchable stack's declared capability contract so no
+    /// currently unavailable host lane can hide a route from the product test.
+    fn route_matrix_capabilities(
+        model: &SettingsModel,
+        synthetic: bool,
+    ) -> portwyn_core::RuntimeCapabilities {
+        let mut capabilities: portwyn_core::RuntimeCapabilities =
+            serde_json::from_str(include_str!("../tests/fixtures/example-capabilities.json"))
+                .unwrap();
+        if synthetic {
+            for stack in model
+                .catalogue
+                .stacks
+                .iter()
+                .filter(|stack| stack.launchable)
+            {
+                let backend = capabilities.backends.get_mut(&stack.backend).unwrap();
+                backend.available = true;
+                if !backend.translators.contains(&stack.translator) {
+                    backend.translators.push(stack.translator);
+                }
+                backend
+                    .features
+                    .extend(stack.requirements.backend_features.clone());
+                if let Some(vulkan) = backend.vulkan.as_mut() {
+                    let req = &stack.requirements;
+                    if let Some(minimum) = req.minimum_vulkan_api {
+                        vulkan.api_version = vulkan.api_version.max(minimum);
+                    }
+                    vulkan.features.extend(req.vulkan_features.clone());
+                    vulkan.extensions.extend(req.vulkan_extensions.clone());
+                    vulkan.properties.extend(req.vulkan_properties.clone());
+                    for (name, value) in &req.minimum_vulkan_limits {
+                        vulkan
+                            .limits
+                            .entry(name.clone())
+                            .and_modify(|old| *old = (*old).max(*value))
+                            .or_insert(*value);
+                    }
+                }
+            }
+        }
+        capabilities
+    }
+
+    #[test]
+    fn every_selectable_seven_api_route_product_is_boot_compatible() {
+        use portwyn_core::GraphicsApiFamily;
+        const APIS: [GraphicsApiFamily; 7] = [
+            GraphicsApiFamily::D3d8,
+            GraphicsApiFamily::D3d9,
+            GraphicsApiFamily::D3d10,
+            GraphicsApiFamily::D3d11,
+            GraphicsApiFamily::D3d12,
+            GraphicsApiFamily::OpenGl,
+            GraphicsApiFamily::Vulkan,
+        ];
+        fn walk(
+            model: &mut SettingsModel,
+            depth: usize,
+            seen: &mut std::collections::BTreeSet<(GraphicsApiFamily, String)>,
+        ) -> usize {
+            if depth == APIS.len() {
+                let stack = model.selected_graphics_stack().unwrap();
+                crate::vm_service::validate_desktop_stack(
+                    model.preferences(),
+                    stack,
+                    &model.catalogue,
+                )
+                .unwrap();
+                portwyn_core::resolve_session_host_vulkan_lane(
+                    &model.catalogue,
+                    model.preferences(),
+                    stack,
+                )
+                .unwrap();
+                return 1;
+            }
+            let api = APIS[depth];
+            let before = model.preferences.clone();
+            let mut count = 0;
+            let choices: Vec<_> = model
+                .api_stack_choices(api)
+                .iter()
+                .map(|s| s.id.clone())
+                .collect();
+            // Include Automatic and every visible route. Rejections are checked
+            // separately against the complete catalogue below.
+            for choice in 0..=choices.len() {
+                let offered = !choices.is_empty();
+                let result = model.select_api_stack(api, choice);
+                if offered {
+                    result.unwrap();
+                    if choice > 0 {
+                        seen.insert((api, choices[choice - 1].clone()));
+                    }
+                    count += walk(model, depth + 1, seen);
+                } else {
+                    assert!(result.is_err(), "disabled route accepted: {api:?}/{choice}");
+                    assert_eq!(model.preferences, before);
+                }
+                model.preferences = before.clone();
+            }
+            count
+        }
+        let mut total = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        for synthetic in [false, true] {
+            for desktop in 1..=2 {
+                let (mut model, root) = model();
+                model.switch_desktop_profile(desktop).unwrap();
+                let capabilities = route_matrix_capabilities(&model, synthetic);
+                model.set_capabilities(Some(&capabilities));
+                // Exercise all optional routes; don't let seeded choices hide a dimension.
+                model.preferences.graphics.api_stacks.clear();
+                let count = walk(&mut model, 0, &mut seen);
+                eprintln!(
+                    "synthetic={synthetic} desktop {desktop}: {count} selectable seven-API route combinations"
+                );
+                total += count;
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        }
+        let (model, root) = model();
+        for stack in model
+            .catalogue
+            .stacks
+            .iter()
+            .filter(|stack| stack.launchable && crate::vm_service::player_graphics_route(stack))
+        {
+            for api in &stack.requirements.api_families {
+                if !stack.api_blockers.contains_key(api)
+                    && crate::vm_service::player_api_route(stack, *api)
+                {
+                    assert!(
+                        seen.contains(&(*api, stack.id.clone())),
+                        "route missing from matrix: {api:?}/{}",
+                        stack.id
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(total > 1000, "route matrix unexpectedly shrank: {total}");
+    }
+
+    #[test]
+    fn compatibility_option_products_preserve_routes_and_host_lanes() {
+        fn check(model: &SettingsModel) -> usize {
+            let stack = model.selected_graphics_stack().unwrap();
+            resolve_graphics_preferences(&model.catalogue, model.preferences(), None).unwrap();
+            crate::vm_service::validate_desktop_stack(model.preferences(), stack, &model.catalogue)
+                .unwrap();
+            portwyn_core::resolve_session_host_vulkan_lane(
+                &model.catalogue,
+                model.preferences(),
+                stack,
+            )
+            .unwrap();
+            1
+        }
+        // Every pair of option values on every route: any two options that
+        // conflict show up, without walking the full product of all options.
+        fn option_pairs(model: &mut SettingsModel) -> usize {
+            let options: Vec<_> = model
+                .graphics_option_settings()
+                .unwrap()
+                .into_iter()
+                .filter(|option| option.supported)
+                .map(|option| (option.id, option.values.len()))
+                .collect();
+            let before = model.preferences.clone();
+            let mut count = check(model);
+            let mut select = |model: &mut SettingsModel, choices: &[(&str, usize)]| {
+                for &(id, choice) in choices {
+                    model.select_graphics_option(id, choice).unwrap();
+                    assert_eq!(
+                        model.preferences.graphics.api_stacks,
+                        before.graphics.api_stacks
+                    );
+                }
+                count += check(model);
+                model.preferences = before.clone();
+            };
+            for (first, (a, a_values)) in options.iter().enumerate() {
+                for a_choice in 0..*a_values {
+                    select(model, &[(a, a_choice)]);
+                    for (b, b_values) in &options[first + 1..] {
+                        for b_choice in 0..*b_values {
+                            select(model, &[(a, a_choice), (b, b_choice)]);
+                        }
+                    }
+                }
+            }
+            count
+        }
+        let mut count = 0;
+        for synthetic in [false, true] {
+            for desktop in 1..=2 {
+                let (mut model, root) = model();
+                model.switch_desktop_profile(desktop).unwrap();
+                let capabilities = route_matrix_capabilities(&model, synthetic);
+                model.set_capabilities(Some(&capabilities));
+                let ids: Vec<_> = model
+                    .api_stack_choices(portwyn_core::GraphicsApiFamily::D3d11)
+                    .iter()
+                    .map(|s| s.id.clone())
+                    .collect();
+                for id in ids {
+                    let before = model.preferences.clone();
+                    let choice = model
+                        .api_stack_choices(portwyn_core::GraphicsApiFamily::D3d11)
+                        .iter()
+                        .position(|s| s.id == id)
+                        .unwrap()
+                        + 1;
+                    model
+                        .select_api_stack(portwyn_core::GraphicsApiFamily::D3d11, choice)
+                        .unwrap();
+                    count += option_pairs(&mut model);
+                    model.preferences = before;
+                }
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        }
+        eprintln!("{count} route/compatibility-option products");
+        assert!(count >= 1000);
+    }
+
+    /// `base`, plus each choice of one field and of every two fields.
+    fn value_pairs(sizes: &[usize], base: &[usize]) -> Vec<Vec<usize>> {
+        let mut combinations = vec![base.to_vec()];
+        for first in 0..sizes.len() {
+            for second in first + 1..sizes.len() {
+                for a in 0..sizes[first] {
+                    for b in 0..sizes[second] {
+                        let mut combination = base.to_vec();
+                        combination[first] = a;
+                        combination[second] = b;
+                        combinations.push(combination);
+                    }
+                }
+            }
+        }
+        combinations
+    }
+
+    #[test]
+    fn non_graphics_picker_product_round_trips_for_each_desktop() {
+        const INPUT: usize = 9;
+        type Selector = fn(&mut SettingsModel, usize) -> Result<()>;
+        let fields: &[(usize, Selector)] = &[
+            (
+                SettingsModel::resolution_labels().len(),
+                SettingsModel::select_resolution,
+            ),
+            (
+                SettingsModel::retina_scale_labels().len(),
+                SettingsModel::select_retina_scale,
+            ),
+            (
+                SettingsModel::fullscreen_labels().len(),
+                SettingsModel::select_fullscreen,
+            ),
+            (
+                SettingsModel::resize_policy_labels().len(),
+                SettingsModel::select_resize_policy,
+            ),
+            (
+                SettingsModel::refresh_target_labels().len(),
+                SettingsModel::select_refresh_target,
+            ),
+            (3, SettingsModel::select_cpu_cores),
+            (1, SettingsModel::select_memory),
+            (
+                SettingsModel::enabled_labels().len(),
+                SettingsModel::select_networking,
+            ),
+            (
+                SettingsModel::enabled_labels().len(),
+                SettingsModel::select_audio,
+            ),
+            (
+                SettingsModel::enabled_labels().len(),
+                SettingsModel::select_input,
+            ),
+            (
+                SettingsModel::clipboard_labels().len(),
+                SettingsModel::select_clipboard,
+            ),
+            (
+                SettingsModel::fex_cache_policy_labels().len(),
+                SettingsModel::select_fex_cache_policy,
+            ),
+            (
+                SettingsModel::disk_size_labels().len(),
+                SettingsModel::select_disk_size,
+            ),
+            (
+                SettingsModel::game_log_labels().len(),
+                SettingsModel::select_game_logs,
+            ),
+        ];
+        let count = fields.iter().map(|(count, _)| count).product::<usize>();
+        assert_eq!(count, 331_776);
+        // Every pair of values across two pickers, others at a valid base:
+        // pickers that conflict show up without walking all 331,776 products.
+        let mut base = vec![0; fields.len()];
+        base[INPUT] = 1;
+        let sizes: Vec<_> = fields.iter().map(|(size, _)| *size).collect();
+        let combinations = value_pairs(&sizes, &base);
+        for desktop in 1..=2 {
+            let (mut model, _) = model();
+            model.switch_desktop_profile(desktop).unwrap();
+            for combination in &combinations {
+                for (field, (&choice, (_, select))) in combination.iter().zip(fields).enumerate() {
+                    if field == INPUT && choice == 0 {
+                        // Rejected UI value still gets schema round-trip coverage.
+                        assert!(select(&mut model, 0).is_err());
+                        model.preferences.vm.input = false;
+                    } else {
+                        select(&mut model, choice).unwrap();
+                    }
+                }
+                model.preferences().validate().unwrap();
+                let validation = crate::vm_service::validate_desktop_stack(
+                    model.preferences(),
+                    model.selected_graphics_stack().unwrap(),
+                    &model.catalogue,
+                );
+                if model.preferences.vm.input {
+                    validation.unwrap();
+                } else {
+                    assert!(
+                        validation
+                            .unwrap_err()
+                            .to_string()
+                            .contains("keyboard and mouse")
+                    );
+                }
+                let source = model.preferences().to_toml().unwrap();
+                assert_eq!(
+                    AppPreferences::from_toml(&source).unwrap(),
+                    *model.preferences()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_folders_add_name_toggle_remove_and_persist() {
+        let (mut model, root) = model();
+        assert_eq!(model.shared_folder_labels(), ["No shared folders"]);
+        let games = PathBuf::from("/Volumes/Games/PortwynTestGames");
+        assert_eq!(model.add_shared_folder(games.clone()).unwrap(), 0);
+        assert!(
+            model.add_shared_folder(games.clone()).is_err(),
+            "duplicate path"
+        );
+        let other = PathBuf::from("/Volumes/Other/PortwynTestGames");
+        assert_eq!(model.add_shared_folder(other).unwrap(), 1);
+        assert!(model.add_shared_folder(PathBuf::from("relative")).is_err());
+        assert_eq!(
+            model.shared_folder_access_index(1),
+            1,
+            "new shares start read only"
+        );
+        model.select_shared_folder_access(0, 0).unwrap();
+        assert_eq!(model.shared_folder_access_index(0), 0);
+        assert_eq!(
+            model.shared_folder_labels(),
+            [
+                "/mnt/mac/Shared/PortwynTestGames — /Volumes/Games/PortwynTestGames",
+                "/mnt/mac/Shared/PortwynTestGames-2 — /Volumes/Other/PortwynTestGames (read only)",
+            ]
+        );
+        model.save().unwrap();
+        let reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(
+            reopened.preferences().vm.shared_folders,
+            model.preferences().vm.shared_folders
+        );
+        model.remove_shared_folder(0).unwrap();
+        assert_eq!(
+            model.preferences().vm.shared_folders[0].name,
+            "PortwynTestGames-2"
+        );
+        assert!(model.remove_shared_folder(5).is_err());
+        assert!(model.select_shared_folder_access(0, 2).is_err());
+    }
+
+    #[test]
+    fn current_guest_report_reaches_the_zink_session_api_picker() {
+        use crate::vm_output::VmOutputIngress;
+        use portwyn_core::{DesktopProfile, GraphicsApiFamily, RuntimeCapabilities};
+        use std::io::Cursor;
+
+        let payload = include_str!("../tests/fixtures/example-capabilities.json");
+        let source = format!("PORTWYN_CAPABILITIES_REPORT:{}\n", payload.trim());
+        let mut ingress = VmOutputIngress::new(std::io::empty(), Cursor::new(source));
+        let lines = ingress.drain_after_process_exit();
+        let report = lines
+            .iter()
+            .find_map(|line| line.line.strip_prefix("PORTWYN_CAPABILITIES_REPORT:"))
+            .expect("the guest report must reach the controller intact");
+        let capabilities: RuntimeCapabilities = serde_json::from_str(report).unwrap();
+        let (mut model, _root) = model();
+        model.preferences.graphics.desktop = DesktopProfile::ZinkVenusKosmickrisp;
+        model.set_capabilities(Some(&capabilities));
+        assert!(
+            model
+                .api_stack_choices(GraphicsApiFamily::D3d11)
+                .iter()
+                .any(|stack| stack.id == "dxvk-kosmickrisp")
+        );
+    }
+
+    #[test]
+    fn api_picker_shows_defaults_then_refines_with_guest_capabilities() {
+        use portwyn_core::{GraphicsApiFamily, RuntimeCapabilities};
+        let (mut model, root) = model();
+        assert!(
+            model
+                .api_stack_choices(GraphicsApiFamily::D3d11)
+                .iter()
+                .any(|s| s.id == "dxvk-kosmickrisp")
+        );
+        let mut capabilities: RuntimeCapabilities =
+            serde_json::from_str(include_str!("../tests/fixtures/example-capabilities.json"))
+                .unwrap();
+        capabilities
+            .backends
+            .get_mut(&portwyn_core::GraphicsBackend::ZinkVenusKosmicKrisp)
+            .unwrap()
+            .available = false;
+        capabilities
+            .backends
+            .get_mut(&portwyn_core::GraphicsBackend::NeptuneDxmt)
+            .unwrap()
+            .features
+            .retain(|feature| feature != "arm64ec");
+        model.set_capabilities(Some(&capabilities));
+        assert!(
+            !model
+                .api_stack_choices(GraphicsApiFamily::D3d11)
+                .iter()
+                .any(|stack| stack.id == "dxmt")
+        );
+        capabilities
+            .backends
+            .get_mut(&portwyn_core::GraphicsBackend::NeptuneDxmt)
+            .unwrap()
+            .features
+            .push("arm64ec".to_owned());
+        model.set_capabilities(Some(&capabilities));
+        let index = model
+            .api_stack_choices(GraphicsApiFamily::D3d11)
+            .iter()
+            .position(|stack| stack.id == "dxvk-kosmickrisp")
+            .unwrap()
+            + 1;
+        model
+            .select_api_stack(GraphicsApiFamily::D3d11, index)
+            .unwrap();
+        model.save().unwrap();
+        assert_eq!(
+            model
+                .preferences()
+                .graphics
+                .stack_for_api(GraphicsApiFamily::D3d11),
+            Some("dxvk-kosmickrisp")
+        );
+        assert_eq!(
+            model.preferences().graphics.desktop,
+            portwyn_core::DesktopProfile::Unselected
+        );
+        let text = std::fs::read_to_string(root.join("preferences.toml")).unwrap();
+        assert!(!text.contains("\nstack ="));
+        assert!(
+            !model
+                .api_stack_choices(GraphicsApiFamily::OpenGl)
+                .iter()
+                .any(|stack| stack.id == "wined3d-zink-kosmickrisp")
+        );
+        let vulkan = capabilities.backends[&portwyn_core::GraphicsBackend::VenusMoltenVk]
+            .vulkan
+            .clone();
+        let zink = capabilities
+            .backends
+            .get_mut(&portwyn_core::GraphicsBackend::ZinkVenusKosmicKrisp)
+            .unwrap();
+        zink.available = true;
+        zink.features = vec![
+            "opengl".to_owned(),
+            "vulkan".to_owned(),
+            "virtio-gpu".to_owned(),
+        ];
+        zink.vulkan = vulkan;
+        zink.translators = vec![portwyn_core::ApiTranslator::WineD3d];
+        model.set_capabilities(Some(&capabilities));
+        assert!(
+            model
+                .api_stack_choices(GraphicsApiFamily::OpenGl)
+                .iter()
+                .any(|stack| stack.id == "wined3d-zink-kosmickrisp")
+        );
+    }
+
+    #[test]
+    fn live_failures_are_filtered_and_profile_switch_resets_neptune() {
+        use portwyn_core::GraphicsApiFamily;
+        let (mut model, _) = model();
+        let capabilities =
+            serde_json::from_str(include_str!("../tests/fixtures/example-capabilities.json"))
+                .unwrap();
+        model.set_capabilities(Some(&capabilities));
+        model.select_desktop_profile(2).unwrap();
+        model
+            .preferences
+            .graphics
+            .api_stacks
+            .insert(GraphicsApiFamily::D3d11, "dxmt".into());
+        model
+            .preferences
+            .graphics
+            .api_stacks
+            .insert(GraphicsApiFamily::D3d9, "wined3d-llvmpipe".into());
+        model.switch_desktop_profile(1).unwrap();
+        assert_eq!(
+            model.preferences.graphics.api_stacks[&GraphicsApiFamily::D3d11],
+            "dxvk-kosmickrisp"
+        );
+        assert!(
+            !model
+                .api_stack_choices(GraphicsApiFamily::D3d11)
+                .iter()
+                .any(|s| s.id == "dxmt")
+        );
+        assert_eq!(
+            model.preferences.graphics.api_stacks[&GraphicsApiFamily::D3d9],
+            "dxvk-kosmickrisp"
+        );
+        assert!(
+            !model
+                .api_stack_choices(GraphicsApiFamily::D3d9)
+                .iter()
+                .any(|s| s.id == "wined3d-llvmpipe")
+        );
+        model
+            .preferences
+            .graphics
+            .api_stacks
+            .insert(GraphicsApiFamily::D3d9, "wined3d-llvmpipe".into());
+        assert!(model.save().is_err(), "save accepted a software route");
+        model
+            .preferences
+            .graphics
+            .api_stacks
+            .insert(GraphicsApiFamily::D3d9, "dxvk-kosmickrisp".into());
+        model.switch_desktop_profile(2).unwrap();
+        assert!(
+            !model
+                .api_stack_choices(GraphicsApiFamily::D3d9)
+                .iter()
+                .any(|s| s.id == "wined3d-llvmpipe")
+        );
+        assert!(
+            model
+                .api_stack_choices(GraphicsApiFamily::D3d11)
+                .iter()
+                .any(|s| s.id == "dxmt")
+        );
+    }
+
+    #[test]
+    fn api_choices_allow_another_host_driver_per_process() {
+        use portwyn_core::GraphicsApiFamily;
+        let (mut model, _) = model();
+        model
+            .preferences
+            .graphics
+            .api_stacks
+            .insert(GraphicsApiFamily::D3d11, "dxvk-moltenvk".to_owned());
+        let find = |id: &str| model.catalogue.stacks.iter().find(|s| s.id == id).unwrap();
+        assert!(model.api_choice_is_session_compatible(
+            GraphicsApiFamily::D3d12,
+            find("wine-vkd3d-moltenvk"),
+        ));
+        // each process names its own host Vulkan driver.
+        assert!(model.api_choice_is_session_compatible(
+            GraphicsApiFamily::D3d12,
+            find("wine-vkd3d-kosmickrisp"),
+        ));
+        assert!(model.api_choice_is_session_compatible(
+            GraphicsApiFamily::OpenGl,
+            find("wined3d-zink-kosmickrisp"),
+        ));
+    }
+
+    /// What the question after a failure can offer. Without another option it
+    /// isn't asked: OpenGL has only one on the Zink desktop.
+    #[test]
+    fn a_failed_option_is_replaced_only_by_one_this_desktop_runs() {
+        use portwyn_core::GraphicsApiFamily as Api;
+        let (mut model, _) = model();
+        model.bundled_cgl = true;
+        model.catalogue = crate::bundle_resources::product_catalogue()
+            .unwrap()
+            .as_ref()
+            .clone()
+            .into();
+        let other = |model: &SettingsModel, api, failed| {
+            let choices: Vec<_> = model
+                .api_stack_choices(api)
+                .into_iter()
+                .map(|s| (s.id.clone(), s.label.clone()))
+                .collect();
+            crate::game_settings::coherent_alternative(&choices, failed, api, &[], [""; 3])
+                .map(str::to_owned)
+        };
+        model.select_desktop_profile(2).unwrap();
+        // This report has no MoltenVK.
+        let capabilities = route_matrix_capabilities(&model, false);
+        model.set_capabilities(Some(&capabilities));
+        let d3d9 = other(&model, Api::D3d9, "dxvk-kosmickrisp");
+        assert_eq!(d3d9.as_deref(), Some("wined3d-zink-kosmickrisp"));
+        assert_eq!(other(&model, Api::Vulkan, "venus-kosmickrisp"), None);
+        let capabilities = route_matrix_capabilities(&model, true);
+        model.set_capabilities(Some(&capabilities));
+        for api in [Api::D3d8, Api::D3d9, Api::D3d10] {
+            let found = other(&model, api, "dxvk-kosmickrisp");
+            assert_eq!(found.as_deref(), Some("dxvk-moltenvk"), "{api:?}");
+        }
+        let vulkan = other(&model, Api::Vulkan, "venus-kosmickrisp");
+        assert_eq!(vulkan.as_deref(), Some("venus-moltenvk"));
+        assert_eq!(other(&model, Api::OpenGl, "wined3d-zink-kosmickrisp"), None);
+        model.select_desktop_profile(1).unwrap();
+        let gl = other(&model, Api::OpenGl, "virgl-cgl");
+        assert_eq!(gl.as_deref(), Some("wined3d-zink-kosmickrisp"));
+    }
+
+    #[test]
+    fn zink_desktop_offers_moltenvk_but_filters_legacy_gl_choices() {
+        use portwyn_core::GraphicsApiFamily;
+        let (mut model, _) = model();
+        model.select_desktop_profile(2).unwrap();
+        let find = |id: &str| model.catalogue.stacks.iter().find(|s| s.id == id).unwrap();
+        assert!(
+            model.api_choice_is_session_compatible(
+                GraphicsApiFamily::D3d11,
+                find("dxvk-kosmickrisp"),
+            )
+        );
+        assert!(
+            model
+                .api_choice_is_session_compatible(GraphicsApiFamily::D3d11, find("dxvk-moltenvk"),)
+        );
+        assert!(
+            !model.api_choice_is_session_compatible(GraphicsApiFamily::OpenGl, find("virgl-cgl"),)
+        );
+    }
+
+    #[test]
+    fn graphics_menus_show_plain_choices_and_mark_portwyns_pick() {
+        use portwyn_core::GraphicsApiFamily;
+        let (mut model, _) = model();
+        let capabilities: portwyn_core::RuntimeCapabilities =
+            serde_json::from_str(include_str!("../tests/fixtures/example-capabilities.json"))
+                .unwrap();
+        model.set_capabilities(Some(&capabilities));
+        model.select_desktop_profile(2).unwrap();
+        let api = GraphicsApiFamily::D3d11;
+        let labels = model.api_stack_labels(api);
+        let details = model.api_stack_details(api);
+        assert_eq!(labels.len(), details.len());
+        assert!(labels.len() > 1);
+        for (index, label) in labels.iter().enumerate() {
+            assert!(
+                label.starts_with(&format!("Option {}", index + 1)),
+                "{label}"
+            );
+            for name in ["DXVK", "DXMT", "KosmicKrisp", "MoltenVK", "WineD3D", "Zink"] {
+                assert!(!label.contains(name), "{label}");
+            }
+        }
+        let recommended: Vec<_> = labels
+            .iter()
+            .filter(|l| l.ends_with("(Recommended)"))
+            .collect();
+        assert_eq!(recommended.len(), 1);
+        let index = labels
+            .iter()
+            .position(|l| l.ends_with("(Recommended)"))
+            .unwrap();
+        assert_eq!(details[index], "DXVK · KosmicKrisp");
+        assert_eq!(
+            model.api_stack_choices(api)[index].id,
+            recommended_api_stack(api).unwrap()
+        );
+        assert_eq!(SettingsModel::desktop_labels()[2], "Standard (Recommended)");
+    }
+
+    #[test]
+    fn unavailable_saved_api_choice_is_hidden_and_preserved_until_capabilities_arrive() {
+        use portwyn_core::GraphicsApiFamily;
+        let (mut model, _) = model();
+        model.preferences.graphics.api_stacks.insert(
+            GraphicsApiFamily::OpenGl,
+            "wined3d-zink-kosmickrisp".to_owned(),
+        );
+        assert!(!model.api_stack_labels(GraphicsApiFamily::OpenGl).is_empty());
+        assert_eq!(
+            model
+                .preferences
+                .graphics
+                .stack_for_api(GraphicsApiFamily::OpenGl),
+            Some("wined3d-zink-kosmickrisp")
+        );
+        // Merely presenting defaults preserves the unavailable saved choice.
+        assert_eq!(
+            model
+                .preferences
+                .graphics
+                .stack_for_api(GraphicsApiFamily::OpenGl),
+            Some("wined3d-zink-kosmickrisp")
+        );
+    }
+
+    #[test]
+    fn opengl_desktop_requires_an_explicit_saved_choice() {
+        let (mut model, root) = model();
+        assert_eq!(model.selected_desktop_index(), 0);
+        model.select_desktop_profile(1).unwrap();
+        model.save().unwrap();
+        let reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(reopened.selected_desktop_index(), 1);
+        assert!(model.select_desktop_profile(3).is_err());
+    }
+
+    #[test]
+    fn experimental_zink_desktop_round_trips_without_changing_api_choices() {
+        let (mut model, root) = model();
+        model.preferences.graphics.api_stacks.insert(
+            portwyn_core::GraphicsApiFamily::D3d11,
+            "dxvk-kosmickrisp".to_owned(),
+        );
+        let api_choices = model.preferences.graphics.api_stacks.clone();
+        model.select_desktop_profile(2).unwrap();
+        model.save().unwrap();
+        let reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(reopened.selected_desktop_index(), 2);
+        assert_eq!(reopened.preferences.graphics.api_stacks, api_choices);
+    }
+
+    #[test]
+    fn zink_desktop_keeps_moltenvk_choices_without_rewriting_them() {
+        let (mut model, root) = model();
+        model.select_desktop_profile(2).unwrap();
+        model.save().unwrap();
+        let reopened = SettingsModel::open(root, &default_catalogue_path().unwrap()).unwrap();
+        assert_eq!(reopened.selected_desktop_index(), 2);
+        assert_eq!(
+            reopened.preferences.graphics.api_stacks,
+            model.preferences.graphics.api_stacks
+        );
+    }
+
+    #[test]
+    fn changes_are_typed_and_saved_through_the_shared_store() {
+        let (mut model, root) = model();
+        let initial = model.display_summary();
+        model.select_resolution(1).unwrap();
+        model.select_retina_scale(1).unwrap();
+        model.select_fullscreen(1).unwrap();
+        model.select_resize_policy(1).unwrap();
+        model.select_refresh_target(3).unwrap();
+        model.select_graphics_stack(0).unwrap();
+        model.select_graphics_option("drawable-count", 0).unwrap();
+        model.select_cpu_cores(1).unwrap();
+        model.select_networking(0).unwrap();
+        model.select_audio(0).unwrap();
+        model.save().unwrap();
+        assert_ne!(model.display_summary(), initial);
+        assert!(model.graphics_summary().unwrap().contains('/'));
+        let saved = std::fs::read_to_string(root.join("preferences.toml")).unwrap();
+        let restored = AppPreferences::from_toml(&saved).unwrap();
+        assert!(restored.display.fullscreen);
+        assert_eq!(restored.display.fixed_refresh_hz, Some(120));
+        assert_ne!(restored.vm.cpus, 4);
+        assert!(!restored.vm.audio);
+        assert!(restored.vm.input);
+    }
+
+    #[test]
+    fn picker_selects_only_catalogue_stacks() {
+        let (mut model, _root) = model();
+        assert_eq!(model.graphics_stack_labels().len(), 18);
+        let index = model
+            .catalogue
+            .stacks
+            .iter()
+            .position(|s| s.id == "dxmt")
+            .unwrap();
+        model.select_graphics_stack(index).unwrap();
+        assert_eq!(model.selected_graphics_stack().unwrap().id, "dxmt");
+        let index = model
+            .catalogue
+            .stacks
+            .iter()
+            .position(|s| s.id == "virgl-cgl")
+            .unwrap();
+        model.select_graphics_stack(index).unwrap();
+        assert_eq!(model.selected_graphics_stack().unwrap().id, "virgl-cgl");
+        assert!(model.selected_drawable_depth_index().is_ok());
+    }
+
+    #[test]
+    fn software_routes_stay_in_the_developer_catalogue_but_cannot_be_saved_or_booted() {
+        use portwyn_core::{DesktopProfile, GraphicsApiFamily};
+        let (mut model, _) = model();
+        let capabilities =
+            serde_json::from_str(include_str!("../tests/fixtures/example-capabilities.json"))
+                .unwrap();
+        model.set_capabilities(Some(&capabilities));
+        let software: Vec<_> = model
+            .catalogue
+            .stacks
+            .iter()
+            .enumerate()
+            .filter(|(_, stack)| stack.host_target == "cpu-diagnostic")
+            .map(|(index, stack)| (index, stack.clone()))
+            .collect();
+        assert_eq!(software.len(), 6);
+        for desktop in [
+            DesktopProfile::VirglCgl,
+            DesktopProfile::ZinkVenusKosmickrisp,
+        ] {
+            model.preferences.graphics.desktop = desktop;
+            for (index, stack) in &software {
+                for &api in &stack.requirements.api_families {
+                    assert!(
+                        !model
+                            .api_stack_choices(api)
+                            .iter()
+                            .any(|s| s.id == stack.id)
+                    );
+                    assert!(model.api_stack_rejection(api, stack).is_some());
+                    model
+                        .preferences
+                        .graphics
+                        .api_stacks
+                        .insert(api, stack.id.clone());
+                    assert!(model.save().is_err());
+                    assert!(
+                        crate::vm_service::validate_desktop_stack(
+                            &model.preferences,
+                            stack,
+                            &model.catalogue
+                        )
+                        .is_err()
+                    );
+                    model.preferences.graphics.api_stacks.remove(&api);
+                }
+                assert!(model.select_graphics_stack(*index).is_err());
+            }
+            assert!(!model.api_stack_choices(GraphicsApiFamily::D3d11).is_empty());
+        }
+    }
+
+    #[test]
+    fn experimental_routes_never_become_automatic_defaults() {
+        use portwyn_core::GraphicsApiFamily;
+        let (mut model, _) = model();
+        let capabilities =
+            serde_json::from_str(include_str!("../tests/fixtures/example-capabilities.json"))
+                .unwrap();
+        model.select_desktop_profile(2).unwrap();
+        model.set_capabilities(Some(&capabilities));
+        model.repair_unsupported_api_choices().unwrap();
+        let api = GraphicsApiFamily::D3d11;
+        // Make the only available D3D11 choices the two working, warned routes.
+        // A missing/invalid default must not automatically pick either one.
+        for stack in &mut std::sync::Arc::make_mut(&mut model.catalogue).stacks {
+            if crate::vm_service::api_route_warning(api, &stack.id).is_none() {
+                stack.requirements.api_families.retain(|key| *key != api);
+            }
+        }
+        assert_eq!(model.api_stack_choices(api).len(), 2);
+        let before = model
+            .preferences
+            .graphics
+            .stack_for_api(api)
+            .unwrap()
+            .to_owned();
+        model.repair_unsupported_api_choices().unwrap();
+        assert_eq!(
+            model.preferences.graphics.stack_for_api(api),
+            Some(before.as_str())
+        );
+        model.preferences.graphics.api_stacks.remove(&api);
+        std::sync::Arc::make_mut(&mut model.catalogue)
+            .default_api_stacks
+            .insert(api, "dxmt".into());
+        assert!(
+            crate::vm_service::api_profiles(&model.catalogue, &model.preferences, "kosmickrisp")
+                .iter()
+                .any(|(key, route)| *key == "d3d11" && route.is_none())
+        );
+    }
+
+    #[test]
+    fn working_routes_are_labeled_saved_and_launched_without_becoming_defaults() {
+        use portwyn_core::{DesktopProfile, GraphicsApiFamily};
+        let (mut model, root) = model();
+        let capabilities =
+            serde_json::from_str(include_str!("../tests/fixtures/example-capabilities.json"))
+                .unwrap();
+        model.set_capabilities(Some(&capabilities));
+        for desktop in [
+            DesktopProfile::VirglCgl,
+            DesktopProfile::ZinkVenusKosmickrisp,
+        ] {
+            model.preferences.graphics.desktop = desktop;
+            for id in ["dxmt", "wined3d-zink-kosmickrisp"] {
+                assert!(
+                    model
+                        .catalogue
+                        .stacks
+                        .iter()
+                        .find(|stack| stack.id == id)
+                        .unwrap()
+                        .launchable
+                );
+                let api = GraphicsApiFamily::D3d11;
+                let index = model.api_stack_choices(api).iter().position(|s| s.id == id);
+                if desktop == DesktopProfile::VirglCgl && id == "dxmt" {
+                    assert!(index.is_none(), "DXMT still requires the Zink desktop");
+                    continue;
+                }
+                let index = index.unwrap();
+                assert!(model.api_stack_labels(api)[index].ends_with("(Not recommended)"));
+                assert!(crate::vm_service::api_route_warning(api, id).is_some());
+                assert!(!FRESH_API_STACKS.contains(&(api, id)));
+                assert_ne!(
+                    model
+                        .catalogue
+                        .default_api_stacks
+                        .get(&api)
+                        .map(String::as_str),
+                    Some(id)
+                );
+                model
+                    .preferences
+                    .graphics
+                    .api_stacks
+                    .insert(GraphicsApiFamily::D3d11, id.into());
+                model.save().unwrap();
+                model.repair_unsupported_api_choices().unwrap();
+                assert_eq!(model.preferences.graphics.stack_for_api(api), Some(id));
+                let reopened =
+                    SettingsModel::open(root.clone(), &default_catalogue_path().unwrap()).unwrap();
+                assert_eq!(reopened.preferences.graphics.stack_for_api(api), Some(id));
+                let profiles = crate::vm_service::api_profiles(
+                    &model.catalogue,
+                    &model.preferences,
+                    "kosmickrisp",
+                );
+                assert!(
+                    profiles
+                        .iter()
+                        .any(|(api, route)| *api == "d3d11" && route.is_some_and(|s| s.id == id))
+                );
+                model
+                    .preferences
+                    .graphics
+                    .api_stacks
+                    .remove(&GraphicsApiFamily::D3d11);
+            }
+            for api in [
+                GraphicsApiFamily::D3d8,
+                GraphicsApiFamily::D3d9,
+                GraphicsApiFamily::D3d10,
+                GraphicsApiFamily::OpenGl,
+            ] {
+                assert!(
+                    model
+                        .api_stack_choices(api)
+                        .iter()
+                        .any(|stack| stack.id == "wined3d-zink-kosmickrisp")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_graphics_option_waits_for_a_restart() {
+        // Frame buffering is Home's own Metal layer and changes live; the
+        // others reach each newly started app.
+        let (mut model, _root) = model();
+        let previous = model.preferences().clone();
+        model
+            .select_graphics_option("d3d12-feature-level-12", 0)
+            .unwrap();
+        model.select_graphics_option("reported-gpu", 1).unwrap();
+        model.select_graphics_option("drawable-count", 0).unwrap();
+        assert!(
+            model
+                .restart_required_changes(&previous)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            model
+                .graphics_option_settings()
+                .unwrap()
+                .iter()
+                .all(|option| !option.restart_required)
+        );
+    }
+
+    #[test]
+    fn settings_shader_sharing_never_displays_off_with_exceptions() {
+        let (mut model, _temp) = model();
+        let path = model.store.app_preferences_path();
+        let root = path.parent().unwrap();
+        crate::prepared_shaders::edit(root, |p| {
+            p.decide(false);
+            p.sharing
+                .insert(portwyn_core::title_key::TitleKey::steam(570).unwrap(), true);
+        })
+        .unwrap();
+        let settings = model.graphics_option_settings().unwrap();
+        let opt = settings
+            .iter()
+            .find(|o| o.id == "share-prepared-shaders")
+            .unwrap();
+        assert_eq!(opt.values[opt.selected_index], "Selected games only (1)");
+        for index in [2, 1, 0] {
+            model
+                .change_and_save(|m| m.select_update_channel(index))
+                .unwrap();
+            assert_eq!(
+                crate::prepared_shaders::preferences(root)
+                    .unwrap()
+                    .exceptions(),
+                1
+            );
+        }
+        model
+            .select_graphics_option("share-prepared-shaders", 1)
+            .unwrap();
+        let settings = model.graphics_option_settings().unwrap();
+        let opt = settings
+            .iter()
+            .find(|o| o.id == "share-prepared-shaders")
+            .unwrap();
+        assert_eq!(opt.values[opt.selected_index], "Off");
+        assert_eq!(
+            crate::prepared_shaders::preferences(root)
+                .unwrap()
+                .exceptions(),
+            0
+        );
+    }
+    #[test]
+    fn graphics_controls_follow_the_catalogue_and_apply_by_id() {
+        let (mut model, _root) = model();
+        let options = model.graphics_option_settings().unwrap();
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "d3d12-claimed-feature-level",
+                "d3d12-feature-level-12",
+                "d3d12-shader-model-66",
+                "drawable-count",
+                "frame-rate-limit",
+                "reported-gpu",
+                "download-prepared-shaders",
+                "share-prepared-shaders",
+            ]
+        );
+        assert!(options.iter().all(|option| option.supported));
+        // A claimed level is a spoof, so it defaults to the honest answer.
+        assert_eq!(options[0].values, ["Off", "12.0", "12.1"]);
+        assert_eq!(options[0].selected_index, 0);
+        assert_eq!(options[1].values, ["Off", "On"]);
+        // Honest feature level 12_0 through strict sparse residency is on.
+        assert_eq!(options[1].selected_index, 1);
+        assert_eq!(options[3].values, ["2 frames", "3 frames (recommended)"]);
+        assert_eq!(options[3].selected_index, 1);
+        // Games are capped at 60 fps unless asked not to.
+        assert_eq!(
+            options[4].values,
+            [
+                "Automatic (up to 60 fps)",
+                "Match display",
+                "Unlimited",
+                "30 fps",
+                "40 fps",
+                "60 fps"
+            ]
+        );
+        assert_eq!(options[4].selected_index, 0);
+        // A named choice renders a readable label, defaulting to the
+        // real adapter rather than any substituted identity.
+        assert_eq!(
+            options[5].values,
+            [
+                "This Mac",
+                "AMD Radeon RX 6800",
+                "NVIDIA GeForce RTX 3070",
+                "Intel Arc A770"
+            ]
+        );
+        assert_eq!(options[5].selected_index, 0);
+        model.select_graphics_option("drawable-count", 0).unwrap();
+        model.select_graphics_option("reported-gpu", 1).unwrap();
+        model.select_graphics_option("frame-rate-limit", 1).unwrap();
+        model
+            .select_graphics_option("d3d12-claimed-feature-level", 2)
+            .unwrap();
+        let selected = model.graphics_option_settings().unwrap();
+        assert_eq!(selected[0].selected_index, 2);
+        assert_eq!(selected[3].selected_index, 0);
+        assert_eq!(selected[4].selected_index, 1);
+        assert_eq!(selected[5].selected_index, 1);
+        assert!(model.select_graphics_option("missing", 0).is_err());
+        assert!(model.select_graphics_option("reported-gpu", 9).is_err());
+        assert!(
+            model
+                .select_graphics_option("d3d12-claimed-feature-level", 3)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn direct3d_12_options_follow_the_direct3d_12_stack() {
+        let (mut model, _root) = model();
+        let id = "d3d12-shader-model-66";
+        let row = |model: &SettingsModel| {
+            let rows = model.graphics_option_settings().unwrap();
+            let row = rows.into_iter().find(|row| row.id == id).unwrap();
+            (row.supported, row.selected_index)
+        };
+        model.select_graphics_option(id, 1).unwrap();
+        assert_eq!(row(&model), (true, 1));
+        let stacks = &mut model.preferences.graphics.api_stacks;
+        let old = stacks.insert(
+            portwyn_core::GraphicsApiFamily::D3d12,
+            "wine-vkd3d-kosmickrisp".into(),
+        );
+        assert_eq!(row(&model), (false, 0));
+        assert!(model.select_graphics_option(id, 1).is_err());
+        // The other Direct3D 12 option works with both.
+        model
+            .select_graphics_option("d3d12-feature-level-12", 0)
+            .unwrap();
+        let stacks = &mut model.preferences.graphics.api_stacks;
+        match old {
+            Some(old) => stacks.insert(portwyn_core::GraphicsApiFamily::D3d12, old),
+            None => stacks.remove(&portwyn_core::GraphicsApiFamily::D3d12),
+        };
+        assert_eq!(row(&model), (true, 1));
+    }
+
+    #[test]
+    fn detailed_logs_end_a_day_after_the_first_start_with_them() {
+        let (mut model, root) = model();
+        assert!(!model.end_game_logs(1000).unwrap());
+        for back in [false, true] {
+            model
+                .change_and_save(|model| model.select_game_logs(0))
+                .unwrap();
+            assert!(!model.end_game_logs(100_000).unwrap());
+            assert!(!model.end_game_logs(186_399).unwrap());
+            assert!(
+                model
+                    .end_game_logs(if back { 99_999 } else { 186_400 })
+                    .unwrap()
+            );
+            assert_eq!(model.selected_game_logs_index(), 1);
+        }
+        // A failed save keeps the end the logs already have.
+        model
+            .change_and_save(|model| model.select_game_logs(0))
+            .unwrap();
+        assert!(!model.end_game_logs(200_000).unwrap());
+        let path = root.join("preferences.toml");
+        std::fs::rename(&path, root.join("saved.toml")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(model.end_game_logs(286_400).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(root.join("saved.toml"), &path).unwrap();
+        assert!(model.end_game_logs(286_401).unwrap());
+    }
+
+    #[test]
+    fn explicit_preference_pickers_save_exact_visible_values() {
+        let (mut model, root) = model();
+        model.select_cpu_cores(7).unwrap();
+        model.select_memory(15).unwrap();
+        model.select_networking(0).unwrap();
+        model.select_audio(0).unwrap();
+        model.select_input(1).unwrap();
+        model.select_clipboard(3).unwrap();
+        model.select_fex_cache_policy(1).unwrap();
+        model.select_resolution(2).unwrap();
+        model.select_retina_scale(0).unwrap();
+        model.select_fullscreen(1).unwrap();
+        model.select_resize_policy(1).unwrap();
+        model.select_refresh_target(3).unwrap();
+        model.select_graphics_stack(1).unwrap();
+        model.select_graphics_option("drawable-count", 0).unwrap();
+        model.save().unwrap();
+
+        assert_eq!(model.selected_cpu_index(), 7);
+        assert_eq!(model.selected_memory_index(), 15);
+        assert_eq!(model.selected_resolution_index(), 2);
+        assert_eq!(model.selected_retina_scale_index(), 0);
+        assert_eq!(model.selected_fullscreen_index(), 1);
+        assert_eq!(model.selected_resize_policy_index(), 1);
+        assert_eq!(model.selected_refresh_target_index(), 3);
+        assert_eq!(model.selected_drawable_depth_index().unwrap(), 0);
+        assert_eq!(model.selected_fex_cache_policy_index(), 1);
+        assert_eq!(model.selected_clipboard_index(), 3);
+        let saved = std::fs::read_to_string(root.join("preferences.toml")).unwrap();
+        let restored = AppPreferences::from_toml(&saved).unwrap();
+        assert_eq!((restored.vm.cpus, restored.vm.memory_mib), (8, 16_384));
+        assert_eq!(
+            (restored.display.width, restored.display.height),
+            (2560, 1440)
+        );
+        assert!(restored.display.fullscreen);
+        assert_eq!(restored.display.fixed_refresh_hz, Some(120));
+        assert_eq!(restored.vm.fex_cache_policy, FexCachePolicy::Off);
+        assert_eq!(restored.vm.clipboard, ClipboardSharing::Bidirectional);
+        assert!(model.select_clipboard(4).is_err());
+    }
+}

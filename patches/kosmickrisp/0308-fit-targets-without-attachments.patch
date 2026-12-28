@@ -1,0 +1,174 @@
+Subject: kk: fit the target of passes without attachments to their draws
+
+Without attachments the render area sets the size of the target, and
+applications pass the device's maximum: VKD3D-Proton and DXVK use 16384x16384.
+The GPU then sets up every tile, whatever the viewport.
+
+The first draw picks the size its viewports and scissors allow, as a power of
+two of at least 1024. A later draw that needs more restarts the pass with a
+larger target. After a pass had to grow to its whole render area, the later
+ones of the command buffer start there. Points get a margin, since Vulkan
+allows them to reach out of the viewport.
+
+The full size now includes the offset of the render area, which cut the far
+edges before.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0307.
+Upstream: main uses the extent of the render area. No request found.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/kosmickrisp/vulkan/kk_cmd_draw.c
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -170,6 +170,11 @@ struct kk_rendering_state {
+    VkSampleLocationEXT sample_locations[KK_MAX_SAMPLES];
+    bool force_attachment_store;
+    bool rendering_to_whole_framebuffer;
++
++   /* No attachment sets the size: the target covers what draws can reach
++    * (kk_fit_render_target). target is 0 before the first draw. */
++   bool no_attachments;
++   VkExtent2D target;
+ };
+ 
+ /* Dirty tracking bits for state not tracked by vk_dynamic_graphics_state or
+@@ -193,6 +198,8 @@ struct kk_graphics_state {
+    bool is_cull_front_and_back;
+    bool need_to_start_render_pass;
+    bool vertex_root_dirty;
++   /* A pass without attachments grew to its whole render area. */
++   bool full_targets;
+ 
+    enum kk_dirty dirty;
+    uint32_t pipeline_sample_count;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -348,9 +348,12 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+     * bound pipeline's sample count. */
+    bool no_framebuffer =
+       framebuffer_extent.width == 0u && framebuffer_extent.height == 0u;
++   render->no_attachments = no_framebuffer;
+    if (no_framebuffer) {
+-      framebuffer_extent.width = render->area.extent.width;
+-      framebuffer_extent.height = render->area.extent.height;
++      framebuffer_extent.width =
++         render->area.offset.x + render->area.extent.width;
++      framebuffer_extent.height =
++         render->area.offset.y + render->area.extent.height;
+       mtl_render_pass_descriptor_set_render_target_width(
+          pass_descriptor, framebuffer_extent.width);
+       mtl_render_pass_descriptor_set_render_target_height(
+@@ -962,6 +965,90 @@ kk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
+                     pCounterBuffers, pCounterBufferOffsets, false);
+ }
+ 
++/* Exclusive end of what draws can reach in one dimension: the viewport and
++ * the margin around it, cut by the scissor. */
++static uint32_t
++kk_vp_reach(float origin, float size, float margin, int32_t scissor,
++            uint32_t scissor_size, uint32_t full)
++{
++   const float end = ceilf(MAX2(origin, origin + size) + margin);
++   const int64_t scissor_end = (int64_t)scissor + scissor_size;
++
++   /* Also taken for NaN */
++   if (!(end < (float)full))
++      return CLAMP(scissor_end, 0, full);
++   return CLAMP(MIN2((int64_t)MAX2(end, 0.0f), scissor_end), 0, full);
++}
++
++/* The GPU sets up every tile of the target, and applications pass the largest
++ * extent when there are no attachments. Give the target the size the viewports
++ * and scissors allow. A later draw that needs more restarts the pass. */
++static void
++kk_fit_render_target(struct kk_cmd_buffer *cmd)
++{
++   struct kk_graphics_state *gfx = &cmd->state.gfx;
++   struct kk_rendering_state *render = &gfx->render;
++   if (!render->no_attachments)
++      return;
++
++   const struct vk_dynamic_graphics_state *dyn =
++      &cmd->vk.dynamic_graphics_state;
++   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   const VkExtent2D full = {
++      .width = render->area.offset.x + render->area.extent.width,
++      .height = render->area.offset.y + render->area.extent.height,
++   };
++   uint32_t width = 0, height = 0;
++   /* Points drawn as polygons use a viewport of the whole render area. */
++   if (gfx->full_targets || (vs && vs->info.vs.polygon_point) ||
++       dyn->vp.scissor_count < dyn->vp.viewport_count) {
++      width = full.width;
++      height = full.height;
++   } else {
++      /* Vulkan allows points to reach out of the viewport they are centered
++       * in, by up to half of pointSizeRange. */
++      const bool points =
++         dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
++         dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT ||
++         cmd->state.shaders[MESA_SHADER_GEOMETRY] ||
++         cmd->state.shaders[MESA_SHADER_TESS_EVAL];
++      const float margin = points ? 256.0f : 0.0f;
++      for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
++         const VkViewport *vp = &dyn->vp.viewports[i];
++         const VkRect2D *rect = &dyn->vp.scissors[i];
++         width =
++            MAX2(width, kk_vp_reach(vp->x, vp->width, margin, rect->offset.x,
++                                    rect->extent.width, full.width));
++         height =
++            MAX2(height, kk_vp_reach(vp->y, vp->height, margin, rect->offset.y,
++                                     rect->extent.height, full.height));
++      }
++   }
++   if (render->target.width && width <= render->target.width &&
++       height <= render->target.height)
++      return;
++
++   /* Few sizes, so that a pass can only grow a few times. */
++   const uint32_t size = util_next_power_of_two(MAX3(width, height, 1024u));
++   const bool grow = render->target.width != 0;
++   render->target.width = MAX2(MIN2(size, full.width), 1u);
++   render->target.height = MAX2(MIN2(size, full.height), 1u);
++   if (grow && size >= MAX2(full.width, full.height))
++      gfx->full_targets = true;
++
++   mtl_render_pass_descriptor_set_render_target_width(
++      gfx->render_pass_descriptor, render->target.width);
++   mtl_render_pass_descriptor_set_render_target_height(
++      gfx->render_pass_descriptor, render->target.height);
++   if (cmd->metal.render) {
++      kk_apply_attachment_store_ops(cmd, true);
++      cs_end(cmd);
++      gfx->need_to_start_render_pass = true;
++      cmd->es_restart = KK_ES_RESTART_STATE;
++   }
++   kk_cmd_buffer_dirty_all_gfx(cmd);
++}
++
+ static void
+ kk_flush_vp_state(struct kk_cmd_buffer *cmd)
+ {
+@@ -981,6 +1068,12 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd)
+    VkOffset2D origin = cmd->state.gfx.render.area.offset;
+    VkOffset2D end = {.x = origin.x + cmd->state.gfx.render.area.extent.width,
+                      .y = origin.y + cmd->state.gfx.render.area.extent.height};
++   if (cmd->state.gfx.render.target.width) {
++      end.x = MIN2(end.x, (int32_t)cmd->state.gfx.render.target.width);
++      end.y = MIN2(end.y, (int32_t)cmd->state.gfx.render.target.height);
++      origin.x = MIN2(origin.x, end.x);
++      origin.y = MIN2(origin.y, end.y);
++   }
+    for (uint32_t i = 0; i < dyn->vp.scissor_count; i++) {
+       const VkRect2D *rect = &dyn->vp.scissors[i];
+ 
+@@ -4227,6 +4320,7 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       data->upload_mask = build_per_draw_upload_mask(cmd);
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+ 
++   kk_fit_render_target(cmd);
+    kk_flush_gfx_state_without_root(cmd);
+ 
+    data->restart = dyn->ia.primitive_restart_enable;

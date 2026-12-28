@@ -1,0 +1,590 @@
+Subject: zink: order the words that say a batch has finished
+
+One thread marks a batch as finished, another sees the mark and reads what the
+GPU wrote or reuses the batch's objects. Most marks were plain or relaxed, so
+on ARM the reader could get memory from before the batch finished.
+
+- last_finished: release store, one acquire load per check. The update is a
+  compare-exchange, so a late thread can't put an older id back.
+- fence.submitted and completed, usage.usage, unflushed and submit_count, and
+  a buffer's usage pointers: release stores, acquire loads.
+- util_queue_fence: the check and the wait loop load with acquire. The
+  threaded context's batch fences and zink's flush fences use them.
+- threaded context: the same for a query's flushed and for last_completed.
+
+From !45147, merged 2026-10-13, not in 26.2:
+- aa6740ca check unflushed under the usage mutex in the unflushed wait
+- 45e41b8d make fence state changes atomic for batch submit and reset. Before
+  it a fence could report a batch as finished while it was being submitted.
+- 5c3c8e94 fix batch usage checks racing with the submit thread
+- c103abf4 loop on the condition in the unflushed usage wait
+
+Assisted-by: LLM
+Base: Mesa 26.2.3 31e9a6b2e95e and 26.2.4 7b5c29eef7a7, after 0047.
+Upstream: main (37685b9c3e31) still has the plain
+last_finished, the relaxed queue fence and the plain unflushed check; no MR
+found. aa6740ca is also in staging/26.2 as 760e0a59.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45147
+
+diff --git a/src/gallium/auxiliary/util/u_threaded_context.c b/src/gallium/auxiliary/util/u_threaded_context.c
+index 0036240..80efbcf 100644
+--- a/src/gallium/auxiliary/util/u_threaded_context.c
++++ b/src/gallium/auxiliary/util/u_threaded_context.c
+@@ -429,16 +429,19 @@ tc_resource_batch_usage_test_busy(const struct threaded_context *tc, const struc
+    if (tbuf->last_batch_usage == -1)
+       return false;
+ 
++   /* the caller may touch what the batch used: pairs with tc_batch_execute */
++   const int8_t last_completed = p_atomic_read(&tc->last_completed);
++
+    /* resource has been seen but no batches have executed */
+-   if (tc->last_completed == -1)
++   if (last_completed == -1)
+       return true;
+ 
+    int diff;
+-   if (tbuf->last_batch_usage < tc->last_completed)
++   if (tbuf->last_batch_usage < last_completed)
+       /* account for wrapping: un-wrap the resource's usage */
+-      diff = (tbuf->last_batch_usage + INT8_MAX) - tc->last_completed;
++      diff = (tbuf->last_batch_usage + INT8_MAX) - last_completed;
+    else
+-      diff = tbuf->last_batch_usage - tc->last_completed;
++      diff = tbuf->last_batch_usage - last_completed;
+ 
+    /* if diff is positive, then batch usage has not completed: resource is busy */
+    return diff > 0;
+@@ -1303,7 +1306,7 @@ tc_get_query_result(struct pipe_context *_pipe,
+    struct threaded_context *tc = threaded_context(_pipe);
+    struct threaded_query *tq = threaded_query(query);
+    struct pipe_context *pipe = tc->pipe;
+-   bool flushed = tq->flushed;
++   bool flushed = p_atomic_read(&tq->flushed);
+ 
+    if (!flushed) {
+       tc_sync_msg(tc, wait ? "wait" : "nowait");
+@@ -5450,7 +5453,7 @@ tc_batch_execute(void *job, UNUSED void *gdata, int thread_index)
+    batch->last_mergeable_call = NULL;
+    batch->increment_rp_info_on_fb = true;
+    batch->max_renderpass_info_idx = 0;
+-   batch->tc->last_completed = batch->batch_idx;
++   p_atomic_set(&batch->tc->last_completed, batch->batch_idx);
+ #if !defined(NDEBUG)
+    batch->closed = false;
+ #endif
+diff --git a/src/gallium/drivers/zink/zink_batch.c b/src/gallium/drivers/zink/zink_batch.c
+index 1f0ae16..9d9f1b3 100644
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -141,17 +141,21 @@ reset_batch_state_internal(struct zink_screen *screen, struct zink_batch_state *
+       zink_fence_reference(screen, mfence, NULL);
+    util_dynarray_clear(&bs->fences);
+ 
++   /* fence waiters read these under the usage mutex: update them together */
++   mtx_lock(&bs->usage.mtx);
+    /* only increment batch generation if previously in-use to avoid false detection of batch completion */
+    if (bs->fence.submitted)
+-      bs->usage.submit_count++;
++      p_atomic_inc(&bs->usage.submit_count);
+    /* only reset submitted here so that tc fence desync can pick up the 'completed' flag
+     * before the state is reused
+     */
+    bs->fence.submitted = false;
+-   if (bs->fence.batch_id)
+-      zink_screen_update_last_finished(screen, bs->fence.batch_id);
++   const uint64_t reset_batch_id = bs->fence.batch_id;
+    bs->fence.batch_id = 0;
+-   bs->usage.usage = 0;
++   mtx_unlock(&bs->usage.mtx);
++   if (reset_batch_id)
++      zink_screen_update_last_finished(screen, reset_batch_id);
++   p_atomic_set(&bs->usage.usage, 0);
+    bs->next = NULL;
+    bs->last_added_obj = NULL;
+ 
+@@ -439,9 +443,9 @@ find_completed_batch_state(struct zink_context *ctx)
+    while (i) {
+       struct zink_batch_state *j = i->next;
+       /* only a submitted state can be reused */
+-      if (i->fence.submitted &&
++      if (p_atomic_read(&i->fence.submitted) &&
+           /* a submitted state must have completed before it can be reused */
+-          (zink_screen_check_last_finished(screen, i->fence.batch_id) || i->fence.completed)) {
++          (zink_screen_check_last_finished(screen, i->fence.batch_id) || p_atomic_read(&i->fence.completed))) {
+          pop_batch_state(ctx);
+          reset_batch_state_ctx(ctx, i);
+          if (ctx->flags & ZINK_CONTEXT_COPY_ONLY) {
+@@ -651,11 +655,12 @@ submit_queue(void *data, void *gdata, int thread_index)
+    VkSubmitInfo si[ZINK_SUBMIT_MAX] = {0};
+    VkSubmitInfo *submit = si;
+    int num_si = ZINK_SUBMIT_MAX;
++   bool count_submit = false;
+    while (!bs->fence.batch_id)
+       bs->fence.batch_id = (uint32_t)p_atomic_inc_return(&screen->curr_batch);
+-   bs->usage.usage = bs->fence.batch_id;
+-   assert(bs->usage.usage);
+-   bs->usage.unflushed = false;
++   assert(bs->fence.batch_id);
++   p_atomic_set(&bs->usage.usage, bs->fence.batch_id);
++   p_atomic_set(&bs->usage.unflushed, false);
+ 
+    uint64_t batch_id = bs->fence.batch_id;
+    /* first submit is just for acquire waits since they have a separate array */
+@@ -841,13 +846,24 @@ submit_queue(void *data, void *gdata, int thread_index)
+    if (bs->sparse_semaphore)
+       (void)util_dynarray_pop(&bs->acquires, VkSemaphore);
+ 
+-   bs->usage.submit_count++;
++   /* submit_count is incremented together with fence.submitted below */
++   count_submit = true;
+ end:
++   /* wake unflushed-usage waiters */
++   mtx_lock(&bs->usage.mtx);
+    cnd_broadcast(&bs->usage.flush);
++   mtx_unlock(&bs->usage.mtx);
+ 
+    post_submit(bs, screen);
+ 
++   /* submit_count and submitted must change together and only after post_submit,
++    * otherwise a fence waiter could see this batch as already reset
++    */
++   mtx_lock(&bs->usage.mtx);
++   if (count_submit)
++      p_atomic_inc(&bs->usage.submit_count);
+    p_atomic_set(&bs->fence.submitted, true);
++   mtx_unlock(&bs->usage.mtx);
+ 
+    simple_mtx_lock(&screen->active_batch_states_lock);
+    simple_mtx_lock(&screen->free_batch_states_lock);
+@@ -1201,7 +1217,7 @@ zink_batch_usage_unflushed_wait(struct zink_context *ctx, struct zink_batch_usag
+    if (!zink_batch_usage_exists(u))
+       return true;
+    /* this batch state was already completed and reset */
+-   if (zink_batch_submit_count_diff(u->submit_count, submit_count) > 1)
++   if (zink_batch_submit_count_diff(p_atomic_read(&u->submit_count), submit_count) > 1)
+       return true;
+    if (zink_batch_usage_is_unflushed(u)) {
+       if (likely(u == &ctx->bs->usage)) {
+@@ -1212,12 +1228,14 @@ zink_batch_usage_unflushed_wait(struct zink_context *ctx, struct zink_batch_usag
+          if (trywait) {
+             struct timespec ts = {0, 10000};
+             cnd_timedwait(&u->flush, &u->mtx, &ts);
+-         } else
+-            cnd_wait(&u->flush, &u->mtx);
++         } else {
++            while (u->unflushed)
++               cnd_wait(&u->flush, &u->mtx);
++         }
+          mtx_unlock(&u->mtx);
+       }
+    }
+-   return !u->unflushed;
++   return !zink_batch_usage_is_unflushed(u);
+ }
+ 
+ static void
+@@ -1227,7 +1245,7 @@ batch_usage_wait(struct zink_context *ctx, struct zink_batch_usage *u, unsigned
+    if (!zink_batch_usage_exists(u))
+       return;
+    /* this batch state was already completed and reset */
+-   if (zink_batch_submit_count_diff(u->submit_count, submit_count) > 1)
++   if (zink_batch_submit_count_diff(p_atomic_read(&u->submit_count), submit_count) > 1)
+       return;
+    if (zink_batch_usage_unflushed_wait(ctx, u, submit_count, trywait))
+       zink_wait_on_batch(ctx, u->usage);
+diff --git a/src/gallium/drivers/zink/zink_batch.h b/src/gallium/drivers/zink/zink_batch.h
+index d582d29..225e3ed 100644
+--- a/src/gallium/drivers/zink/zink_batch.h
++++ b/src/gallium/drivers/zink/zink_batch.h
+@@ -86,7 +86,7 @@ debug_describe_zink_batch_state(char *buf, const struct zink_batch_state *ptr);
+ static ALWAYS_INLINE bool
+ zink_batch_usage_is_unflushed(const struct zink_batch_usage *u)
+ {
+-   return u && u->unflushed;
++   return u && p_atomic_read(&u->unflushed);
+ }
+ 
+ static ALWAYS_INLINE void
+@@ -110,7 +110,7 @@ zink_batch_usage_matches(const struct zink_batch_usage *u, const struct zink_bat
+ static ALWAYS_INLINE bool
+ zink_batch_usage_exists(const struct zink_batch_usage *u)
+ {
+-   return u && (u->usage || u->unflushed);
++   return u && (p_atomic_read(&u->unflushed) || p_atomic_read(&u->usage));
+ }
+ 
+ static ALWAYS_INLINE unsigned
+diff --git a/src/gallium/drivers/zink/zink_bo.c b/src/gallium/drivers/zink/zink_bo.c
+index bc62c4d..99599dc 100644
+--- a/src/gallium/drivers/zink/zink_bo.c
++++ b/src/gallium/drivers/zink/zink_bo.c
+@@ -142,7 +142,8 @@ bo_can_reclaim(struct zink_screen *screen, struct pb_buffer_lean *pbuf)
+       bo->writes.u = NULL;
+       return true;
+    }
+-   return zink_screen_usage_check_completion(screen, bo->reads.u) && zink_screen_usage_check_completion(screen, bo->writes.u);
++   return zink_screen_usage_check_completion(screen, p_atomic_read(&bo->reads.u)) &&
++          zink_screen_usage_check_completion(screen, p_atomic_read(&bo->writes.u));
+ }
+ 
+ static bool
+diff --git a/src/gallium/drivers/zink/zink_bo.h b/src/gallium/drivers/zink/zink_bo.h
+index 56dd057..6ceb8ff 100644
+--- a/src/gallium/drivers/zink/zink_bo.h
++++ b/src/gallium/drivers/zink/zink_bo.h
+@@ -145,21 +145,35 @@ zink_bo_unmap(struct zink_screen *screen, struct zink_bo *bo);
+ bool
+ zink_bo_commit(struct zink_context *ctx, struct zink_resource *res, unsigned level, struct pipe_box *box, bool commit, VkSemaphore *sem);
+ 
++/* Another thread clears the pointer when the batch finishes: load it once, and
++ * before anything the batch wrote.
++ */
+ static ALWAYS_INLINE bool
+-zink_bo_has_unflushed_usage(const struct zink_bo *bo)
++zink_bo_usage_unflushed(const struct zink_bo_usage *usage)
+ {
++   const struct zink_batch_usage *u = p_atomic_read(&usage->u);
+    /* submit_count always matches for unflushed usage */
+-   return (bo->reads.u && zink_batch_submit_count_diff(bo->reads.u->submit_count, bo->reads.submit_count) == 0 && zink_batch_usage_is_unflushed(bo->reads.u)) ||
+-          (bo->writes.u && zink_batch_submit_count_diff(bo->writes.u->submit_count, bo->writes.submit_count) == 0 && zink_batch_usage_is_unflushed(bo->writes.u));
++   return u && zink_batch_submit_count_diff(u->submit_count, usage->submit_count) == 0 && zink_batch_usage_is_unflushed(u);
++}
++
++static ALWAYS_INLINE bool
++zink_bo_usage_active(const struct zink_bo_usage *usage)
++{
++   const struct zink_batch_usage *u = p_atomic_read(&usage->u);
++   /* submit_count increments on batch submit and reset, so diff<=1 means same batch submission */
++   return zink_batch_usage_exists(u) && zink_batch_submit_count_diff(p_atomic_read(&u->submit_count), usage->submit_count) <= 1;
++}
++
++static ALWAYS_INLINE bool
++zink_bo_has_unflushed_usage(const struct zink_bo *bo)
++{
++   return zink_bo_usage_unflushed(&bo->reads) || zink_bo_usage_unflushed(&bo->writes);
+ }
+ 
+ static ALWAYS_INLINE bool
+ zink_bo_has_usage(const struct zink_bo *bo)
+ {
+-   return zink_bo_has_unflushed_usage(bo) ||
+-          /* submit_count increments on batch submit and reset, so diff<=1 means same batch submission */
+-          (zink_batch_usage_exists(bo->reads.u) && zink_batch_submit_count_diff(bo->reads.u->submit_count, bo->reads.submit_count) <= 1) ||
+-          (zink_batch_usage_exists(bo->writes.u) && zink_batch_submit_count_diff(bo->writes.u->submit_count, bo->writes.submit_count) <= 1);
++   return zink_bo_has_unflushed_usage(bo) || zink_bo_usage_active(&bo->reads) || zink_bo_usage_active(&bo->writes);
+ }
+ 
+ static ALWAYS_INLINE bool
+@@ -173,9 +187,9 @@ zink_bo_usage_matches(const struct zink_bo *bo, const struct zink_batch_state *b
+ static ALWAYS_INLINE bool
+ zink_bo_usage_check_completion(struct zink_screen *screen, struct zink_bo *bo, enum zink_resource_access access)
+ {
+-   if (access & ZINK_RESOURCE_ACCESS_READ && !zink_screen_usage_check_completion(screen, bo->reads.u))
++   if (access & ZINK_RESOURCE_ACCESS_READ && !zink_screen_usage_check_completion(screen, p_atomic_read(&bo->reads.u)))
+       return false;
+-   if (access & ZINK_RESOURCE_ACCESS_WRITE && !zink_screen_usage_check_completion(screen, bo->writes.u))
++   if (access & ZINK_RESOURCE_ACCESS_WRITE && !zink_screen_usage_check_completion(screen, p_atomic_read(&bo->writes.u)))
+       return false;
+    return true;
+ }
+@@ -183,9 +197,9 @@ zink_bo_usage_check_completion(struct zink_screen *screen, struct zink_bo *bo, e
+ static ALWAYS_INLINE bool
+ zink_bo_usage_check_completion_fast(struct zink_screen *screen, struct zink_bo *bo, enum zink_resource_access access)
+ {
+-   if (access & ZINK_RESOURCE_ACCESS_READ && !zink_screen_usage_check_completion_fast(screen, bo->reads.u))
++   if (access & ZINK_RESOURCE_ACCESS_READ && !zink_screen_usage_check_completion_fast(screen, p_atomic_read(&bo->reads.u)))
+       return false;
+-   if (access & ZINK_RESOURCE_ACCESS_WRITE && !zink_screen_usage_check_completion_fast(screen, bo->writes.u))
++   if (access & ZINK_RESOURCE_ACCESS_WRITE && !zink_screen_usage_check_completion_fast(screen, p_atomic_read(&bo->writes.u)))
+       return false;
+    return true;
+ }
+@@ -194,27 +208,27 @@ static ALWAYS_INLINE void
+ zink_bo_usage_unflushed_wait(struct zink_context *ctx, struct zink_bo *bo, enum zink_resource_access access)
+ {
+    if (access & ZINK_RESOURCE_ACCESS_READ)
+-      zink_batch_usage_unflushed_wait(ctx, bo->reads.u, bo->reads.submit_count, false);
++      zink_batch_usage_unflushed_wait(ctx, p_atomic_read(&bo->reads.u), bo->reads.submit_count, false);
+    if (access & ZINK_RESOURCE_ACCESS_WRITE)
+-      zink_batch_usage_unflushed_wait(ctx, bo->writes.u, bo->writes.submit_count, false);
++      zink_batch_usage_unflushed_wait(ctx, p_atomic_read(&bo->writes.u), bo->writes.submit_count, false);
+ }
+ 
+ static ALWAYS_INLINE void
+ zink_bo_usage_wait(struct zink_context *ctx, struct zink_bo *bo, enum zink_resource_access access)
+ {
+    if (access & ZINK_RESOURCE_ACCESS_READ)
+-      zink_batch_usage_wait(ctx, bo->reads.u, bo->reads.submit_count);
++      zink_batch_usage_wait(ctx, p_atomic_read(&bo->reads.u), bo->reads.submit_count);
+    if (access & ZINK_RESOURCE_ACCESS_WRITE)
+-      zink_batch_usage_wait(ctx, bo->writes.u, bo->writes.submit_count);
++      zink_batch_usage_wait(ctx, p_atomic_read(&bo->writes.u), bo->writes.submit_count);
+ }
+ 
+ static ALWAYS_INLINE void
+ zink_bo_usage_try_wait(struct zink_context *ctx, struct zink_bo *bo, enum zink_resource_access access)
+ {
+    if (access & ZINK_RESOURCE_ACCESS_READ)
+-      zink_batch_usage_try_wait(ctx, bo->reads.u, bo->reads.submit_count);
++      zink_batch_usage_try_wait(ctx, p_atomic_read(&bo->reads.u), bo->reads.submit_count);
+    if (access & ZINK_RESOURCE_ACCESS_WRITE)
+-      zink_batch_usage_try_wait(ctx, bo->writes.u, bo->writes.submit_count);
++      zink_batch_usage_try_wait(ctx, p_atomic_read(&bo->writes.u), bo->writes.submit_count);
+ }
+ 
+ static ALWAYS_INLINE void
+diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
+index e68869e..467928a 100644
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -4555,7 +4555,12 @@ zink_flush(struct pipe_context *pctx,
+       mfence->fence = &bs->fence;
+       mfence->sem = export_sem;
+       if (bs) {
+-         mfence->submit_count = bs->usage.submit_count;
++         /* store the count from before this batch's submit so that
++          * a diff of 1 in zink_fence_finish always means 'submitted once'
++          */
++         mtx_lock(&bs->usage.mtx);
++         mfence->submit_count = bs->usage.submit_count - (bs->fence.submitted ? 1 : 0);
++         mtx_unlock(&bs->usage.mtx);
+          util_dynarray_append(&bs->fence.mfences, mfence);
+       }
+       if (export_sem) {
+diff --git a/src/gallium/drivers/zink/zink_fence.c b/src/gallium/drivers/zink/zink_fence.c
+index 6aac146..72fb77c 100644
+--- a/src/gallium/drivers/zink/zink_fence.c
++++ b/src/gallium/drivers/zink/zink_fence.c
+@@ -126,34 +126,6 @@ tc_fence_finish(struct zink_context *ctx, struct zink_tc_fence *mfence, uint64_t
+    return true;
+ }
+ 
+-static bool
+-fence_wait(struct zink_screen *screen, struct zink_fence *fence, uint64_t timeout_ns)
+-{
+-   struct zink_batch_state *bs = zink_batch_state(fence);
+-   if (screen->device_lost)
+-      return true;
+-   if (fence->completed)
+-      return true;
+-
+-   if (screen->threaded_submit) {
+-      int64_t abs_timeout = os_time_get_absolute_timeout(timeout_ns);
+-      if (!util_queue_fence_wait_timeout(&bs->flush_completed, abs_timeout))
+-         return false;
+-   }
+-
+-   assert(fence->batch_id);
+-   assert(fence->submitted);
+-
+-   bool success = zink_screen_timeline_wait(screen, fence->batch_id, timeout_ns);
+-
+-   if (success) {
+-      fence->completed = true;
+-      bs->usage.usage = 0;
+-      zink_screen_update_last_finished(screen, fence->batch_id);
+-   }
+-   return success;
+-}
+-
+ static bool
+ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct zink_tc_fence *mfence,
+                   uint64_t timeout_ns)
+@@ -184,23 +156,46 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct
+       return true;
+ 
+    struct zink_fence *fence = mfence->fence;
++   struct zink_batch_state *bs = zink_batch_state(fence);
++   const int64_t abs_timeout = os_time_get_absolute_timeout(timeout_ns);
+ 
+-   unsigned submit_diff = zink_batch_submit_count_diff(zink_batch_state(mfence->fence)->usage.submit_count, mfence->submit_count);
+-   /* this batch is known to have finished because it has been submitted more than 1 time
+-    * since the tc fence last saw it
++   mtx_lock(&bs->usage.mtx);
++   if (screen->threaded_submit && bs->usage.submit_count == mfence->submit_count && !fence->submitted) {
++      mtx_unlock(&bs->usage.mtx);
++      if (!util_queue_fence_wait_timeout(&bs->flush_completed, abs_timeout))
++         return false;
++      mtx_lock(&bs->usage.mtx);
++   }
++   const uint32_t submit_diff = bs->usage.submit_count - mfence->submit_count;
++   const bool submitted = fence->submitted;
++   const bool completed = fence->completed;
++   const uint64_t batch_id = fence->batch_id;
++   mtx_unlock(&bs->usage.mtx);
++
++   /* - submit_diff == 0: the submit failed and there is nothing to wait on
++    * - submit_diff > 1 or !submitted: the batch state was reset, so the batch has finished
++    * - completed: another waiter already finished this fence
+     */
+-   if (submit_diff > 1)
++   if (submit_diff != 1 || !submitted || completed)
+       return true;
+ 
+-   /* - if fence is submitted, batch_id is nonzero and can be checked
+-    * - if fence is not submitted here, it must be reset; batch_id will be 0 and submitted is false
+-    * in either case, the fence has finished
+-    */
+-   if ((fence->submitted && zink_screen_check_last_finished(screen, fence->batch_id)) ||
+-       (!fence->submitted && submit_diff))
+-      return true;
++   if (timeout_ns && timeout_ns != OS_TIMEOUT_INFINITE) {
++      const int64_t time_ns = os_time_get_nano();
++      timeout_ns = abs_timeout > time_ns ? abs_timeout - time_ns : 0;
++   }
++   if (!zink_screen_timeline_wait(screen, batch_id, timeout_ns))
++      return false;
+ 
+-   return fence_wait(screen, fence, timeout_ns);
++   /* the mutex was dropped for the wait: only flag completion
++    * if the batch state still belongs to this fence
++    */
++   mtx_lock(&bs->usage.mtx);
++   if ((uint32_t)(bs->usage.submit_count - mfence->submit_count) == 1 && fence->batch_id == batch_id) {
++      p_atomic_set(&fence->completed, true);
++      p_atomic_set(&bs->usage.usage, 0);
++   }
++   mtx_unlock(&bs->usage.mtx);
++   return true;
+ }
+ 
+ static bool
+diff --git a/src/gallium/drivers/zink/zink_kopper.c b/src/gallium/drivers/zink/zink_kopper.c
+index 7781c00..e5cf83a 100644
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -828,7 +828,8 @@ kopper_present(void *data, void *gdata, int thread_idx)
+     * normal cmdbuf submit/signal and then also exists here when it's needed for the present operation
+     */
+    struct util_dynarray *arr;
+-   for (; screen->last_finished && swapchain->last_present_prune != screen->last_finished; swapchain->last_present_prune++) {
++   const uint32_t last_finished = p_atomic_read(&screen->last_finished);
++   for (; last_finished && swapchain->last_present_prune != last_finished; swapchain->last_present_prune++) {
+       arr = _mesa_hash_table_u64_search(swapchain->presents, swapchain->last_present_prune);
+       if (arr) {
+          simple_mtx_lock(&screen->semaphores_lock);
+diff --git a/src/gallium/drivers/zink/zink_screen.h b/src/gallium/drivers/zink/zink_screen.h
+index 7e6ce00..454ac0c 100644
+--- a/src/gallium/drivers/zink/zink_screen.h
++++ b/src/gallium/drivers/zink/zink_screen.h
+@@ -42,18 +42,24 @@ static inline void
+ zink_screen_update_last_finished(struct zink_screen *screen, uint64_t batch_id)
+ {
+    const uint32_t check_id = (uint32_t)batch_id;
+-   /* last_finished may have wrapped */
+-   if (screen->last_finished < UINT_MAX / 2) {
+-      /* last_finished has wrapped, batch_id has not */
+-      if (check_id > UINT_MAX / 2)
++   uint32_t last_finished = p_atomic_read(&screen->last_finished);
++   while (true) {
++      /* last_finished may have wrapped */
++      if (last_finished < UINT_MAX / 2) {
++         /* last_finished has wrapped, batch_id has not */
++         if (check_id > UINT_MAX / 2)
++            return;
++         if (check_id <= last_finished)
++            return;
++      } else if (check_id >= UINT_MAX / 2 && check_id <= last_finished) {
+          return;
+-   } else if (check_id < UINT_MAX / 2) {
+-      /* batch_id has wrapped, last_finished has not */
+-      screen->last_finished = check_id;
+-      return;
++      }
++      /* several threads finish batches: never replace a newer id with an older one */
++      const uint32_t old = p_atomic_cmpxchg(&screen->last_finished, last_finished, check_id);
++      if (old == last_finished)
++         return;
++      last_finished = old;
+    }
+-   /* neither have wrapped */
+-   screen->last_finished = MAX2(check_id, screen->last_finished);
+ }
+ 
+ /* check a batch_id against last_finished while accounting for wrapping */
+@@ -64,8 +70,10 @@ zink_screen_check_last_finished(struct zink_screen *screen, uint32_t batch_id)
+    /* 0 means an in-flight batch */
+    if (check_id == 0)
+       return false;
++   /* the caller may read what the batch wrote: pairs with the update */
++   const uint32_t last_finished = p_atomic_read(&screen->last_finished);
+    /* last_finished may have wrapped */
+-   if (screen->last_finished < UINT_MAX / 2) {
++   if (last_finished < UINT_MAX / 2) {
+       /* last_finished has wrapped, batch_id has not */
+       if (check_id > UINT_MAX / 2)
+          return true;
+@@ -73,7 +81,7 @@ zink_screen_check_last_finished(struct zink_screen *screen, uint32_t batch_id)
+       /* batch_id has wrapped, last_finished has not */
+       return false;
+    }
+-   return screen->last_finished >= check_id;
++   return last_finished >= check_id;
+ }
+ 
+ bool
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index b40abef..adbe012 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -281,7 +281,11 @@ struct tc_unflushed_batch_token;
+ /* an async fence created for tc */
+ struct zink_tc_fence {
+    struct pipe_reference reference;
+-   /* enables distinction between tc fence submission and vk queue submission */
++   /* the batch state's usage.submit_count from before the submit of the batch this fence belongs to:
++    * - diff == 0: the batch has not been submitted yet (or the submit failed if fence->submitted)
++    * - diff == 1: the batch has been submitted (or a failed submit was reset if !fence->submitted)
++    * - diff > 1: the batch state has been reset
++    */
+    uint32_t submit_count;
+    /* when the tc fence is signaled for use */
+    struct util_queue_fence ready;
+@@ -592,7 +596,10 @@ struct zink_batch_usage {
+     /* this is a monotonic int used to disambiguate internal fences from their tc fence references AND
+      * to disambiguate zink_bo usage when batches are reused
+      *
+-     * it increments on batch submit and batch reset, meaning that a diff<=1 means matching usage
++     * it increments once when the batch is successfully submitted and once when a submitted batch state
++     * is reset, meaning that a diff<=1 means matching usage
++     *
++     * it is written under mtx, and the submit increment happens together with setting fence.submitted
+      */
+    uint32_t submit_count;
+    cnd_t flush;
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 6c13521..80a6b5d 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -117,7 +117,7 @@ static bool
+ do_futex_fence_wait(struct util_queue_fence *fence,
+                     bool timeout, int64_t abs_timeout)
+ {
+-   uint32_t v = p_atomic_read_relaxed(&fence->val);
++   uint32_t v = p_atomic_read(&fence->val);
+    struct timespec ts;
+    ts.tv_sec = abs_timeout / (1000*1000*1000);
+    ts.tv_nsec = abs_timeout % (1000*1000*1000);
+@@ -135,7 +135,7 @@ do_futex_fence_wait(struct util_queue_fence *fence,
+             return false;
+       }
+ 
+-      v = p_atomic_read_relaxed(&fence->val);
++      v = p_atomic_read(&fence->val);
+    }
+ 
+    return true;
+diff --git a/src/util/u_queue.h b/src/util/u_queue.h
+index 7cbb89c..1ab6197 100644
+--- a/src/util/u_queue.h
++++ b/src/util/u_queue.h
+@@ -115,7 +115,8 @@ util_queue_fence_reset(struct util_queue_fence *fence)
+ static inline bool
+ util_queue_fence_is_signalled(struct util_queue_fence *fence)
+ {
+-   return p_atomic_read_relaxed(&fence->val) == 0;
++   /* the caller may read what the job wrote */
++   return p_atomic_read(&fence->val) == 0;
+ }
+ #endif
+ 

@@ -1,0 +1,171 @@
+Compile geometry pipelines with empty interfaces.
+
+Vertex shaders that write nothing, and geometry shaders that read or emit
+nothing, didn't compile.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0075.
+Upstream: no report or fix found.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 8306505..358f3cc 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2042,7 +2042,8 @@ void CompilerMSL::emit_mesh_wrapper()
+ 
+ 	if (execution.model == ExecutionModelVertex)
+ 	{
+-		auto out_var_type = get_variable_data_type(get<SPIRVariable>(stage_out_var_id));
++		// A vertex shader may write nothing, when the geometry shader makes up its vertices.
++		auto out_var_type = stage_out_var_id ? get_variable_data_type(get<SPIRVariable>(stage_out_var_id)) : SPIRType(OpTypeStruct);
+ 		uint32_t per_vertex_type_id = 0;
+ 		ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
+ 			auto &type = get_variable_data_type(var);
+@@ -2350,7 +2351,10 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 			statement(to_name(var.self), " = ", load_string, ";");
+ 		});
+ 
+-		statement(type_to_glsl(out_var_type), " out = ", execution.name, "(");
++		if (stage_out_var_id)
++			statement(type_to_glsl(out_var_type), " out = ", execution.name, "(");
++		else
++			statement(execution.name, "(");
+ 		bool need_comma = false;
+ 		if (stage_in_var_id)
+ 		{
+@@ -2479,8 +2483,7 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 		statement("struct ");
+ 		begin_scope();
+ 
+-		auto &ib_var = get<SPIRVariable>(stage_in_var_id);
+-		auto &ib_type = get_variable_data_type(ib_var);
++		auto ib_type = stage_in_var_id ? get_variable_data_type(get<SPIRVariable>(stage_in_var_id)) : SPIRType(OpTypeStruct);
+ 
+ 		// The payload transports data between object and mesh functions; it is
+ 		// not a raster stage interface and must not carry Metal attributes.
+@@ -2526,8 +2529,8 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 
+ 		begin_scope();
+ 
+-		auto in_var_type = get_variable_data_type(get<SPIRVariable>(stage_in_var_id));
+-		statement(type_to_glsl(in_var_type), " ", to_name(stage_in_var_id), ";");
++		if (stage_in_var_id)
++			statement(type_to_glsl(ib_type), " ", to_name(stage_in_var_id), ";");
+ 
+ 		statement("const unsigned long vertexCount = ", vertex_count,";");
+ 		statement("for (unsigned long i = 0; i < vertexCount; ++i)");
+@@ -2559,9 +2562,11 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 		end_scope();
+ 
+ 		if (xfb_buffer_id)
+-			statement(join(execution.name, "(outputMesh, payload.primitiveIndex, ", to_name(stage_in_var_id)));
++			statement(execution.name, "(outputMesh, payload.primitiveIndex");
+ 		else
+-			statement(join(execution.name, "(outputMesh, ", to_name(stage_in_var_id)));
++			statement(execution.name, "(outputMesh");
++		if (stage_in_var_id)
++			statement(", ", to_name(stage_in_var_id));
+ 
+ 		if (msl_options.argument_buffers)
+ 		{
+@@ -2590,17 +2595,23 @@ if (drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5) {
+ 			else
+ 				statement(", ", resource.name);
+ 		}
+-		bool passed_primitive_id = false;
++		// There is one invocation per primitive, see maxGeometryShaderInvocations.
++		bool passed_primitive_id = false, passed_invocation_id = false;
+ 		ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var) {
+-			if (passed_primitive_id || var.storage != StorageClassInput || !is_builtin_variable(var) ||
++			if (var.storage != StorageClassInput || !is_builtin_variable(var) ||
+ 			    !interface_variable_exists_in_entry_point(id))
+ 				return;
+ 			auto builtin = BuiltIn(get_decoration(id, DecorationBuiltIn));
+-			if (active_input_builtins.get(builtin) && builtin == BuiltInPrimitiveId)
++			if (active_input_builtins.get(builtin) && builtin == BuiltInPrimitiveId && !passed_primitive_id)
+ 			{
+ 				statement(", payload.primitiveIndex");
+ 				passed_primitive_id = true;
+ 			}
++			else if (active_input_builtins.get(builtin) && builtin == BuiltInInvocationId && !passed_invocation_id)
++			{
++				statement(", 0");
++				passed_invocation_id = true;
++			}
+ 		});
+ 
+ 		statement(");");
+@@ -2852,7 +2863,12 @@ string CompilerMSL::compile()
+ 
+ 		entry_func.fixup_hooks_in.push_back([=]()
+ 		{
+-			statement("mesh_stream_t meshStream(spvMeshOut, ", to_name(stage_out_var_id),", ", to_name(stage_out_mesh_primitive_var_id) ,");");
++			if (!stage_out_var_id)
++				statement("spvNoVertex out = {};");
++			if (!stage_out_mesh_primitive_var_id)
++				statement("spvNoPrimitive spvPrimitive = {};");
++			statement("mesh_stream_t meshStream(spvMeshOut, ", stage_out_var_id ? to_name(stage_out_var_id) : "out", ", ",
++			          stage_out_mesh_primitive_var_id ? to_name(stage_out_mesh_primitive_var_id) : "spvPrimitive", ");");
+ 		});
+ 	}
+ 
+@@ -2890,9 +2906,19 @@ string CompilerMSL::compile()
+ 		{
+ 			auto output_primitives = execution.output_primitives;
+ 			auto output_vertices   = execution.output_vertices;
++			// The stream is declared also when the shader emits nothing.
++			add_spv_func_and_recompile(SPVFuncImplEmitVertex);
+ 
+-			auto vertex_type = type_to_glsl(get_variable_data_type(get<SPIRVariable>(stage_out_var_id)));
+-			auto prim_type = type_to_glsl(get_variable_data_type(get<SPIRVariable>(stage_out_mesh_primitive_var_id)));
++			// A mesh needs a position, also when the shader emits nothing.
++			string vertex_type = "spvNoVertex", prim_type = "spvNoPrimitive";
++			if (stage_out_var_id)
++				vertex_type = type_to_glsl(get_variable_data_type(get<SPIRVariable>(stage_out_var_id)));
++			else
++				statement("struct spvNoVertex { float4 gl_Position [[position]]; };");
++			if (stage_out_mesh_primitive_var_id)
++				prim_type = type_to_glsl(get_variable_data_type(get<SPIRVariable>(stage_out_mesh_primitive_var_id)));
++			else
++				statement("struct spvNoPrimitive {};");
+ 
+ 			string output_topology = "";
+ 
+@@ -2906,13 +2932,13 @@ string CompilerMSL::compile()
+ 			{
+ 				output_topology = "line";
+ 				if (!output_vertices) output_vertices = 2;
+-				if (!output_primitives) output_primitives = output_vertices - 1;
++				if (!output_primitives) output_primitives = max(output_vertices, 2u) - 1;
+ 			}
+ 			else if (execution.flags.get(ExecutionModeOutputTriangleStrip))
+ 			{
+ 				output_topology = "triangle";
+ 				if (!output_vertices) output_vertices = 3;
+-				if (!output_primitives) output_primitives = output_vertices - 2;
++				if (!output_primitives) output_primitives = max(output_vertices, 3u) - 2;
+ 			}
+ 
+ 			statement("enum { VERTEX_COUNT = ", std::to_string(output_vertices), ", PRIMITIVE_COUNT = ", std::to_string(output_primitives), " };");
+@@ -13787,15 +13813,16 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
+ 		{
+ 			auto output_primitives = execution.output_primitives;
+ 			if (!output_primitives) output_primitives = execution.output_vertices - 2;
+-			decl += "mesh_stream_t::mesh_t spvMeshOut, ";
++			decl += "mesh_stream_t::mesh_t spvMeshOut";
+ 			if (xfb_buffer_id)
+-				decl += "uint spvPrimitiveIndex, ";
++				decl += ", uint spvPrimitiveIndex";
+ 		}
+ 
+-		if (msl_options.argument_buffers)
+-			decl += entry_point_args_argument_buffer(!func.arguments.empty());
+-		else
+-			decl += entry_point_args_classic(!func.arguments.empty());
++		string entry_args = msl_options.argument_buffers ? entry_point_args_argument_buffer(!func.arguments.empty()) :
++		                                                   entry_point_args_classic(!func.arguments.empty());
++		if (execution.model == ExecutionModelGeometry && !entry_args.empty())
++			decl += ", ";
++		decl += entry_args;
+ 
+ 		if (msl_subgroup_size_id && msl_subgroup_size_id != builtin_subgroup_size_id)
+ 		{

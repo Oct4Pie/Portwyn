@@ -1,0 +1,25 @@
+[Default Applications]
+inode/directory=portwyn-files.desktop
+text/html=portwyn-browser.desktop
+x-scheme-handler/http=portwyn-browser.desktop
+x-scheme-handler/https=portwyn-browser.desktop
+application/x-msdownload=portwyn-exe.desktop
+application/vnd.microsoft.portable-executable=portwyn-exe.desktop
+application/x-dosexec=portwyn-exe.desktop
+application/x-ms-dos-executable=portwyn-exe.desktop
+application/x-ms-ne-executable=portwyn-exe.desktop
+application/x-msi=portwyn-exe.desktop
+application/x-ms-installer=portwyn-exe.desktop
+
+[Added Associations]
+inode/directory=portwyn-files.desktop;
+text/html=portwyn-browser.desktop;
+x-scheme-handler/http=portwyn-browser.desktop;
+x-scheme-handler/https=portwyn-browser.desktop;
+application/x-msdownload=portwyn-exe.desktop;
+application/vnd.microsoft.portable-executable=portwyn-exe.desktop;
+application/x-dosexec=portwyn-exe.desktop;
+application/x-ms-dos-executable=portwyn-exe.desktop;
+application/x-ms-ne-executable=portwyn-exe.desktop;
+application/x-msi=portwyn-exe.desktop;
+application/x-ms-installer=portwyn-exe.desktop;

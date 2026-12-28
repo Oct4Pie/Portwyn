@@ -1,0 +1,60 @@
+Subject: Take two instructions per untracked visit when the first writes no memory
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0059
+Upstream: no report or fix found
+
+Follows 0036, which took one at a time because an instruction could change the
+next one. One that only writes a register can't.
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 3d8a95c..cbef7ff 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1017,6 +1017,17 @@ bool ContextImpl::ShouldTrackVolatilePage(uint64_t Page) {
+   return true;
+ }
+ 
++// True for common instructions that only write a general register. Others may do so too.
++static bool OnlyWritesRegister(const FEXCore::X86Tables::DecodedInst& Inst) {
++  const auto Op = Inst.OP;
++  if (!Inst.Dest.IsGPR() || Op > 0xff || Inst.TableInfo != &FEXCore::X86Tables::BaseOps[Op]) {
++    return false;
++  }
++  const bool ALU = Op < 0x40 && (Op & 7) < 6;
++  const bool MOV = (Op >= 0x88 && Op <= 0x8b) || (Op >= 0xb0 && Op <= 0xbf);
++  return ALU || MOV || Op == 0x8d; // LEA
++}
++
+ // A block in a volatile region that isn't in the lookup caches. Blocks of the form [one position-independent
+ // instruction][jmp rel8/rel32 out of the region] produce the same host code wherever they are (the JIT resolves the exit
+ // to an absolute target), so they are cached by content for the thread's current code buffer and never by address.
+@@ -1036,6 +1047,7 @@ std::optional<uintptr_t> ContextImpl::CompileVolatileBlock(FEXCore::Core::Intern
+   uint8_t JmpBytes[5] {};
+   uint8_t JmpLen = 0;
+   uint64_t Target = 0;
++  uint64_t VisitInst = 1;
+   if (BlockInfo->Blocks.size() == 1) {
+     const auto& Block = BlockInfo->Blocks[0];
+     if (Block.Entry == GuestRIP && Block.BlockStatus == FEXCore::Frontend::Decoder::DecodedBlockStatus::SUCCESS && Block.NumInstructions == 2) {
+@@ -1075,6 +1087,12 @@ std::optional<uintptr_t> ContextImpl::CompileVolatileBlock(FEXCore::Core::Intern
+     }
+   }
+ 
++  // Without a trap an instruction could change the next one unnoticed, so only take two if the first can't write memory.
++  if (Eligible || (BlockInfo->Blocks.size() == 1 && BlockInfo->Blocks[0].NumInstructions == 2 &&
++                   OnlyWritesRegister(BlockInfo->Blocks[0].DecodedInstructions[0]))) {
++    VisitInst = 2;
++  }
++
+   if (Eligible) {
+     const void* Buffer = Thread->CPUBackend->GetCurrentCodeBufferPtr();
+     const uint64_t Generation = Thread->CPUBackend->GetCurrentCodeBufferGeneration();
+@@ -1109,8 +1127,6 @@ std::optional<uintptr_t> ContextImpl::CompileVolatileBlock(FEXCore::Core::Intern
+   }
+ 
+   // Compile for this visit only: no lookup cache entry, no executable-range tracking (so no write trap).
+-  // Without a trap an instruction could change the next one unnoticed, so take them one at a time.
+-  const uint64_t VisitInst = Eligible ? 2 : 1;
+   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, VisitInst, false);
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, VisitInst);

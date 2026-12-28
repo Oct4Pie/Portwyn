@@ -1,0 +1,230 @@
+Subject: proxy: mark the ring of a dead Venus worker as fatal
+
+A worker sets the fatal bit when it fails itself. One that was killed or
+crashed can't, so the guest saw its fences retire as signaled and then
+waited for replies. The worker now records its first ring in the shmem it
+shares with the proxy, and the proxy sets the bit when it destroys a context
+whose worker is gone. The offset is checked against the ring's memory.
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0079.
+Upstream: not present in virglrenderer main.
+
+diff --git a/server/render_context.c b/server/render_context.c
+index 5c060960ec1b..b5508d826c86 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -33,6 +33,14 @@ render_context_update_timeline(struct render_context *ctx,
+       write_eventfd(ctx->fence_eventfd, 1);
+ }
+ 
++void
++render_context_set_ring(struct render_context *ctx, uint32_t res_id, uint32_t status_offset)
++{
++   atomic_uint *ring = &ctx->shmem_timelines[ctx->timeline_count];
++   atomic_store(&ring[1], status_offset);
++   atomic_store(&ring[0], res_id);
++}
++
+ static void
+ render_context_trace_fence_map(struct render_context *ctx,
+                                const struct render_context_op_submit_fence_request *req)
+@@ -242,7 +250,11 @@ render_context_dispatch_init(struct render_context *ctx,
+       return false;
+ 
+    const struct render_context_op_init_request *req = &request->init;
+-   const int timeline_count = req->shmem_size / sizeof(*ctx->shmem_timelines);
++   if (req->shmem_size < RENDER_CONTEXT_SHMEM_RING_WORDS * sizeof(*ctx->shmem_timelines))
++      return false;
++
++   const int timeline_count =
++      req->shmem_size / sizeof(*ctx->shmem_timelines) - RENDER_CONTEXT_SHMEM_RING_WORDS;
+    const int shmem_fd = fds[0];
+    const int fence_eventfd = fd_count == 2 ? fds[1] : -1;
+ 
+diff --git a/server/render_context.h b/server/render_context.h
+index 9ce3dbb51ff7..fe20b091a590 100644
+--- a/server/render_context.h
++++ b/server/render_context.h
+@@ -61,6 +61,9 @@ struct render_context_args {
+ bool
+ render_context_main(const struct render_context_args *args);
+ 
++void
++render_context_set_ring(struct render_context *ctx, uint32_t res_id, uint32_t status_offset);
++
+ void
+ render_context_update_timeline(struct render_context *ctx,
+                                uint32_t ring_idx,
+diff --git a/server/render_protocol.h b/server/render_protocol.h
+index 2b88f0876a87..65448d5831d3 100644
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -118,11 +118,14 @@ struct render_context_op_nop_request {
+    struct render_context_op_header header;
+ };
+ 
++#define RENDER_CONTEXT_SHMEM_RING_WORDS 2
++
+ /* Initialize the context.
+  *
+  * The shmem is required and currently holds an array of atomic_uint.  Each
+  * atomic_uint represents the current sequence number of a ring (as defined by
+- * the virtio-gpu spec).
++ * the virtio-gpu spec).  Two more words follow: the resource of the context's
++ * first Venus ring (0 until there is one) and the offset of its status word.
+  *
+  * The eventfd is optional.  When given, it will be written to when there are
+  * changes to any of the sequence numbers.
+diff --git a/server/render_state.c b/server/render_state.c
+index f0f548734efb..f07835189a67 100644
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -130,11 +130,21 @@ render_state_cb_retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_
+ }
+ 
+ #ifdef ENABLE_VENUS
++static void
++render_state_cb_first_ring(uint32_t ctx_id, uint32_t res_id, uint32_t status_offset)
++{
++   struct render_context *ctx = render_state_lookup_context(ctx_id);
++   assert(ctx);
++
++   render_context_set_ring(ctx, res_id, status_offset);
++}
++
+ static const struct vkr_renderer_callbacks render_state_vkr_cbs = {
+ #ifndef ENABLE_SAME_PROCESS_RENDER_SERVER
+    .debug_logger = render_state_cb_debug_logger,
+ #endif
+    .retire_fence = render_state_cb_retire_fence,
++   .first_ring = render_state_cb_first_ring,
+ };
+ #endif
+ 
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index c7d4a1620e71..95f123bf3cb2 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -22,6 +22,7 @@
+ #include "util/anon_file.h"
+ #include "util/bitscan.h"
+ #include "virgl_fence.h"
++#include "virgl_resource.h"
+ 
+ #include "proxy_client.h"
+ 
+@@ -648,11 +649,45 @@ proxy_context_attach_resource(struct virgl_context *base, struct virgl_resource
+       close(res_fd);
+ }
+ 
++/* VK_RING_STATUS_FATAL_BIT_MESA */
++#define PROXY_RING_STATUS_FATAL 0x2u
++
++/* A worker that was killed could not set the fatal bit of its ring. Set it here,
++ * so that the guest reports a lost device instead of waiting for replies. */
++static void
++proxy_context_mark_ring_fatal(struct proxy_context *ctx)
++{
++   if (!ctx->timeline_seqnos)
++      return;
++
++   const uint32_t res_id = atomic_load(&ctx->timeline_seqnos[PROXY_CONTEXT_TIMELINE_COUNT]);
++   const uint32_t offset =
++      atomic_load(&ctx->timeline_seqnos[PROXY_CONTEXT_TIMELINE_COUNT + 1]);
++   if (!res_id || !proxy_context_resource_find(ctx, res_id))
++      return;
++
++   const struct virgl_resource *res = virgl_resource_lookup(res_id);
++   struct stat st;
++   if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM || fstat(res->fd, &st) ||
++       offset % sizeof(atomic_uint) ||
++       (uint64_t)offset + sizeof(atomic_uint) > (uint64_t)st.st_size)
++      return;
++
++   char *ptr = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, res->fd, 0);
++   if (ptr == MAP_FAILED)
++      return;
++   atomic_fetch_or((atomic_uint *)(ptr + offset), PROXY_RING_STATUS_FATAL);
++   munmap(ptr, st.st_size);
++}
++
+ static void
+ proxy_context_destroy(struct virgl_context *base)
+ {
+    struct proxy_context *ctx = (struct proxy_context *)base;
+ 
++   if (!proxy_socket_is_connected(&ctx->socket))
++      proxy_context_mark_ring_fatal(ctx);
++
+    /* ask the server process to terminate the context process */
+    if (!proxy_client_destroy_context(ctx->client, ctx->base.ctx_id))
+       proxy_log("failed to destroy ctx %d", ctx->base.ctx_id);
+@@ -802,7 +837,8 @@ fail:
+ static bool
+ proxy_context_init_shmem(struct proxy_context *ctx)
+ {
+-   const size_t shmem_size = sizeof(*ctx->timeline_seqnos) * PROXY_CONTEXT_TIMELINE_COUNT;
++   const size_t shmem_size = sizeof(*ctx->timeline_seqnos) *
++      (PROXY_CONTEXT_TIMELINE_COUNT + RENDER_CONTEXT_SHMEM_RING_WORDS);
+    ctx->shmem.fd = alloc_memfd("proxy-ctx", shmem_size, &ctx->shmem.ptr);
+    if (ctx->shmem.fd < 0)
+       return false;
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 39e4fc8548d6..03cfcf3777ca 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -47,6 +47,7 @@ enum vkr_context_validate_level {
+ struct vkr_context {
+    uint32_t ctx_id;
+    vkr_renderer_retire_fence_callback_type retire_fence;
++   vkr_renderer_first_ring_callback_type first_ring;
+ 
+    char *debug_name;
+    enum vkr_context_validate_level validate_level;
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index 2c0afec3247e..b0dfcd448c37 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -131,6 +131,7 @@ vkr_renderer_create_context(uint32_t ctx_id,
+    if (!ctx)
+       return false;
+ 
++   ctx->first_ring = vkr_state.cbs->first_ring;
+    list_addtail(&ctx->head, &vkr_state.contexts);
+ 
+    return true;
+diff --git a/src/venus/vkr_renderer.h b/src/venus/vkr_renderer.h
+index be3ae04605ef..b2883c8fd461 100644
+--- a/src/venus/vkr_renderer.h
++++ b/src/venus/vkr_renderer.h
+@@ -21,9 +21,14 @@ typedef void (*vkr_renderer_retire_fence_callback_type)(uint32_t ctx_id,
+                                                         uint32_t ring_idx,
+                                                         uint64_t fence_id);
+ 
++typedef void (*vkr_renderer_first_ring_callback_type)(uint32_t ctx_id,
++                                                      uint32_t res_id,
++                                                      uint32_t status_offset);
++
+ struct vkr_renderer_callbacks {
+    virgl_log_callback_type debug_logger;
+    vkr_renderer_retire_fence_callback_type retire_fence;
++   vkr_renderer_first_ring_callback_type first_ring; /* optional */
+ };
+ 
+ size_t
+diff --git a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
+index 7c0db754953f..59f740a879c7 100644
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -283,6 +283,11 @@ vkr_dispatch_vkCreateRingMESA(struct vn_dispatch_context *dispatch,
+       ring->prio = priority_info->priority;
+    }
+ 
++   if (ctx->first_ring) {
++      ctx->first_ring(ctx->ctx_id, info->resourceId, (uint32_t)layout.status.begin);
++      ctx->first_ring = NULL;
++   }
++
+    vkr_ring_start(ring);
+ }
+ 

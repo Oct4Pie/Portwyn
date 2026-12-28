@@ -1,0 +1,24 @@
+Subject: kk: set the state again after the compute work of point polygons
+
+Every draw with VK_POLYGON_MODE_POINT crashed. Its vertices are built by
+compute, which ends the render pass. The draw then went into a new pass that
+had no pipeline and no other state.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0325.
+Upstream: main has no point polygons. The draft !47642 builds them
+with the geometry shader path, which sets the state after its compute work.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47642
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -3324,6 +3324,8 @@ kk_launch_polygon_point(struct kk_cmd_buffer *cmd,
+    kk_dispatch_compute(compute, grid_gs, wg);
+    kk_point_compute_barrier(compute);
+ 
++   /* The compute work ended the render pass, and a new one starts empty. */
++   kk_flush_gfx_state(cmd);
+    mtl_render_encoder *render = cs_get_render(cmd);
+    /*
+     * Source facing is encoded by the surrogate triangle winding, so one public

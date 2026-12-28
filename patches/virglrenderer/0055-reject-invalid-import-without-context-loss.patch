@@ -1,0 +1,35 @@
+From: Portwyn contributors
+Subject: [PATCH] vkr: reject unknown imported resources without losing the context
+
+A stale client buffer can reach the compositor's import path. There is
+no command decoding error here, so return the API's invalid-handle
+result, as for an unsupported fd type, and let wlroots reject that
+buffer. Unknown-object and malformed-command validation stay fatal
+elsewhere.
+
+Base: a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e
+Upstream: main 29a4b623a8a15416fa12ab21a1982f75bb6b67e4 and !1696 keep
+context-fatal handling for these two lookup failures; the !1696
+discussion concerns SHM sharing and memory types, not lookup failure
+recovery.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1696
+
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -21,7 +21,6 @@
+    struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
+    if (!res) {
+       vkr_log("failed to import resource: invalid res_id %u", res_info->resourceId);
+-      vkr_context_set_fatal(ctx);
+       return false;
+    }
+ 
+@@ -525,7 +524,7 @@
+    struct vkr_resource *res = vkr_context_get_resource(ctx, args->resourceId);
+    if (!res) {
+       vkr_log("failed to query resource props: invalid res_id %u", args->resourceId);
+-      vkr_context_set_fatal(ctx);
++      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       return;
+    }
+ 

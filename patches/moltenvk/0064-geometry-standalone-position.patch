@@ -1,0 +1,50 @@
+Pass a position that isn't in a block to geometry shaders.
+
+Zink writes gl_Position as a variable of its own. The payload between the
+vertex and the geometry shader left it out, and everything drew black.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0063.
+Upstream: no report or fix found.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index a052d40..e6859ac 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2063,9 +2063,11 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		uint32_t member_index = 0;
+ 		for (auto &member : out_var_type.member_types)
+ 		{
+-			if (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
++			if ((!per_vertex_type_id && has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
++			     get_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) == BuiltInPosition) ||
++			    (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
+ 			    (outputs_by_location.empty() || outputs_by_location.count({ get_member_location(out_var_type.self, member_index),
+-			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) })))
++			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) }))))
+ 			{
+ 				emit_struct_member(out_var_type, member, member_index);
+ 			}
+@@ -2389,9 +2391,11 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		member_index = 0;
+ 		for (auto &member : out_var_type.member_types)
+ 		{
+-			if (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
++			if ((!per_vertex_type_id && has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
++			     get_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) == BuiltInPosition) ||
++			    (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
+ 			    (outputs_by_location.empty() || outputs_by_location.count({ get_member_location(out_var_type.self, member_index),
+-			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) })))
++			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) }))))
+ 				statement("payload.vertices[i].in.", to_member_name(out_var_type, member_index), " = out.", to_member_name(out_var_type, member_index), ";");
+ 			member_index++;
+ 		}
+@@ -2507,7 +2511,8 @@ void CompilerMSL::emit_mesh_wrapper()
+ 				return;
+ 
+ 			// Scalar builtins are function arguments, not per-vertex payload arrays.
+-			if (is_builtin_variable(var) && get_variable_data_type(var).basetype != SPIRType::Struct)
++			if (is_builtin_variable(var) && get_variable_data_type(var).basetype != SPIRType::Struct &&
++			    get_variable_data_type(var).array.empty())
+ 				return;
+ 			statement("if (i < sizeof(", name, ") / sizeof(", name, "[0]))");
+ 			statement("\t", name, "[i] = out.", name, ";");

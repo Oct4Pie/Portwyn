@@ -1,0 +1,161 @@
+Subject: [PATCH] kk: keep recently read AIR for pipelines sharing shader stages
+
+Repeated stages reopened and decompressed the disk record on each
+pipeline. Retain small validated records separately from pending writes.
+Only use this on the path holding the per-key gate. Decode and validate
+again on each hit, and drop both copies on rejection or replacement.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0241
+Local MSC cache. Upstream review 2026-12-15:
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/39454
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43021
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/38019
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/9578
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -601,12 +601,14 @@
+    struct disk_cache *disk;
+    bool disabled;
+    NSCache *records;
++   NSCache *recent_air;
+    NSCondition *gate;
+    NSMutableSet *inflight;
+    uint8_t identity[32];
+ }
+ - (id)initWithDevice:(struct kk_device *)dev;
+ - (NSData *)read:(const uint8_t *)key;
++- (NSData *)readDisk:(const uint8_t *)key;
+ - (void)write:(const uint8_t *)key data:(const void *)data size:(size_t)size;
+ - (void)remove:(const uint8_t *)key;
+ - (void)begin:(const uint8_t *)key;
+@@ -663,6 +665,10 @@
+       fprintf(stderr, "PORTWYN_KK_MSC_CACHE persistence=unavailable bounded-multifile-required\n");
+    records = disabled ? nil : [NSCache new];
+    records.totalCostLimit = 64 * 1024 * 1024;
++   /* A scan of existing shaders must not evict pending disk writes. */
++   recent_air = disabled ? nil : [NSCache new];
++   recent_air.totalCostLimit = 4 * 1024 * 1024;
++   recent_air.countLimit = 256;
+    gate = [NSCondition new];
+    inflight = [NSMutableSet new];
+    return self;
+@@ -671,6 +677,7 @@
+ {
+    if (disk) disk_cache_destroy(disk);
+    [records release];
++   [recent_air release];
+    [gate release];
+    [inflight release];
+    [super dealloc];
+@@ -680,6 +687,10 @@
+    NSData *k = [NSData dataWithBytes:key length:32];
+    NSData *data = [[[records objectForKey:k] retain] autorelease];
+    if (data) return data;
++   return [self readDisk:key];
++}
++- (NSData *)readDisk:(const uint8_t *)key
++{
+    if (!disk) return nil;
+    size_t size = 0;
+    void *bytes = disk_cache_get(disk, key, &size);
+@@ -690,19 +701,22 @@
+       disk_cache_remove(disk, key);
+       return nil;
+    }
+-   data = [NSData dataWithBytesNoCopy:bytes length:size freeWhenDone:YES];
+-   return data;
++   return [NSData dataWithBytesNoCopy:bytes length:size freeWhenDone:YES];
+ }
+ - (void)write:(const uint8_t *)key data:(const void *)data size:(size_t)size
+ {
+    if (!data || disabled) return;
+    NSData *value = [NSData dataWithBytes:data length:size];
+-   [records setObject:value forKey:[NSData dataWithBytes:key length:32] cost:size];
++   NSData *k = [NSData dataWithBytes:key length:32];
++   [recent_air removeObjectForKey:k];
++   [records setObject:value forKey:k cost:size];
+    if (disk) disk_cache_put(disk, key, data, size, NULL);
+ }
+ - (void)remove:(const uint8_t *)key
+ {
+-   [records removeObjectForKey:[NSData dataWithBytes:key length:32]];
++   NSData *k = [NSData dataWithBytes:key length:32];
++   [recent_air removeObjectForKey:k];
++   [records removeObjectForKey:k];
+    if (disk) disk_cache_remove(disk, key);
+ }
+ - (void)begin:(const uint8_t *)key
+@@ -1069,36 +1083,56 @@
+ 
+ static bool
+ msc_cache_read_impl(KKMSCCache *cache, const uint8_t key[32], uint32_t stage,
+-               struct kk_msc_cache_record *record)
++                    struct kk_msc_cache_record *record, bool gated, bool *reused)
+ {
+-   NSData *data = [cache read:key];
++   /* Only the ordinary stage path holds begin:key through end:key.
++    * Keep the bytes alive until the caller finishes using record->payload. */
++   NSData *k = gated && cache && cache->disk ? [NSData dataWithBytes:key length:32] : nil;
++   NSData *data = k ? [[[cache->records objectForKey:k] retain] autorelease] : [cache read:key];
++   bool read_disk = k && !data;
++   if (read_disk)
++      data = [[[cache->recent_air objectForKey:k] retain] autorelease];
++   *reused = read_disk && data;
++   if (read_disk && !data)
++      data = [cache readDisk:key];
+    if (!data) return false;
+    if (!kk_msc_cache_decode(data.bytes, data.length, key, stage, record)) {
+       msc_cache_log("record", "invalid", key);
+       [cache remove:key];
+       return false;
+    }
++   if (read_disk && !*reused && record->kind == KK_MSC_CACHE_AIR &&
++       data.length <= 256 * 1024)
++      [cache->recent_air setObject:data forKey:k cost:data.length];
+    return true;
+ }
+ 
+ static bool
+-msc_cache_read(KKMSCCache *cache, const uint8_t key[32], uint32_t stage,
+-               struct kk_msc_cache_record *record)
++msc_cache_read_stage(KKMSCCache *cache, const uint8_t key[32], uint32_t stage,
++                     struct kk_msc_cache_record *record, bool gated)
+ {
+    const bool profile = debug_get_bool_option("PORTWYN_KK_CACHE_TIMING", false);
+    const int64_t started = profile ? os_time_get_nano() : 0;
+-   bool found = msc_cache_read_impl(cache, key, stage, record);
++   bool reused;
++   bool found = msc_cache_read_impl(cache, key, stage, record, gated, &reused);
+    if (profile) {
+       uint64_t thread = 0;
+       pthread_threadid_np(NULL, &thread);
+-      fprintf(stderr, "PORTWYN_KK_MSC_CACHE_TIMING worker=%u thread=%llu stage=%u kind=%u result=%s elapsed_ns=%lld\n",
++      fprintf(stderr, "PORTWYN_KK_MSC_CACHE_TIMING worker=%u thread=%llu stage=%u kind=%u result=%s elapsed_ns=%lld reused=%u\n",
+               (unsigned)getpid(), (unsigned long long)thread, stage,
+               found ? record->kind : 0, found ? "hit" : "miss",
+-              (long long)(os_time_get_nano() - started));
++              (long long)(os_time_get_nano() - started), (unsigned)reused);
+    }
+    return found;
+ }
+ 
++static bool
++msc_cache_read(KKMSCCache *cache, const uint8_t key[32], uint32_t stage,
++               struct kk_msc_cache_record *record)
++{
++   return msc_cache_read_stage(cache, key, stage, record, false);
++}
++
+ static void
+ msc_cache_write(KKMSCCache *cache, const uint8_t key[32],
+                 const struct kk_msc_cache_record *record)
+@@ -3260,7 +3294,7 @@
+       uint32_t rejection = 0;
+       if (keyed) {
+          struct kk_msc_cache_record record;
+-         if (msc_cache_read(cache, key, info->stage, &record)) {
++         if (msc_cache_read_stage(cache, key, info->stage, &record, true)) {
+             if (record.kind == KK_MSC_CACHE_NEGATIVE) {
+                *reason = msc_cache_rejection(record.rejection);
+                msc_cache_log("negative", "hit", key);

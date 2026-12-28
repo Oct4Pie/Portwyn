@@ -1,0 +1,43 @@
+Subject: ntdll, wow64, kernelbase: Request a full flush when the notification list is full
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0043
+Upstream: no fix found on WineHQ master
+
+Later changes from another process were dropped.
+
+diff --git a/dlls/kernelbase/memory.c b/dlls/kernelbase/memory.c
+index 75588b5..fc7f0e2 100644
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -93,6 +93,7 @@ static void send_cross_process_notification( CROSS_PROCESS_WORK_LIST *list, UINT
+         }
+         RtlWow64PushCrossProcessWorkOntoWorkList( &list->work_list, entry, &unused );
+     }
++    else RtlWow64RequestCrossProcessHeavyFlush( &list->work_list );
+ #endif
+ }
+ 
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 69365d8..7fac08c 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -175,6 +175,7 @@ static BOOL send_cross_process_notification( HANDLE process, UINT id, const void
+         }
+         RtlWow64PushCrossProcessWorkOntoWorkList( &list->work_list, entry, &unused );
+     }
++    else RtlWow64RequestCrossProcessHeavyFlush( &list->work_list );
+     NtUnmapViewOfSection( GetCurrentProcess(), list );
+     NtClose( section );
+     return TRUE;
+diff --git a/dlls/wow64/virtual.c b/dlls/wow64/virtual.c
+index b4778a8..575defd 100644
+--- a/dlls/wow64/virtual.c
++++ b/dlls/wow64/virtual.c
+@@ -57,6 +57,7 @@ static BOOL WINAPIV send_cross_process_notification( HANDLE process, UINT id, co
+         }
+         RtlWow64PushCrossProcessWorkOntoWorkList( &list->work_list, entry, &unused );
+     }
++    else RtlWow64RequestCrossProcessHeavyFlush( &list->work_list );
+     NtUnmapViewOfSection( GetCurrentProcess(), list );
+     NtClose( section );
+     return TRUE;

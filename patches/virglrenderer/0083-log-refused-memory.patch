@@ -1,0 +1,150 @@
+Subject: venus: log the first refusal of each kind of memory
+
+The guest only sees a result code. Print the size with the limit or the
+system's error once per cause. The parsed budget marker is unchanged.
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0082.
+Upstream: not present in virglrenderer main, 2026-12-23.
+
+diff --git a/src/portwyn_metal_budget.m b/src/portwyn_metal_budget.m
+index b8b3a8a..35303b7 100644
+--- a/src/portwyn_metal_budget.m
++++ b/src/portwyn_metal_budget.m
+@@ -20,7 +20,7 @@ enum { slot_count = 256 };
+ static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_once_t once = PTHREAD_ONCE_INIT;
+ static int fd = -1, slot = -1;
+-static uint64_t limit, committed, pending, last_refusal;
++static uint64_t limit, committed, pending, last_refusal, last_others;
+ static uint64_t busy_until, last_busy;
+ static _Atomic uint64_t next_sample;
+ static bool enabled, trace;
+@@ -183,6 +183,7 @@ publish(uint64_t own, uint64_t request, bool desktop)
+          others += lesser(rows[i], limit - others);
+       }
+    }
++   last_others = others;
+    ok = fits(own, request, others, desktop);
+    uint64_t charge = own + (ok ? request : 0);
+    if (rows[slot] != charge && !write_row(slot, charge))
+@@ -222,6 +223,13 @@ portwyn_metal_reserve_for(uint64_t bytes, bool desktop)
+       if (!last_refusal || now - last_refusal >= 1000000000) {
+          last_refusal = now;
+          fprintf(stderr, "PORTWYN_METAL_BUDGET_REFUSED:%d\n", getpid());
++         static bool said;
++         if (!said) {
++            said = true;
++            fprintf(stderr, "renderer memory refused: Metal budget, bytes=%" PRIu64
++                    " used=%" PRIu64 " others=%" PRIu64 " limit=%" PRIu64 "\n",
++                    bytes, charge(), last_others, limit);
++         }
+       }
+    }
+    pthread_mutex_unlock(&mutex);
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 74e81ab..bc69136 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -6,7 +6,12 @@
+ #include "vkr_device_memory.h"
+ #include "../portwyn_metal_budget.h"
+ 
++#include <errno.h>
++#include <inttypes.h>
+ #include <math.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <string.h>
+ 
+ #include "venus-protocol/vn_protocol_renderer_transport.h"
+ 
+@@ -14,6 +19,14 @@
+ #include "vkr_host_memory.h"
+ #include "vkr_physical_device.h"
+ 
++/* The guest gets a result without a cause. Say it once per cause. */
++#define VKR_LOG_REFUSED_ONCE(fmt, ...)                                                   \
++   do {                                                                                  \
++      static atomic_flag said = ATOMIC_FLAG_INIT;                                        \
++      if (!atomic_flag_test_and_set(&said))                                              \
++         fprintf(stderr, "renderer memory refused: " fmt "\n", __VA_ARGS__);             \
++   } while (0)
++
+ static bool
+ vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
+                                    const VkImportMemoryResourceInfoMESA *res_info,
+@@ -274,12 +287,17 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM &&
+           physical_dev->use_host_memory_import) {
+          if (alloc_info->allocationSize > res->size) {
++            VKR_LOG_REFUSED_ONCE("import larger than its object, context=%u bytes=%" PRIu64
++                                 " limit=%" PRIu64, ctx->ctx_id,
++                                 (uint64_t)alloc_info->allocationSize, (uint64_t)res->size);
+             args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+             return;
+          }
+          shm = vkr_shm_import(res->shm_fd, res->size,
+                               physical_dev->min_imported_host_pointer_alignment);
+          if (!shm) {
++            VKR_LOG_REFUSED_ONCE("shared memory import, context=%u bytes=%" PRIu64 ": %s",
++                                 ctx->ctx_id, (uint64_t)res->size, strerror(errno));
+             args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+             return;
+          }
+@@ -340,6 +358,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+          shm = vkr_shm_alloc(alloc_info->allocationSize,
+                              physical_dev->min_imported_host_pointer_alignment);
+       if (!shm) {
++         VKR_LOG_REFUSED_ONCE("shared memory, context=%u bytes=%" PRIu64 ": %s", ctx->ctx_id,
++                              (uint64_t)alloc_info->allocationSize, strerror(errno));
+          args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
+          return;
+       }
+@@ -457,6 +477,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    if (portwyn_metal_reserve_for(bytes, portwyn_desktop(ctx->debug_name))) {
+       mem = vkr_device_memory_create_and_add(ctx, args);
+       portwyn_metal_finish(bytes, mem != NULL);
++      if (!mem)
++         VKR_LOG_REFUSED_ONCE("driver, context=%u bytes=%" PRIu64 " type=%u result=%d",
++                              ctx->ctx_id, bytes, mem_type_index, args->ret);
+    } else {
+       args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+diff --git a/src/venus/vkr_host_memory.h b/src/venus/vkr_host_memory.h
+index b33cdc1..e337fbe 100644
+--- a/src/venus/vkr_host_memory.h
++++ b/src/venus/vkr_host_memory.h
+@@ -3,6 +3,7 @@
+ #ifndef VKR_HOST_MEMORY_H
+ #define VKR_HOST_MEMORY_H
+ 
++#include <errno.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <sys/mman.h>
+@@ -60,9 +61,11 @@ vkr_shm_alloc(uint64_t size, uint64_t min_alignment)
+    munmap((char *)shm->ptr + aligned_size, reserved_size - prefix - aligned_size);
+    shm->size = aligned_size;
+    return shm;
+-fail:
++fail:;
++   const int saved_errno = errno;
+    close(shm->fd);
+    free(shm);
++   errno = saved_errno;
+    return NULL;
+ }
+ 
+@@ -116,9 +119,11 @@ vkr_shm_import(int fd, uint64_t size, uint64_t min_alignment)
+    munmap((char *)shm->ptr + aligned_size, reserved_size - prefix - aligned_size);
+    shm->size = aligned_size;
+    return shm;
+-fail:
++fail:;
++   const int saved_errno = errno;
+    close(shm->fd);
+    free(shm);
++   errno = saved_errno;
+    return NULL;
+ }
+ #endif

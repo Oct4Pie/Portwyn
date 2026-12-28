@@ -1,0 +1,176 @@
+Subject: Give the guest its registers back after x87 fallbacks
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0090
+Upstream: an LLVM bug, https://github.com/llvm/llvm-project/issues/242966, fix in
+review in https://github.com/llvm/llvm-project/pull/244955 (open). The flag from
+https://github.com/FEX-Emu/FEX/pull/6100 doesn't help
+
+On Windows LLVM can place a local of a preserve_all function in the slot of a
+register it saved. In 64-bit programs FCOM, FUCOM, FTST and FYL2X changed R12,
+FYL2XP1 RBX and R13, and FSIN, FCOS, FPTAN, FPATAN and F2XM1 RBX. The handlers it
+does that to are now normal functions, called through one without locals.
+tools/build/check_saved_registers.py checks the built modules.
+
+Also gives the cache a new format, as 0089 and 0090 change translated code.
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 621e2bd..edcdcfa 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -284,7 +284,7 @@ namespace DiskCache {
+   // Be aware of the impact of changing this frequently!
+   // Local checksum-protected records must never reuse unchecked upstream code.
+   // The high bit keeps local formats apart from every upstream version.
+-  static constexpr uint16_t FormatVersion = 0x8000 | 50;
++  static constexpr uint16_t FormatVersion = 0x8000 | 51;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
+index 87df5c6..9a0ec31 100644
+--- a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
++++ b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
+@@ -43,6 +43,27 @@ FEXCORE_PRESERVE_ALL_ATTR static void HandleX87Exception(const softfloat_state&
+   }
+ }
+ 
++// LLVM can place a local of a preserve_all function in the slot of a register it
++// saved on Windows, and the guest gets that register back changed. The handlers
++// it does that to are normal functions there, called through an entry without locals.
++// https://github.com/llvm/llvm-project/issues/242966
++#ifdef _WIN32
++#define FEXCORE_ENTRY_ATTR
++template<auto Handler>
++struct FallbackEntry;
++
++template<typename R, typename... Args, R (*Handler)(Args...)>
++struct FallbackEntry<Handler> {
++  FEXCORE_PRESERVE_ALL_ATTR static R Call(Args... args) {
++    [[clang::noinline]] return Handler(args...);
++  }
++};
++#define FEXCORE_ENTRY(Handler) &FEXCore::CPU::FallbackEntry<&Handler>::Call
++#else
++#define FEXCORE_ENTRY_ATTR FEXCORE_PRESERVE_ALL_ATTR
++#define FEXCORE_ENTRY(Handler) &Handler
++#endif
++
+ // Wrapper for SoftFloat state to handle X87 exceptions
+ class ScopedSoftFloatState {
+ public:
+@@ -83,7 +104,7 @@ struct OpHandlers<IR::OP_F80CVTTO> {
+ 
+ template<>
+ struct OpHandlers<IR::OP_F80CMP> {
+-  FEXCORE_PRESERVE_ALL_ATTR static uint64_t handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
++  FEXCORE_ENTRY_ATTR static uint64_t handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame};
+ 
+@@ -182,7 +203,7 @@ struct OpHandlers<IR::OP_F80ROUND> {
+ 
+ template<>
+ struct OpHandlers<IR::OP_F80F2XM1> {
+-  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
++  FEXCORE_ENTRY_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     return X80SoftFloat::F2XM1(&State.State, Src1);
+@@ -191,7 +212,7 @@ struct OpHandlers<IR::OP_F80F2XM1> {
+ 
+ template<>
+ struct OpHandlers<IR::OP_F80TAN> {
+-  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
++  FEXCORE_ENTRY_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     return X80SoftFloat::FTAN(&State.State, Src1);
+@@ -209,7 +230,7 @@ struct OpHandlers<IR::OP_F80SQRT> {
+ 
+ template<>
+ struct OpHandlers<IR::OP_F80SIN> {
+-  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
++  FEXCORE_ENTRY_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     return X80SoftFloat::FSIN(&State.State, Src1);
+@@ -218,7 +239,7 @@ struct OpHandlers<IR::OP_F80SIN> {
+ 
+ template<>
+ struct OpHandlers<IR::OP_F80COS> {
+-  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
++  FEXCORE_ENTRY_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     return X80SoftFloat::FCOS(&State.State, Src1);
+@@ -288,7 +309,7 @@ struct OpHandlers<IR::OP_F80DIV> {
+ 
+ template<>
+ struct OpHandlers<IR::OP_F80FYL2X> {
+-  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
++  FEXCORE_ENTRY_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     return X80SoftFloat::FYL2X(&State.State, Src1, Src2);
+@@ -297,7 +318,7 @@ struct OpHandlers<IR::OP_F80FYL2X> {
+ 
+ template<>
+ struct OpHandlers<IR::OP_F80FYL2XP1> {
+-  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
++  FEXCORE_ENTRY_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     const X80SoftFloat One {&State.State, 1.0};
+@@ -307,7 +328,7 @@ struct OpHandlers<IR::OP_F80FYL2XP1> {
+ 
+ template<>
+ struct OpHandlers<IR::OP_F80ATAN> {
+-  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
++  FEXCORE_ENTRY_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     return X80SoftFloat::FATAN(&State.State, Src1, Src2);
+diff --git a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/InterpreterFallbacks.cpp b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/InterpreterFallbacks.cpp
+index f203ba9..1e72e83 100644
+--- a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/InterpreterFallbacks.cpp
++++ b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/InterpreterFallbacks.cpp
+@@ -30,7 +30,7 @@ void InterpreterOps::FillFallbackIndexPointers(Core::FallbackABIInfo* Info, uint
+   Info[Core::OPINDEX_F80CVTINT_TRUNC8] = {ABIHandlers[FABI_I64_I16_F80_PTR],
+                                           reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80CVTINT>::handle8t)};
+   Info[Core::OPINDEX_F80CMP] = {ABIHandlers[FABI_I64_I16_F80_F80_PTR],
+-                                reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80CMP>::handle)};
++                                reinterpret_cast<uint64_t>(FEXCORE_ENTRY(FEXCore::CPU::OpHandlers<IR::OP_F80CMP>::handle))};
+   Info[Core::OPINDEX_F80CVTTOINT_2] = {ABIHandlers[FABI_F80_I16_I16_PTR],
+                                        reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80CVTTOINT>::handle2)};
+   Info[Core::OPINDEX_F80CVTTOINT_4] = {ABIHandlers[FABI_F80_I16_I32_PTR],
+@@ -40,11 +40,11 @@ void InterpreterOps::FillFallbackIndexPointers(Core::FallbackABIInfo* Info, uint
+   Info[Core::OPINDEX_F80ROUND] = {ABIHandlers[FABI_F80_I16_F80_PTR],
+                                   reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80ROUND>::handle)};
+   Info[Core::OPINDEX_F80F2XM1] = {ABIHandlers[FABI_F80_I16_F80_PTR],
+-                                  reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80F2XM1>::handle)};
+-  Info[Core::OPINDEX_F80TAN] = {ABIHandlers[FABI_F80_I16_F80_PTR], reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80TAN>::handle)};
++                                  reinterpret_cast<uint64_t>(FEXCORE_ENTRY(FEXCore::CPU::OpHandlers<IR::OP_F80F2XM1>::handle))};
++  Info[Core::OPINDEX_F80TAN] = {ABIHandlers[FABI_F80_I16_F80_PTR], reinterpret_cast<uint64_t>(FEXCORE_ENTRY(FEXCore::CPU::OpHandlers<IR::OP_F80TAN>::handle))};
+   Info[Core::OPINDEX_F80SQRT] = {ABIHandlers[FABI_F80_I16_F80_PTR], reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80SQRT>::handle)};
+-  Info[Core::OPINDEX_F80SIN] = {ABIHandlers[FABI_F80_I16_F80_PTR], reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80SIN>::handle)};
+-  Info[Core::OPINDEX_F80COS] = {ABIHandlers[FABI_F80_I16_F80_PTR], reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80COS>::handle)};
++  Info[Core::OPINDEX_F80SIN] = {ABIHandlers[FABI_F80_I16_F80_PTR], reinterpret_cast<uint64_t>(FEXCORE_ENTRY(FEXCore::CPU::OpHandlers<IR::OP_F80SIN>::handle))};
++  Info[Core::OPINDEX_F80COS] = {ABIHandlers[FABI_F80_I16_F80_PTR], reinterpret_cast<uint64_t>(FEXCORE_ENTRY(FEXCore::CPU::OpHandlers<IR::OP_F80COS>::handle))};
+   Info[Core::OPINDEX_F80SINCOS] = {ABIHandlers[FABI_F80x2_I16_F80_PTR],
+                                    reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80SINCOS>::handle)};
+   Info[Core::OPINDEX_F80XTRACT_EXP] = {ABIHandlers[FABI_F80_I16_F80_PTR],
+@@ -66,11 +66,11 @@ void InterpreterOps::FillFallbackIndexPointers(Core::FallbackABIInfo* Info, uint
+   Info[Core::OPINDEX_F80DIV] = {ABIHandlers[FABI_F80_I16_F80_F80_PTR],
+                                 reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80DIV>::handle)};
+   Info[Core::OPINDEX_F80FYL2X] = {ABIHandlers[FABI_F80_I16_F80_F80_PTR],
+-                                  reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80FYL2X>::handle)};
++                                  reinterpret_cast<uint64_t>(FEXCORE_ENTRY(FEXCore::CPU::OpHandlers<IR::OP_F80FYL2X>::handle))};
+   Info[Core::OPINDEX_F80FYL2XP1] = {ABIHandlers[FABI_F80_I16_F80_F80_PTR],
+-                                    reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80FYL2XP1>::handle)};
++                                    reinterpret_cast<uint64_t>(FEXCORE_ENTRY(FEXCore::CPU::OpHandlers<IR::OP_F80FYL2XP1>::handle))};
+   Info[Core::OPINDEX_F80ATAN] = {ABIHandlers[FABI_F80_I16_F80_F80_PTR],
+-                                 reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80ATAN>::handle)};
++                                 reinterpret_cast<uint64_t>(FEXCORE_ENTRY(FEXCore::CPU::OpHandlers<IR::OP_F80ATAN>::handle))};
+   Info[Core::OPINDEX_F80FPREM1] = {ABIHandlers[FABI_F80_I16_F80_F80_PTR],
+                                    reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80FPREM1>::handle)};
+   Info[Core::OPINDEX_F80FPREM] = {ABIHandlers[FABI_F80_I16_F80_F80_PTR],

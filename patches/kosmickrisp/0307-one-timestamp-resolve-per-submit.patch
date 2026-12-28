@@ -1,0 +1,841 @@
+Subject: kk: resolve the timestamps of a submit together
+
+Metal charges for each resolveCounterHeap, not for its size, and the GPU idles
+around it. Every encoder that sampled a timestamp was followed by a resolve per
+sample. Unreal 5 games start most command lists with a timestamp.
+
+Resolves now wait for the end of the submit, or for the first command buffer
+that copies or resets one of the queries. One resolve covers all entries and a
+dispatch per run of neighbours moves the values to their query pools. Within a
+command buffer they land before the copy or reset that needs them. A command
+buffer that is recorded again for another submit resolves its own. Counter heap
+chunks are handed out lowest first, which keeps the entries of a submit close.
+
+A query stays unavailable until its value is stored: both are one 8-byte write.
+A reset now also waits for an earlier resolve, which could land after it.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0306.
+Upstream: main resolves each sample after its encoder. Open and not
+used here: !46472 waits until the end of the command buffer (same merging of
+neighbours), !46202 merges neighbours when the encoder ends.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46472
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46202
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -94,6 +94,7 @@ kk_cmd_release_resources(struct kk_cmd_buffer *cmd, bool release_all)
+    util_dynarray_clear(&cmd->post_render_writes);
+    util_dynarray_clear(&cmd->post_render_adds);
+    util_dynarray_clear(&cmd->ts_resolves);
++   util_dynarray_clear(&cmd->ts_ranges);
+    util_dynarray_clear(&cmd->ts_stage_map);
+    kk_cmd_release_timestamps(cmd);
+ }
+@@ -291,6 +292,8 @@ end_recording(struct kk_cmd_buffer *cmd)
+       flush_post_render_writes(cmd);
+       cs_end(cmd);
+    }
++   if (cmd->ts_resolve_here)
++      kk_cmd_resolve_timestamps(cmd);
+    kk_es_add(KK_ES_CMD_BUFFERS);
+    if (cmd->es_passes == 0)
+       kk_es_add(KK_ES_CB_NO_PASS);
+@@ -334,6 +337,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+    util_dynarray_fini(&cmd->post_render_writes);
+    util_dynarray_fini(&cmd->post_render_adds);
+    util_dynarray_fini(&cmd->ts_resolves);
++   util_dynarray_fini(&cmd->ts_ranges);
+    util_dynarray_fini(&cmd->ts_stage_map);
+    util_dynarray_fini(&cmd->ts_chunks);
+ 
+@@ -366,6 +370,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+       goto alloc_fail;
+ 
+    cmd->ts_resolves = UTIL_DYNARRAY_INIT;
++   cmd->ts_ranges = UTIL_DYNARRAY_INIT;
+    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
+    cmd->ts_chunks = UTIL_DYNARRAY_INIT;
+    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
+@@ -488,6 +493,8 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+    }
+    mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator);
+    cmd->has_encoders = false;
++   cmd->ts_in_encoder = false;
++   cmd->ts_resolve_here = false;
+    cmd->vertex_sync_at_end = false;
+    cmd->vertex_buffer_writes = false;
+    cmd->vertex_images_written = true;
+@@ -723,14 +730,7 @@ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+       memset(&cmd->overlap, 0, sizeof(cmd->overlap));
+    mtl_end_encoding(encoder);
+    mtl_release(encoder);
+-
+-   /* Fold the pending timestamp counter-heap resolves into `cmd_buf` */
+-   util_dynarray_foreach(&cmd->ts_resolves, struct kk_ts_resolve, r) {
+-      mtl_command_resolve_counter_heap(cmd->metal.cmd_buf, r->heap, r->index,
+-                                       1u, r->dst_addr);
+-   }
+-
+-   util_dynarray_clear(&cmd->ts_resolves);
++   cmd->ts_in_encoder = false;
+ }
+ 
+ static void
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -278,13 +278,21 @@ struct kk_uploader {
+ };
+ 
+ /* A pending resolve of one timestamp counter-heap entry into a query pool BO.
+- * Recorded by vkCmdWriteTimestamp2 and flushed on the GPU timeline at cs_end. */
++ * Recorded by vkCmdWriteTimestamp2. Metal charges for each resolve command, so
++ * they wait for the end of the submit or for the first command that needs the
++ * query pool (kk_queue.c). */
+ struct kk_ts_resolve {
+    mtl_counter_heap *heap;
+    uint32_t index;
+    uint64_t dst_addr;
+ };
+ 
++/* Timestamp reports that a command buffer copies or resets. */
++struct kk_ts_range {
++   uint64_t start;
++   uint64_t end;
++};
++
+ struct kk_ts_stage_entry {
+    mtl_counter_heap *heap;
+    enum mtl_render_stages stage;
+@@ -315,8 +323,14 @@ struct kk_cmd_buffer {
+       mtl_render_encoder *render;
+       mtl_compute_encoder *compute;
+    } metal;
+-   /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
++   /* Pending timestamp resolves (struct kk_ts_resolve). */
+    struct util_dynarray ts_resolves;
++   /* struct kk_ts_range */
++   struct util_dynarray ts_ranges;
++   /* The current encoder samples a timestamp. */
++   bool ts_in_encoder;
++   /* Resolve in this command buffer: it is reset on its own completion. */
++   bool ts_resolve_here;
+    /* Timestamps already sampled by the current render encoder. (struct
+     * kk_ts_stage_entry). */
+    struct util_dynarray ts_stage_map;
+diff --git a/src/kosmickrisp/vulkan/kk_compute_overlap_runtime.h b/src/kosmickrisp/vulkan/kk_compute_overlap_runtime.h
+--- a/src/kosmickrisp/vulkan/kk_compute_overlap_runtime.h
++++ b/src/kosmickrisp/vulkan/kk_compute_overlap_runtime.h
+@@ -300,7 +300,7 @@ kk_overlap_can_start_render(struct kk_cmd_buffer *cmd)
+    if (!kk_overlap_supported(dev) || !cmd->metal.compute ||
+        !cmd->overlap.dispatched || cmd->overlap.unknown ||
+        cmd->uses_heap || cmd->state.cond_render.enabled ||
+-       cmd->ts_resolves.size || cmd->post_render_writes.size ||
++       cmd->ts_in_encoder || cmd->post_render_writes.size ||
+        cmd->post_render_adds.size)
+       return false;
+    struct kk_compute_overlap render = {0};
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -442,6 +442,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (dev->residency_set.handle == NULL)
+       goto fail_compiler;
+    dev->residency_set.counts = _mesa_pointer_hash_table_create(NULL);
++   kk_ts_resolvers_init(dev);
+    dev->retire = kk_retire_create(dev);
+    if (!dev->residency_set.counts || !dev->retire) {
+       result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -513,6 +514,8 @@ fail_mem_cache:
+    }
+ fail_vab_memory:
+    kk_retire_destroy(dev->retire);
++   dev->retire = NULL;
++   kk_ts_resolvers_finish(dev);
+    mtl_release(dev->residency_set.handle);
+    _mesa_hash_table_destroy(dev->residency_set.counts, NULL);
+    simple_mtx_destroy(&dev->residency_set.mutex);
+@@ -559,6 +562,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    kk_msc_device_finish(dev);
+    kk_retire_destroy(dev->retire);
+    dev->retire = NULL;
++   kk_ts_resolvers_finish(dev);
+    kk_oq_heap_finish(dev, &dev->occlusion_queries);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -104,6 +104,10 @@ struct kk_device {
+     * recording as required by Metal. */
+    struct kk_residency_set residency_set;
+    struct kk_retire *retire;
++   struct {
++      simple_mtx_t mutex;
++      struct list_head free;
++   } ts_resolvers;
+ 
+    struct kk_precompiled_cache precompiled_cache;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -23,6 +23,7 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
++#include "util/bitset.h"
+ #include "util/log.h"
+ #include "util/u_debug.h"
+ #include "util/simple_mtx.h"
+@@ -55,12 +56,12 @@ kk_query_audit_log(const char *format, ...)
+  * guest application's device. Counter heap entries therefore belong to
+  * command buffers, not to query pools: a command buffer takes chunks of
+  * KK_TS_CHUNK entries of heaps created once for the process as it records
+- * timestamp writes, resolves every sample into its query pool within the same
+- * Metal command buffer (end_encoder), and gives the chunks back when it is
+- * reset or freed. Query pools take no entries, so their number and size are
+- * not limited; only the timestamps recorded in command buffers that are not
+- * reset count against the 131072 entries. (With entries per pool, all
+- * timestamp pools of the VM together held at most 131072 queries.)
++ * timestamp writes, and gives them back when it is reset or freed. The samples
++ * are resolved into their query pools within the same submit (kk_queue.c).
++ * Query pools take no entries, so their number and size are not limited; only
++ * the timestamps recorded in command buffers that are not reset count against
++ * the 131072 entries. (With entries per pool, all timestamp pools of the VM
++ * together held at most 131072 queries.)
+  */
+ #define KK_TS_HEAP_COUNT      32u
+ #define KK_TS_CHUNK           16u
+@@ -72,8 +73,8 @@ static struct {
+    mtl_device *device;
+    uint32_t heap_count;
+    mtl_counter_heap *heaps[KK_TS_HEAP_COUNT];
+-   uint32_t free_count;
+-   uint16_t free[KK_TS_CHUNK_COUNT];
++   /* Lowest first, so that the entries of one submit are close together. */
++   BITSET_DECLARE(free, KK_TS_CHUNK_COUNT);
+ } kk_ts_slots = {.mutex = SIMPLE_MTX_INITIALIZER};
+ 
+ /* Takes a free chunk, creating a shared heap if none is left. */
+@@ -89,21 +90,22 @@ kk_ts_take_chunk(struct kk_device *dev, uint16_t *chunk)
+    if (kk_ts_slots.device != dev->mtl_handle)
+       goto unlock;
+ 
+-   if (kk_ts_slots.free_count == 0 &&
+-       kk_ts_slots.heap_count < KK_TS_HEAP_COUNT) {
++   int first_free = BITSET_FFS(kk_ts_slots.free);
++   if (first_free == 0 && kk_ts_slots.heap_count < KK_TS_HEAP_COUNT) {
+       mtl_counter_heap *heap =
+          mtl_new_timestamp_counter_heap(dev->mtl_handle, KK_TS_HEAP_MAX_ENTRIES);
+       if (heap != NULL) {
+          const uint32_t first = kk_ts_slots.heap_count * KK_TS_CHUNKS_PER_HEAP;
+          kk_ts_slots.heaps[kk_ts_slots.heap_count++] = heap;
+-         for (uint32_t c = KK_TS_CHUNKS_PER_HEAP; c-- > 0;)
+-            kk_ts_slots.free[kk_ts_slots.free_count++] = first + c;
++         BITSET_SET_COUNT(kk_ts_slots.free, first, KK_TS_CHUNKS_PER_HEAP);
++         first_free = first + 1;
+       }
+    }
+-   if (kk_ts_slots.free_count == 0)
++   if (first_free == 0)
+       goto unlock;
+ 
+-   *chunk = kk_ts_slots.free[--kk_ts_slots.free_count];
++   *chunk = first_free - 1;
++   BITSET_CLEAR(kk_ts_slots.free, *chunk);
+    ok = true;
+ 
+ unlock:
+@@ -119,7 +121,7 @@ kk_cmd_release_timestamps(struct kk_cmd_buffer *cmd)
+ 
+    simple_mtx_lock(&kk_ts_slots.mutex);
+    util_dynarray_foreach(&cmd->ts_chunks, uint16_t, chunk)
+-      kk_ts_slots.free[kk_ts_slots.free_count++] = *chunk;
++      BITSET_SET(kk_ts_slots.free, *chunk);
+    simple_mtx_unlock(&kk_ts_slots.mutex);
+ 
+    util_dynarray_clear(&cmd->ts_chunks);
+@@ -147,6 +149,83 @@ kk_cmd_ts_entry(struct kk_cmd_buffer *cmd, uint32_t *index)
+    return kk_ts_slots.heaps[slot / KK_TS_HEAP_MAX_ENTRIES];
+ }
+ 
++static int
++kk_ts_compare(const void *a, const void *b)
++{
++   const struct kk_ts_resolve *x = a, *y = b;
++   if (x->heap != y->heap)
++      return (uintptr_t)x->heap < (uintptr_t)y->heap ? -1 : 1;
++   if (x->index != y->index)
++      return x->index < y->index ? -1 : 1;
++   return x->dst_addr < y->dst_addr ? -1 : x->dst_addr > y->dst_addr;
++}
++
++void
++kk_ts_sort(struct kk_ts_resolve *resolves, uint32_t count)
++{
++   qsort(resolves, count, sizeof(*resolves), kk_ts_compare);
++}
++
++uint32_t
++kk_ts_run(const struct kk_ts_resolve *resolves, uint32_t count)
++{
++   uint32_t n = 1;
++   while (n < count && resolves[n].heap == resolves[0].heap &&
++          resolves[n].index == resolves[0].index + n &&
++          resolves[n].dst_addr == resolves[0].dst_addr + n * sizeof(uint64_t))
++      n++;
++   return n;
++}
++
++void
++kk_cmd_resolve_timestamps(struct kk_cmd_buffer *cmd)
++{
++   struct kk_ts_resolve *resolves = util_dynarray_begin(&cmd->ts_resolves);
++   const uint32_t count =
++      util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve);
++   if (count == 0)
++      return;
++
++   cs_end(cmd);
++   kk_ts_sort(resolves, count);
++   for (uint32_t i = 0, n; i < count; i += n) {
++      n = kk_ts_run(resolves + i, count - i);
++      mtl_command_resolve_counter_heap(cmd->metal.cmd_buf, resolves[i].heap,
++                                       resolves[i].index, n,
++                                       resolves[i].dst_addr);
++   }
++   util_dynarray_clear(&cmd->ts_resolves);
++}
++
++/* Before a command that copies or resets timestamps: resolves of this command
++ * buffer land first, those of earlier ones when the queue sees the range. */
++static void
++kk_cmd_use_timestamps(struct kk_cmd_buffer *cmd, uint64_t start, uint64_t end)
++{
++   struct kk_ts_range *last =
++      cmd->ts_ranges.size
++         ? util_dynarray_top_ptr(&cmd->ts_ranges, struct kk_ts_range)
++         : NULL;
++   if (last && start <= last->end && end >= last->start) {
++      last->start = MIN2(last->start, start);
++      last->end = MAX2(last->end, end);
++   } else {
++      const struct kk_ts_range range = {start, end};
++      util_dynarray_append(&cmd->ts_ranges, range);
++   }
++
++   util_dynarray_foreach(&cmd->ts_resolves, struct kk_ts_resolve, r) {
++      if (r->dst_addr >= start && r->dst_addr < end) {
++         kk_cmd_resolve_timestamps(cmd);
++         break;
++      }
++   }
++
++   /* A resolve runs on the blit stage. */
++   mtl_barrier_after_queue_stages(cs_get_compute(cmd), MTL_STAGE_BLIT,
++                                  MTL_STAGE_DISPATCH);
++}
++
+ struct kk_query_report {
+    uint64_t value;
+ };
+@@ -487,8 +566,12 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+    /* A prior timestamp write may have a resolve still pending. Land it before
+     * the reset zeroes the pool BO, otherwise the deferred resolve would clobber
+     * the reset and leave the query spuriously available. */
+-   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
+-      cs_end(cmd);
++   if (kk_pool_is_ts(pool) && queryCount)
++      kk_cmd_use_timestamps(
++         cmd, kk_query_report_addr(kk_cmd_buffer_device(cmd), pool, firstQuery),
++         kk_query_report_addr(kk_cmd_buffer_device(cmd), pool,
++                              firstQuery + queryCount - 1) +
++            sizeof(uint64_t));
+ 
+    emit_zero_queries(cmd, pool, firstQuery, queryCount, false);
+ }
+@@ -608,6 +691,7 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
+          mtl_compute_write_timestamp(cmd->metal.compute, heap, heap_index);
+       }
+    }
++   cmd->ts_in_encoder = true;
+ 
+    if (heap == NULL) {
+       /* Every counter heap entry of the process is held by a command buffer
+@@ -882,16 +966,19 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
+    if (!kk_cmd_query_range(cmd, pool, firstQuery, queryCount))
+       return;
+ 
+-   /* Timestamp results are resolved into the pool BO on a deferred command
+-    * buffer; make sure any pending resolve lands before this copy reads it.
+-    * This also gives VK_QUERY_RESULT_WAIT_BIT its meaning for timestamps. */
+-   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
+-      cs_end(cmd);
++   if (queryCount == 0)
++      return;
+ 
+-   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+-   /* The resolveCounterHeap runs on the blit stage and it needs to be available
+-    * for the compute job to copy results to the bo. */
+-   mtl_barrier_after_queue_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_DISPATCH);
++   /* Any pending resolve lands before this copy reads it. This also gives
++    * VK_QUERY_RESULT_WAIT_BIT its meaning for timestamps. */
++   if (kk_pool_is_ts(pool))
++      kk_cmd_use_timestamps(
++         cmd, kk_query_report_addr(dev, pool, firstQuery),
++         kk_query_report_addr(dev, pool, firstQuery + queryCount - 1) +
++            sizeof(uint64_t));
++   else
++      mtl_barrier_after_queue_stages(cs_get_compute(cmd), MTL_STAGE_BLIT,
++                                     MTL_STAGE_DISPATCH);
+ 
+    struct libkk_copy_queries_args args = {
+       .availability = kk_pool_is_ts(pool) ? 0u : pool->bo->gpu,
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.h b/src/kosmickrisp/vulkan/kk_query_pool.h
+--- a/src/kosmickrisp/vulkan/kk_query_pool.h
++++ b/src/kosmickrisp/vulkan/kk_query_pool.h
+@@ -18,6 +18,7 @@
+ #define KK_TS_HEAP_MAX_ENTRIES 4096u
+ 
+ struct kk_cmd_buffer;
++struct kk_ts_resolve;
+ 
+ struct kk_oq_state {
+    unsigned queries;
+@@ -44,4 +45,13 @@ uint32_t *kk_pool_index_ptr(const struct kk_query_pool *pool);
+  * into back to the process (reset/free). */
+ void kk_cmd_release_timestamps(struct kk_cmd_buffer *cmd);
+ 
++/* Resolves the pending timestamps of a command buffer in that buffer. */
++void kk_cmd_resolve_timestamps(struct kk_cmd_buffer *cmd);
++
++/* Orders kk_ts_resolve by counter heap entry. */
++void kk_ts_sort(struct kk_ts_resolve *resolves, uint32_t count);
++
++/* How many resolves from the first on one resolve command can do. */
++uint32_t kk_ts_run(const struct kk_ts_resolve *resolves, uint32_t count);
++
+ #endif /* KK_QUERY_POOL_H */
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -12,6 +12,7 @@
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
+ #include "kk_physical_device.h"
++#include "kk_query_pool.h"
+ #include "kk_retire.h"
+ #include "kk_sparse.h"
+ #include "kk_sync.h"
+@@ -114,20 +115,258 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
+    vk_free(&dev->vk.alloc, commit);
+ }
+ 
++/* Counter heap entries one resolve covers at most, and room for two of them.
++ * The rest of the buffer holds the arguments of the copies. */
++#define KK_TS_SPAN          1024u
++#define KK_TS_SCRATCH_SIZE  (2u * KK_TS_SPAN * (uint32_t)sizeof(uint64_t))
++#define KK_TS_RESOLVER_SIZE (2u * KK_TS_SCRATCH_SIZE)
++#define KK_TS_COPY_STRIDE   64u
++#define KK_TS_MAX_COPIES                                                       \
++   ((KK_TS_RESOLVER_SIZE - KK_TS_SCRATCH_SIZE) / KK_TS_COPY_STRIDE)
++static_assert(sizeof(struct libkk_copy_queries_args) <= KK_TS_COPY_STRIDE,
++              "The arguments are packed");
++
++struct kk_ts_resolver {
++   struct list_head link;
++   struct kk_device *dev;
++   mtl_command_buffer *cmd_buf;
++   mtl_command_allocator *allocator;
++   mtl_argument_table *argument_table;
++   struct kk_bo *bo;
++   /* Completion of the commit this is part of */
++   mtl_feedback_handler_callback callback;
++   void *user_data;
++};
++
++void
++kk_ts_resolvers_init(struct kk_device *dev)
++{
++   simple_mtx_init(&dev->ts_resolvers.mutex, mtx_plain);
++   list_inithead(&dev->ts_resolvers.free);
++}
++
++static void
++kk_ts_resolver_destroy(struct kk_ts_resolver *resolver)
++{
++   mtl_release(resolver->cmd_buf);
++   mtl_release(resolver->allocator);
++   mtl_release(resolver->argument_table);
++   if (resolver->bo)
++      kk_destroy_bo(resolver->dev, resolver->bo);
++   free(resolver);
++}
++
++void
++kk_ts_resolvers_finish(struct kk_device *dev)
++{
++   list_for_each_entry_safe(struct kk_ts_resolver, resolver,
++                            &dev->ts_resolvers.free, link)
++      kk_ts_resolver_destroy(resolver);
++   simple_mtx_destroy(&dev->ts_resolvers.mutex);
++}
++
++static void
++kk_ts_resolver_done(struct mtl_feedback_data *data)
++{
++   struct kk_ts_resolver *resolver = data->user_data;
++   struct kk_device *dev = resolver->dev;
++
++   data->user_data = resolver->user_data;
++   resolver->callback(data);
++
++   simple_mtx_lock(&dev->ts_resolvers.mutex);
++   list_add(&resolver->link, &dev->ts_resolvers.free);
++   simple_mtx_unlock(&dev->ts_resolvers.mutex);
++}
++
++static struct kk_ts_resolver *
++kk_ts_resolver_get(struct kk_device *dev)
++{
++   struct kk_ts_resolver *resolver = NULL;
++
++   simple_mtx_lock(&dev->ts_resolvers.mutex);
++   if (!list_is_empty(&dev->ts_resolvers.free)) {
++      resolver =
++         list_first_entry(&dev->ts_resolvers.free, struct kk_ts_resolver, link);
++      list_del(&resolver->link);
++   }
++   simple_mtx_unlock(&dev->ts_resolvers.mutex);
++   if (resolver) {
++      mtl_command_allocator_reset(resolver->allocator);
++      return resolver;
++   }
++
++   resolver = calloc(1, sizeof(*resolver));
++   if (!resolver)
++      return NULL;
++   resolver->dev = dev;
++   resolver->cmd_buf = mtl_new_command_buffer(dev->mtl_handle);
++   resolver->allocator = mtl_new_command_allocator(dev->mtl_handle);
++   mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
++   mtl_set_max_buffer_binding_count(desc, 1u);
++   resolver->argument_table = mtl_new_argument_table(dev->mtl_handle, desc);
++   mtl_release(desc);
++   if (!resolver->cmd_buf || !resolver->allocator ||
++       !resolver->argument_table ||
++       kk_alloc_bo(dev, &dev->vk.base, KK_TS_RESOLVER_SIZE, 0, &resolver->bo) !=
++          VK_SUCCESS) {
++      kk_ts_resolver_destroy(resolver);
++      return NULL;
++   }
++   kk_device_make_resources_resident(dev);
++   return resolver;
++}
++
++static void
++kk_ts_resolve(mtl_command_buffer *cmd_buf, const struct kk_ts_resolve *resolves,
++              uint32_t count)
++{
++   for (uint32_t i = 0, n; i < count; i += n) {
++      n = kk_ts_run(resolves + i, count - i);
++      mtl_command_resolve_counter_heap(
++         cmd_buf, resolves[i].heap, resolves[i].index, n, resolves[i].dst_addr);
++   }
++}
++
++/* Records the pending resolves of the submit. Entries of different command
++ * buffers are not neighbours: one resolve covers them all and a dispatch per
++ * run moves the values to their query pools. */
++static struct kk_ts_resolver *
++kk_queue_record_resolves(struct kk_queue *queue)
++{
++   struct kk_device *dev = kk_queue_device(queue);
++   struct kk_ts_resolve *resolves = util_dynarray_begin(&queue->ts_resolves);
++   const uint32_t count =
++      util_dynarray_num_elements(&queue->ts_resolves, struct kk_ts_resolve);
++   struct kk_ts_resolver *resolver = kk_ts_resolver_get(dev);
++   if (!resolver)
++      return NULL;
++
++   char *const copies = (char *)resolver->bo->cpu + KK_TS_SCRATCH_SIZE;
++   uint32_t copy_sizes[KK_TS_MAX_COPIES];
++   uint32_t copy_count = 0, scratch_used = 0;
++
++   mtl_begin_command_buffer(resolver->cmd_buf, resolver->allocator);
++   kk_ts_sort(resolves, count);
++   for (uint32_t i = 0, n; i < count; i += n) {
++      const uint32_t base = resolves[i].index;
++      uint32_t runs = 0;
++      for (n = 0; i + n < count && resolves[i + n].heap == resolves[i].heap;
++           runs++) {
++         const uint32_t run = kk_ts_run(resolves + i + n, count - i - n);
++         if (resolves[i + n].index + run - base > KK_TS_SPAN)
++            break;
++         n += run;
++      }
++      if (n == 0)
++         n = kk_ts_run(resolves + i, count - i);
++
++      const uint32_t span = resolves[i + n - 1].index + 1 - base;
++      const uint32_t scratch = scratch_used * sizeof(uint64_t);
++      if (runs < 2 || copy_count + runs > KK_TS_MAX_COPIES ||
++          scratch + span * sizeof(uint64_t) > KK_TS_SCRATCH_SIZE) {
++         kk_ts_resolve(resolver->cmd_buf, resolves + i, n);
++         continue;
++      }
++
++      mtl_command_resolve_counter_heap(resolver->cmd_buf, resolves[i].heap,
++                                       base, span, resolver->bo->gpu + scratch);
++      scratch_used += span;
++      for (uint32_t j = 0, run; j < n; j += run) {
++         run = kk_ts_run(resolves + i + j, n - j);
++         const struct libkk_copy_queries_args copy = {
++            .results = resolver->bo->gpu + scratch,
++            .dst_addr = resolves[i + j].dst_addr,
++            .dst_stride = sizeof(uint64_t),
++            .first_query = resolves[i + j].index - base,
++            .flags = VK_QUERY_RESULT_64_BIT,
++            .reports_per_query = 1,
++         };
++         memcpy(copies + copy_count * KK_TS_COPY_STRIDE, &copy, sizeof(copy));
++         copy_sizes[copy_count++] = run;
++      }
++   }
++
++   if (copy_count) {
++      const struct kk_precompiled_shader *prog =
++         &dev->precompiled_cache.shaders[LIBKK_COPY_QUERIES];
++      const struct mtl_size local_size = {
++         .x = prog->info.workgroup_size[0],
++         .y = prog->info.workgroup_size[1],
++         .z = prog->info.workgroup_size[2],
++      };
++      mtl_compute_encoder *encoder =
++         mtl_new_compute_command_encoder(resolver->cmd_buf);
++      /* A resolve runs on the blit stage. */
++      mtl_barrier_after_queue_stages(encoder, MTL_STAGE_BLIT,
++                                     MTL_STAGE_DISPATCH);
++      mtl_compute_set_argument_table(encoder, resolver->argument_table);
++      mtl_compute_set_pipeline_state(encoder, prog->pipeline);
++      for (uint32_t i = 0; i < copy_count; i++) {
++         mtl_set_address(
++            resolver->argument_table,
++            resolver->bo->gpu + KK_TS_SCRATCH_SIZE + i * KK_TS_COPY_STRIDE, 0u);
++         mtl_dispatch_threads(encoder, (struct mtl_size){copy_sizes[i], 1, 1},
++                              local_size);
++      }
++      mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
++      mtl_end_encoding(encoder);
++      mtl_release(encoder);
++   }
++   mtl_end_command_buffer(resolver->cmd_buf);
++   util_dynarray_clear(&queue->ts_resolves);
++   return resolver;
++}
++
++/* Whether the command buffer copies or resets a timestamp that an earlier one
++ * of the submit has sampled. */
++static bool
++kk_queue_needs_timestamps(const struct kk_queue *queue,
++                          const struct kk_cmd_buffer *cmd)
++{
++   util_dynarray_foreach(&cmd->ts_ranges, struct kk_ts_range, range) {
++      util_dynarray_foreach(&queue->ts_resolves, struct kk_ts_resolve, r) {
++         if (r->dst_addr >= range->start && r->dst_addr < range->end)
++            return true;
++      }
++   }
++   return false;
++}
++
+ static bool
+ kk_cmd_buffer_has_work(struct kk_cmd_buffer *cmd)
+ {
+    return cmd->metal.cmd_buf && cmd->has_encoders;
+ }
+ 
++/* Commits the command buffer, if any, between two optional resolvers. */
+ static void
+-kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
++kk_queue_commit(struct kk_queue *queue, struct kk_ts_resolver *before,
++                struct kk_cmd_buffer *cmd, struct kk_ts_resolver *after,
+                 mtl_feedback_handler_callback callback, void *user_data)
+ {
+-   assert(kk_cmd_buffer_has_work(cmd));
++   assert(!cmd || kk_cmd_buffer_has_work(cmd));
++
++   mtl_command_buffer *cmd_bufs[3];
++   uint32_t cmd_buf_count = 0;
++   struct kk_ts_resolver *const resolvers[] = {before, after};
++   if (before)
++      cmd_bufs[cmd_buf_count++] = before->cmd_buf;
++   if (cmd)
++      cmd_bufs[cmd_buf_count++] = cmd->metal.cmd_buf;
++   if (after)
++      cmd_bufs[cmd_buf_count++] = after->cmd_buf;
++   for (uint32_t i = 0; i < ARRAY_SIZE(resolvers); i++) {
++      if (!resolvers[i])
++         continue;
++      resolvers[i]->callback = callback;
++      resolvers[i]->user_data = user_data;
++      callback = kk_ts_resolver_done;
++      user_data = resolvers[i];
++   }
+ 
+    mtl_commit_options *options = mtl_new_commit_options();
+-   if (cmd->es_heap_samples) {
++   if (cmd && cmd->es_heap_samples) {
+       struct kk_heap_feedback *feedback = malloc(sizeof(*feedback));
+       if (feedback) {
+          *feedback = (struct kk_heap_feedback){
+@@ -147,13 +386,14 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+       options, commit ? kk_retire_commit_done : callback,
+       commit ? (void *)commit : user_data);
+ 
+-   mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
++   mtl_command_queue_commit(queue->mtl_handle, cmd_bufs, cmd_buf_count,
+                             options);
+    mtl_release(options);
+ }
+ 
+ static VkResult
+ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
++                               struct kk_ts_resolver *before,
+                                struct kk_cmd_buffer *cmd)
+ {
+    struct kk_device *dev = kk_queue_device(queue);
+@@ -186,6 +426,7 @@ retry_observed:
+    result = kk_BeginCommandBuffer(rerecord_handle, &begin_info);
+    if (result != VK_SUCCESS)
+       goto release;
++   rerecord->ts_resolve_here = true;
+ 
+    vk_cmd_queue_execute(&cmd->vk.cmd_queue, rerecord_handle,
+                         &dev->vk.dispatch_table);
+@@ -224,7 +465,8 @@ retry_observed:
+       }
+    }
+    queue->commits_in_flight++;
+-   kk_queue_commit(queue, rerecord, rerecord_commit_callback, commit);
++   kk_queue_commit(queue, before, rerecord, NULL, rerecord_commit_callback,
++                   commit);
+    if (observed) simple_mtx_unlock(&dev->msc->observed_lock);
+ 
+    mtx_unlock(&queue->mutex);
+@@ -233,6 +475,8 @@ retry_observed:
+ release:
+    kk_queue_release_cmd_buffer_locked(queue, rerecord);
+ unlock:
++   if (before)
++      kk_queue_commit(queue, before, NULL, NULL, commit_callback, dev);
+    mtx_unlock(&queue->mutex);
+    return result;
+ }
+@@ -325,6 +569,7 @@ kk_queue_submit_work(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+    if (vk_queue_submit_has_bind(submit))
+       kk_queue_bind_sparse(queue, submit);
+ 
++   util_dynarray_clear(&queue->ts_resolves);
+    for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
+       struct kk_cmd_buffer *cmd_buffer =
+          container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
+@@ -334,6 +579,13 @@ kk_queue_submit_work(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+                                              cmd_buffer->drawable);
+       }
+ 
++      struct kk_ts_resolver *before = NULL;
++      if (kk_queue_needs_timestamps(queue, cmd_buffer)) {
++         before = kk_queue_record_resolves(queue);
++         if (!before)
++            return vk_error(queue, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      }
++
+       /* Metal's command buffers are one time use, re-record multiple
+        * submissions. */
+       bool observed = dev->msc && kk_msc_observed_enabled();
+@@ -346,13 +598,24 @@ kk_queue_submit_work(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+             fprintf(stderr, "PORTWYN_MSC_SUBMIT:worker=%d rerecord=1 recorded=%u current=%u\n",
+                     getpid(), cmd_buffer->msc_recorded_emulation, kk_msc_observed_state(dev));
+          }
+-         VkResult result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
++         VkResult result =
++            rerecord_and_commit_cmd_buffer(queue, before, cmd_buffer);
+          if (result != VK_SUCCESS)
+             return result;
+       } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
+-         kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
++         struct kk_ts_resolver *after = NULL;
++         util_dynarray_append_dynarray(&queue->ts_resolves,
++                                       &cmd_buffer->ts_resolves);
++         util_dynarray_clear(&cmd_buffer->ts_resolves);
++         /* Without memory they stay pending, for the end of the submit. */
++         if (i + 1 == submit->command_buffer_count && queue->ts_resolves.size)
++            after = kk_queue_record_resolves(queue);
++         kk_queue_commit(queue, before, cmd_buffer, after, commit_callback,
++                         dev);
+          if (observed) simple_mtx_unlock(&dev->msc->observed_lock);
+       } else {
++         if (before)
++            kk_queue_commit(queue, before, NULL, NULL, commit_callback, dev);
+          if (observed) simple_mtx_unlock(&dev->msc->observed_lock);
+       }
+ 
+@@ -366,6 +629,13 @@ kk_queue_submit_work(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+       }
+    }
+ 
++   if (queue->ts_resolves.size) {
++      struct kk_ts_resolver *last = kk_queue_record_resolves(queue);
++      if (!last)
++         return vk_error(queue, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      kk_queue_commit(queue, last, NULL, NULL, commit_callback, dev);
++   }
++
+    for (uint32_t i = 0u; i < submit->signal_count; ++i) {
+       struct vk_sync_signal *signal = &submit->signals[i];
+       struct kk_sync_timeline *sync =
+@@ -449,6 +719,7 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
+    memset(queue->submitted_signals, 0, sizeof(queue->submitted_signals));
+    queue->next_submitted_signal = 0;
+    queue->free_cmd_buffers = UTIL_DYNARRAY_INIT;
++   queue->ts_resolves = UTIL_DYNARRAY_INIT;
+    queue->commits_in_flight = 0u;
+    mtx_init(&queue->mutex, mtx_plain);
+    cnd_init(&queue->cond);
+@@ -487,6 +758,7 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
+    kk_DestroyCommandPool(kk_device_to_handle(dev),
+                          kk_cmd_pool_to_handle(queue->cmd_pool), NULL);
+    util_dynarray_fini(&queue->free_cmd_buffers);
++   util_dynarray_fini(&queue->ts_resolves);
+    cnd_destroy(&queue->cond);
+    mtx_destroy(&queue->mutex);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -31,6 +31,10 @@ struct kk_queue {
+    } submitted_signals[64];
+    unsigned next_submitted_signal;
+ 
++   /* Timestamps of the submit being committed that are not resolved yet
++    * (struct kk_ts_resolve) */
++   struct util_dynarray ts_resolves;
++
+    /* Resources for command buffer re-recording. These are required for
+     * SIMULTANEOUS_USE command buffers where the same command buffer can be
+     * submitted multiple times at the same time. Metal's command buffers are a
+@@ -66,6 +70,10 @@ VkResult kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
+                        const VkDeviceQueueCreateInfo *pCreateInfo,
+                        uint32_t index_in_family);
+ 
++/* Metal command buffers that resolve timestamps, reused once they completed */
++void kk_ts_resolvers_init(struct kk_device *dev);
++void kk_ts_resolvers_finish(struct kk_device *dev);
++
+ void kk_queue_finish(struct kk_device *dev, struct kk_queue *queue);
+ 
+ #endif

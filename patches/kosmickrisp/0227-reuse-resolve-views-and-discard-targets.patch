@@ -1,0 +1,446 @@
+Subject: [PATCH] kk: reuse internal MSAA views and discard-only color targets
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9, Portwyn MSC through 0226
+
+Keep one driver-internal multisample view resident per image. Other views
+still own their individual residency as in 0008. Reuse one single-layer
+memoryless dummy per command buffer and slot for empty attachments from
+0013. Leave real images, occupied slots and layered fallbacks in private
+storage. Track the encoder's fixed discard actions separately from the
+next descriptor and restore real attachments when a pipeline uses them.
+
+Local changes to 0008 and 0013. Checked against Mesa main
+75f1cf64e0c793b5b29dea76f7442a3f542098eb and the related discussions.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43216
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44788
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45486
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47144
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14251
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_device.h b/src/kosmickrisp/bridge/mtl_device.h
+index d00a356..afd2097 100644
+--- a/src/kosmickrisp/bridge/mtl_device.h
++++ b/src/kosmickrisp/bridge/mtl_device.h
+@@ -78,7 +78,8 @@ mtl_buffer *mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
+ mtl_texture *mtl_new_render_target_texture(mtl_device *device,
+                                                   enum mtl_pixel_format format,
+                                                   uint32_t width, uint32_t height,
+-                                                  uint32_t layers, uint32_t samples);
++                                                  uint32_t layers, uint32_t samples,
++                                                  bool memoryless);
+ mtl_command_allocator *mtl_new_command_allocator(mtl_device *device);
+ mtl_command_buffer *mtl_new_command_buffer(mtl_device *device);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+index 86a4b60..61d2f34 100644
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -396,7 +396,7 @@ mtl_new_placement_sparse_buffer(mtl_device *device, uint64_t size_B)
+ mtl_texture *
+ mtl_new_render_target_texture(mtl_device *device, enum mtl_pixel_format format,
+                               uint32_t width, uint32_t height, uint32_t layers,
+-                              uint32_t samples)
++                              uint32_t samples, bool memoryless)
+ {
+    @autoreleasepool {
+       id<MTLDevice> dev = (id<MTLDevice>)device;
+@@ -413,7 +413,8 @@ mtl_new_render_target_texture(mtl_device *device, enum mtl_pixel_format format,
+                             : (layers > 1 ? MTLTextureType2DArray
+                                           : MTLTextureType2D);
+       desc.usage = MTLTextureUsageRenderTarget;
+-      desc.storageMode = MTLStorageModePrivate;
++      desc.storageMode =
++         memoryless ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+       return [dev newTextureWithDescriptor:desc];
+    }
+ }
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_device.c b/src/kosmickrisp/bridge/stubs/mtl_device.c
+index b02d4ba..5c7af5f 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_device.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_device.c
+@@ -179,7 +179,7 @@ mtl_new_placement_sparse_buffer(mtl_device *device, uint64_t size_B)
+ mtl_texture *
+ mtl_new_render_target_texture(mtl_device *device, enum mtl_pixel_format format,
+                               uint32_t width, uint32_t height, uint32_t layers,
+-                              uint32_t samples)
++                              uint32_t samples, bool memoryless)
+ {
+    return NULL;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index af7b432..223384a 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -44,7 +44,7 @@ kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
+ }
+ 
+ static void
+-kk_cmd_release_resources(struct kk_cmd_buffer *cmd)
++kk_cmd_release_resources(struct kk_cmd_buffer *cmd, bool release_all)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+@@ -72,6 +72,16 @@ kk_cmd_release_resources(struct kk_cmd_buffer *cmd)
+       mtl_release(*allocation);
+    }
+    util_dynarray_clear(&cmd->transient_allocations);
++   for (unsigned i = 0; i < KK_MAX_RTS; ++i) {
++      struct kk_discard_target *slot = &cmd->discard[i];
++      if (!slot->texture)
++         continue;
++      if (release_all || !slot->used) {
++         mtl_release(slot->texture);
++         slot->texture = NULL;
++      }
++      slot->used = false;
++   }
+    util_dynarray_clear(&cmd->post_render_writes);
+    util_dynarray_clear(&cmd->post_render_adds);
+    util_dynarray_clear(&cmd->ts_resolves);
+@@ -299,7 +309,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+    mtl_release(cmd->argument_table);
+ 
+    vk_command_buffer_finish(&cmd->vk);
+-   kk_cmd_release_resources(cmd);
++   kk_cmd_release_resources(cmd, true);
+    util_dynarray_fini(&cmd->large_bos);
+    util_dynarray_fini(&cmd->msc_allocations);
+    util_dynarray_fini(&cmd->msc_address_roots);
+@@ -378,11 +388,11 @@ alloc_fail:
+ }
+ 
+ static void
+-kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
++kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd, bool release_all)
+ {
+    /* Ensure closed command buffer so we can start it again */
+    end_recording(cmd);
+-   kk_cmd_release_resources(cmd);
++   kk_cmd_release_resources(cmd, release_all);
+ 
+    cmd->uploader.bo = NULL;
+    cmd->uploader.offset = 0;
+@@ -399,12 +409,13 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+ 
+ static void
+ kk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+-                    UNUSED VkCommandBufferResetFlags flags)
++                    VkCommandBufferResetFlags flags)
+ {
+    struct kk_cmd_buffer *cmd =
+       container_of(vk_cmd_buffer, struct kk_cmd_buffer, vk);
+ 
+-   kk_reset_cmd_buffer_internal(cmd);
++   kk_reset_cmd_buffer_internal(
++      cmd, flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+    vk_command_buffer_reset(&cmd->vk);
+    cmd->submitted = false;
+    cmd->msc_stale_submit_logged = false;
+@@ -542,6 +553,8 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+ 
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
++   /* The next draw can rewrite the descriptor before this encoder ends. */
++   state->render.encoder_dummy_mask = state->render.dummy_mask;
+    kk_es_add(KK_ES_RENDER_ENCODERS);
+    kk_es_add(cmd->es_render_from_begin ? KK_ES_RENDER_FROM_BEGIN :
+              cmd->es_restart == KK_ES_RESTART_COMPUTE ? KK_ES_RENDER_AFTER_COMPUTE :
+@@ -1386,8 +1399,10 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
+    for (uint32_t i = 0; i < render->color_att_count; i++) {
+       uint32_t logical_index = cmd->state.gfx.render.color_map[i];
+ 
++      /* Dummy textures already have a fixed DONT_CARE store action. */
+       if (render->color_att[i].iview &&
+-          logical_index != MESA_VK_ATTACHMENT_UNUSED) {
++          logical_index != MESA_VK_ATTACHMENT_UNUSED &&
++          !(render->encoder_dummy_mask & BITFIELD_BIT(logical_index))) {
+          enum mtl_store_action store_action = kk_get_attachment_store_op(
+             &render->color_att[i], force_store,
+             render->rendering_to_whole_framebuffer, VK_IMAGE_ASPECT_COLOR_BIT);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index f1b4216..e3abdb5 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -145,7 +145,10 @@ struct kk_rendering_state {
+    uint32_t color_att_count;
+    struct kk_attachment color_att[KK_MAX_RTS];
+    uint8_t color_map[KK_MAX_RTS];
++   uint8_t dummy_mask, encoder_dummy_mask;
+    mtl_texture *dummy_color_att[KK_MAX_RTS];
++   bool dummy_memoryless[KK_MAX_RTS];
++   uint8_t dummy_samples[KK_MAX_RTS];
+    enum mtl_pixel_format dummy_color_format[KK_MAX_RTS];
+    struct kk_attachment depth_att;
+    struct kk_attachment stencil_att;
+@@ -406,6 +409,15 @@ struct kk_cmd_buffer {
+     */
+    struct util_dynarray transient_allocations;
+ 
++   /* Discard-only slots can keep the Metal object across recordings.
++    * Tile memory itself is scoped to a single render pass. */
++   struct kk_discard_target {
++      mtl_texture *texture;
++      uint32_t width, height, samples;
++      enum mtl_pixel_format format;
++      bool used;
++   } discard[KK_MAX_RTS];
++
+    /* Does the command buffer use the geometry heap? */
+    bool uses_heap;
+    unsigned msc_meta_depth;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index e834455..2adccd3 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -28,6 +28,9 @@
+ #include "vulkan/runtime/vk_render_pass.h"
+ #include "vulkan/runtime/vk_instance.h"
+ #include "vulkan/util/vk_format.h"
++#include "util/u_debug.h"
++
++DEBUG_GET_ONCE_BOOL_OPTION(kk_tile_discard, "PORTWYN_KK_TILE_DISCARD", true)
+ 
+ static void
+ kk_cmd_buffer_dirty_render_pass(struct kk_cmd_buffer *cmd)
+@@ -210,6 +213,7 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
+                          bool force_attachment_load,
+                          bool rendering_to_whole_framebuffer)
+ {
++   render->dummy_mask = 0;
+    for (uint32_t i = 0; i < ARRAY_SIZE(render->color_att); i++) {
+       mtl_render_pass_attachment_descriptor *attachment_descriptor =
+          mtl_render_pass_descriptor_get_color_attachment(pass_descriptor, i);
+@@ -1150,7 +1154,7 @@ kk_fill_unused_color_attachments(struct kk_cmd_buffer *cmd)
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+    struct kk_rendering_state *render = &gfx->render;
+    struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+-   bool occupied[KK_MAX_RTS] = {false};
++   uint8_t occupied_mask = 0;
+    bool changed = false;
+ 
+    if (!vs || !gfx->render_pass_descriptor)
+@@ -1159,7 +1163,15 @@ kk_fill_unused_color_attachments(struct kk_cmd_buffer *cmd)
+    for (uint32_t i = 0; i < render->color_att_count; ++i) {
+       uint8_t logical_index = render->color_map[i];
+       if (render->color_att[i].iview && logical_index != MESA_VK_ATTACHMENT_UNUSED)
+-         occupied[logical_index] = true;
++         occupied_mask |= BITFIELD_BIT(logical_index);
++   }
++
++   /* A later pipeline can write to a slot the previous pipeline ignored. */
++   if (render->dummy_mask & occupied_mask & ~vs->info.vs.unused_rt_mask) {
++      kk_set_color_attachments(gfx->render_pass_descriptor, render,
++                               &cmd->vk.dynamic_graphics_state, true,
++                               render->rendering_to_whole_framebuffer);
++      changed = true;
+    }
+ 
+    const uint32_t width = render->area.offset.x + render->area.extent.width;
+@@ -1172,26 +1184,66 @@ kk_fill_unused_color_attachments(struct kk_cmd_buffer *cmd)
+       enum mtl_pixel_format format = vs->info.vs.rt_formats[i];
+       const bool pipeline_unused =
+          vs->info.vs.unused_rt_mask & BITFIELD_BIT(i);
+-      if ((!pipeline_unused && occupied[i]) || format == MTL_PIXEL_FORMAT_INVALID)
++      const bool occupied = occupied_mask & BITFIELD_BIT(i);
++      if ((!pipeline_unused && occupied) || format == MTL_PIXEL_FORMAT_INVALID)
+          continue;
+ 
+-      if (!render->dummy_color_att[i] || render->dummy_color_format[i] != format) {
+-         mtl_texture *dummy = mtl_new_render_target_texture(
+-            dev->mtl_handle, format, MAX2(width, 1u), MAX2(height, 1u), layers,
+-            samples);
++      /* Never substitute a memoryless texture for a real attachment.
++       * A split encoder can force a store even for a DONT_CARE store op. */
++      if (!render->dummy_color_att[i] || render->dummy_color_format[i] != format ||
++          render->dummy_samples[i] != samples ||
++          (occupied && render->dummy_memoryless[i])) {
++         const bool tile = !occupied && layers == 1 &&
++                           debug_get_option_kk_tile_discard();
++         struct kk_discard_target *slot = &cmd->discard[i];
++         mtl_texture *dummy = NULL;
++         bool cached = false;
++         if (tile && slot->texture && slot->width == width &&
++             slot->height == height && slot->samples == samples &&
++             slot->format == format) {
++            dummy = slot->texture;
++            cached = true;
++         } else if (tile && !slot->texture) {
++            dummy = mtl_new_render_target_texture(dev->mtl_handle, format,
++               MAX2(width, 1u), MAX2(height, 1u), layers, samples, true);
++            if (dummy) {
++               /* Tile memory has no backing allocation for a residency set. */
++               *slot = (struct kk_discard_target){
++                  .texture = dummy, .width = width, .height = height,
++                  .samples = samples, .format = format,
++               };
++               cached = true;
++            }
++         }
++         if (!cached)
++            dummy = mtl_new_render_target_texture(dev->mtl_handle, format,
++               MAX2(width, 1u), MAX2(height, 1u), layers, samples, false);
+          if (!dummy) {
+             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+             return changed;
+          }
+-         kk_device_add_allocation_to_residency_set(dev, (mtl_allocation *)dummy);
+-         util_dynarray_append(&cmd->transient_allocations, (mtl_allocation *)dummy);
++         if (cached) {
++            slot->used = true;
++         } else {
++            kk_device_add_allocation_to_residency_set(dev, dummy);
++            util_dynarray_append(&cmd->transient_allocations, (mtl_allocation *)dummy);
++         }
++         render->dummy_memoryless[i] = cached;
+          render->dummy_color_att[i] = dummy;
+          render->dummy_color_format[i] = format;
+-         changed = true;
+-      }
++         render->dummy_samples[i] = samples;
++      } else if (render->dummy_mask & BITFIELD_BIT(i))
++         continue;
+ 
++      changed = true;
++      render->dummy_mask |= BITFIELD_BIT(i);
+       mtl_render_pass_attachment_descriptor *att =
+          mtl_render_pass_descriptor_get_color_attachment(gfx->render_pass_descriptor, i);
++      if (occupied) {
++         mtl_render_pass_attachment_descriptor_set_level(att, 0);
++         mtl_render_pass_attachment_descriptor_set_slice(att, 0);
++         mtl_render_pass_attachment_descriptor_set_resolve_texture(att, NULL);
++      }
+       mtl_render_pass_attachment_descriptor_set_texture(att, render->dummy_color_att[i]);
+       mtl_render_pass_attachment_descriptor_set_load_action(att, MTL_LOAD_ACTION_DONT_CARE);
+       mtl_render_pass_attachment_descriptor_set_store_action(att, MTL_STORE_ACTION_DONT_CARE);
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index 35aab8d..7a63318 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -717,6 +717,10 @@ static void
+ kk_image_finish(struct kk_device *dev, struct kk_image *image,
+                 const VkAllocationCallbacks *pAllocator)
+ {
++   if (image->resolve_source) {
++      kk_device_remove_allocation_from_residency_set(dev, image->resolve_source);
++      mtl_release(image->resolve_source);
++   }
+    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+       kk_image_plane_finish(dev, &image->planes[plane], image->vk.create_flags,
+                             pAllocator);
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+index 1a118c3..e1504ef 100644
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -86,6 +86,10 @@ struct kk_image {
+    uint8_t plane_count;
+    struct kk_image_plane planes[3];
+ 
++   /* One driver-internal multisample view, protected by the residency lock. */
++   mtl_texture *resolve_source;
++   struct kk_view_layout resolve_layout;
++
+    /* VK_IMAGE_CREATE_SPARSE_BINDING_BIT (single plane) */
+    struct kk_image_sparse sparse;
+ };
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+index 9c91694..e8f2a20 100644
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -18,6 +18,49 @@
+ #include "kosmickrisp/bridge/mtl_format.h"
+ 
+ #include "vk_format.h"
++#include "util/u_debug.h"
++
++DEBUG_GET_ONCE_BOOL_OPTION(kk_resolve_reuse, "PORTWYN_KK_RESOLVE_REUSE", true)
++
++static bool
++kk_same_resolve_view(const struct kk_view_layout *a,
++                     const struct kk_view_layout *b)
++{
++   return a->view_type == b->view_type &&
++          a->sample_count_sa == b->sample_count_sa &&
++          a->format.mtl == b->format.mtl &&
++          a->base_level == b->base_level && a->num_levels == b->num_levels &&
++          a->base_array_layer == b->base_array_layer &&
++          a->array_len == b->array_len &&
++          a->min_lod_clamp == b->min_lod_clamp &&
++          !memcmp(a->swizzle.channels, b->swizzle.channels,
++                  sizeof(a->swizzle.channels));
++}
++
++/* A resolve can be recorded on several threads. Publish the resident view
++ * and its key together. A different subresource gets an ordinary view. */
++static mtl_texture *
++kk_resolve_source(struct kk_device *dev, struct kk_image *image,
++                  const struct kk_view_layout *layout)
++{
++   simple_mtx_lock(&dev->residency_set.mutex);
++   if (!image->resolve_source) {
++      mtl_texture *source =
++         mtl_new_texture_view_with(image->planes[0].mtl_handle, layout);
++      if (source) {
++         mtl_residency_set_add_allocation(dev->residency_set.handle, source);
++         dev->residency_set.changes++;
++         image->resolve_layout = *layout;
++         image->resolve_source = source;
++      }
++   }
++   mtl_texture *result = NULL;
++   if (image->resolve_source &&
++       kk_same_resolve_view(layout, &image->resolve_layout))
++      result = mtl_retain(image->resolve_source);
++   simple_mtx_unlock(&dev->residency_set.mutex);
++   return result;
++}
+ 
+ static enum pipe_swizzle
+ vk_swizzle_to_pipe(VkComponentSwizzle swizzle)
+@@ -196,8 +239,15 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+ 
+       if (view->vk.usage &
+           (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
++         mtl_texture *shared = NULL;
++         if (view_layout.sample_count_sa > 1 && image->plane_count == 1 &&
++             plane->resident && mtl_handle == plane->mtl_handle &&
++             !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++             (pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
++             debug_get_option_kk_resolve_reuse())
++            shared = kk_resolve_source(dev, image, &view_layout);
+          view->planes[view_plane].mtl_handle_sampled =
+-            mtl_new_texture_view_with(mtl_handle, &view_layout);
++            shared ? shared : mtl_new_texture_view_with(mtl_handle, &view_layout);
+          view->planes[view_plane].sampled_gpu_resource_id =
+             mtl_texture_get_gpu_resource_id(
+                view->planes[view_plane].mtl_handle_sampled);
+@@ -211,7 +261,8 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+          /* Multisample views have their own bindless resource IDs.  Making
+           * only the backing heap resident is not sufficient for those views.
+           */
+-         if (view_layout.sample_count_sa > 1u) {
++         if (view_layout.sample_count_sa > 1u && !shared) {
++            view->planes[view_plane].owns_sampled_residency = true;
+             simple_mtx_lock(&dev->residency_set.mutex);
+             mtl_residency_set_add_allocation(
+                dev->residency_set.handle,
+@@ -297,7 +348,7 @@ kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view)
+    kk_overlap_unregister_view(dev, view);
+    for (uint8_t plane = 0; plane < view->plane_count; plane++) {
+       if (view->planes[plane].mtl_handle_sampled) {
+-         if (view->vk.image->samples > VK_SAMPLE_COUNT_1_BIT) {
++         if (view->planes[plane].owns_sampled_residency) {
+             simple_mtx_lock(&dev->residency_set.mutex);
+             mtl_residency_set_remove_allocation(
+                dev->residency_set.handle,
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.h b/src/kosmickrisp/vulkan/kk_image_view.h
+index c3297a7..7a6689d 100644
+--- a/src/kosmickrisp/vulkan/kk_image_view.h
++++ b/src/kosmickrisp/vulkan/kk_image_view.h
+@@ -31,6 +31,7 @@ struct kk_image_view {
+       enum pipe_format format;
+ 
+       mtl_texture *mtl_handle_sampled;
++      bool owns_sampled_residency;
+       mtl_texture
+          *mtl_handle_storage; // TODO_KOSMICKRISP We can probably get rid of
+                               // this once we lower 2D cubes and 3D to 2D array?

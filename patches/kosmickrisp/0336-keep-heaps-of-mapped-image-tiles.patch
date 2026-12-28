@@ -1,0 +1,181 @@
+Subject: kk: keep the memory that sparse images map
+
+Sparse buffers keep the heap of every page they map (0055); images did not. A
+game that frees memory and writes to a tile that still maps it could change
+other memory or lose the device. The heap now stays until the tile is bound
+again or the image is destroyed.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0335.
+Upstream: local: main has no sparse images.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -678,6 +678,7 @@ kk_image_finish(struct kk_device *dev, struct kk_image *image,
+                 const VkAllocationCallbacks *pAllocator)
+ {
+    kk_retire_object(dev, image->resolve_source, image->resolve_source);
++   kk_image_sparse_finish(dev, image);
+    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+       kk_image_plane_finish(dev, &image->planes[plane], image->vk.create_flags,
+                             pAllocator);
+@@ -705,6 +706,9 @@ kk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    result = kk_image_init(dev, image, pCreateInfo);
++   if (result == VK_SUCCESS &&
++       (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
++      result = kk_image_sparse_init_pages(dev, image);
+    if (result != VK_SUCCESS) {
+       kk_image_finish(dev, image, pAllocator);
+       vk_free2(&dev->vk.alloc, pAllocator, image);
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -69,6 +69,9 @@ struct kk_image_sparse {
+    /* Tiles of each level below mtl_tail_level */
+    VkExtent3D level_tiles[KK_MAX_MIP_LEVELS];
+    uint64_t layer_pages;
++   /* The heap each page of the opaque layout maps, retained: memory may be
++    * freed while pages still map it. */
++   mtl_heap **page_heaps;
+ };
+ 
+ struct kk_image {
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -188,6 +188,34 @@ kk_image_sparse_init(struct kk_device *dev, struct kk_image *image)
+    return VK_SUCCESS;
+ }
+ 
++VkResult
++kk_image_sparse_init_pages(struct kk_device *dev, struct kk_image *image)
++{
++   struct kk_image_sparse *sparse = &image->sparse;
++   sparse->page_heaps =
++      vk_zalloc(&dev->vk.alloc,
++                sparse->layer_pages * image->vk.array_layers *
++                   sizeof(*sparse->page_heaps),
++                8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (sparse->page_heaps == NULL)
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   return VK_SUCCESS;
++}
++
++void
++kk_image_sparse_finish(struct kk_device *dev, struct kk_image *image)
++{
++   struct kk_image_sparse *sparse = &image->sparse;
++   if (sparse->page_heaps == NULL)
++      return;
++
++   for (uint64_t p = 0; p < sparse->layer_pages * image->vk.array_layers; ++p)
++      kk_retire_object(dev, NULL, sparse->page_heaps[p]);
++   vk_free(&dev->vk.alloc, sparse->page_heaps);
++   sparse->page_heaps = NULL;
++}
++
+ uint64_t
+ kk_image_sparse_size_B(const struct kk_image *image)
+ {
+@@ -832,10 +860,30 @@ kk_sparse_opaque_page_mapping(const struct kk_image_sparse *sparse,
+    };
+ }
+ 
++/* Records that `count` pages from `first` map heap (NULL: nothing). What they
++ * no longer map goes to `released`, as for buffers. */
++static void
++kk_sparse_image_hold_heap(struct kk_image *image, uint64_t first,
++                          uint64_t count, mtl_heap *heap,
++                          struct util_dynarray *released)
++{
++   for (uint64_t p = first; p < first + count; ++p) {
++      mtl_heap **page_heap = &image->sparse.page_heaps[p];
++      if (*page_heap == heap)
++         continue;
++      if (heap)
++         mtl_retain(heap);
++      if (*page_heap)
++         util_dynarray_append(released, *page_heap);
++      *page_heap = heap;
++   }
++}
++
+ static void
+ kk_sparse_bind_image_opaque(struct kk_queue *queue,
+                             const VkSparseImageOpaqueMemoryBindInfo *info,
+-                            struct util_dynarray *mappings)
++                            struct util_dynarray *mappings,
++                            struct util_dynarray *released)
+ {
+    VK_FROM_HANDLE(kk_image, image, info->image);
+    const struct kk_image_sparse *sparse = &image->sparse;
+@@ -867,12 +915,15 @@ kk_sparse_bind_image_opaque(struct kk_queue *queue,
+          util_dynarray_begin(mappings),
+          util_dynarray_num_elements(mappings,
+                                     struct mtl_sparse_texture_mapping));
++      kk_sparse_image_hold_heap(image, first, count,
++                                kk_sparse_memory_heap(mem), released);
+    }
+ }
+ 
+ static void
+ kk_sparse_bind_image(struct kk_queue *queue,
+-                     const VkSparseImageMemoryBindInfo *info)
++                     const VkSparseImageMemoryBindInfo *info,
++                     struct util_dynarray *released)
+ {
+    VK_FROM_HANDLE(kk_image, image, info->image);
+    const VkExtent3D tile = image->sparse.tile;
+@@ -911,6 +962,20 @@ kk_sparse_bind_image(struct kk_queue *queue,
+          continue;
+       kk_sparse_update_texture(queue, image->planes[0].mtl_handle,
+                                kk_sparse_memory_heap(mem), &mapping, 1u);
++
++      const uint64_t level_page =
++         mapping.slice * image->sparse.layer_pages +
++         image->sparse.level_page[level];
++      for (uint32_t z = 0; z < mapping.size.z; ++z) {
++         for (uint32_t y = 0; y < mapping.size.y; ++y) {
++            const uint64_t row =
++               (uint64_t)(mapping.origin.z + z) * tiles.height +
++               mapping.origin.y + y;
++            kk_sparse_image_hold_heap(
++               image, level_page + row * tiles.width + mapping.origin.x,
++               mapping.size.x, kk_sparse_memory_heap(mem), released);
++         }
++      }
+    }
+ }
+ 
+@@ -959,11 +1024,11 @@ kk_queue_bind_sparse(struct kk_queue *queue,
+    util_dynarray_init(&mappings, NULL);
+    for (uint32_t i = 0; i < submit->image_opaque_bind_count; ++i)
+       kk_sparse_bind_image_opaque(queue, &submit->image_opaque_binds[i],
+-                                  &mappings);
++                                  &mappings, &released);
+    util_dynarray_fini(&mappings);
+ 
+    for (uint32_t i = 0; i < submit->image_bind_count; ++i)
+-      kk_sparse_bind_image(queue, &submit->image_binds[i]);
++      kk_sparse_bind_image(queue, &submit->image_binds[i], &released);
+ 
+    if (unmapped)
+       kk_sparse_apply_unmaps(queue);
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.h b/src/kosmickrisp/vulkan/kk_sparse.h
+--- a/src/kosmickrisp/vulkan/kk_sparse.h
++++ b/src/kosmickrisp/vulkan/kk_sparse.h
+@@ -32,6 +32,10 @@ bool kk_sparse_image_supported(const struct kk_physical_device *pdev,
+ 
+ /* Creates the image's placement sparse texture and its page layout */
+ VkResult kk_image_sparse_init(struct kk_device *dev, struct kk_image *image);
++/* What the pages map, for images that memory is bound to */
++VkResult kk_image_sparse_init_pages(struct kk_device *dev,
++                                    struct kk_image *image);
++void kk_image_sparse_finish(struct kk_device *dev, struct kk_image *image);
+ 
+ uint64_t kk_image_sparse_size_B(const struct kk_image *image);
+ 

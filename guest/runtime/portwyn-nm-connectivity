@@ -1,0 +1,6 @@
+#!/bin/sh
+# NetworkManager dispatcher hook: keep the last connectivity result where the
+# desktop's status reads it without D-Bus (portwyn_network.py).
+test "$2" = connectivity-change || exit 0
+printf '%s\n' "${CONNECTIVITY_STATE:-UNKNOWN}" > /run/portwyn-connectivity.tmp &&
+    mv /run/portwyn-connectivity.tmp /run/portwyn-connectivity

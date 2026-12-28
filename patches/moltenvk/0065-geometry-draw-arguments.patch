@@ -1,0 +1,529 @@
+Honour every draw argument with geometry shaders.
+
+First vertex, first instance, vertex offset, the base built-ins and attributes
+that advance by instance were ignored, and indirect draws used the wrong
+counts. The GPU now fills in the arguments of indirect draws.
+
+0063 to 0066 replace candidates 0024, 0026 to 0028, 0030 and 0032.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0064.
+Upstream: no report or fix found.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index e6859ac..3752bb2 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2087,8 +2087,11 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		statement("int32_t indexSize;");
+ 		statement("int64_t indexBuffer;");
+ 		statement("uint32_t vertexStrides[31];");
++		statement("uint32_t instanceSteps[31];");
+ 		statement("uint8_t topoStrip;");
+ 		statement("uint32_t vertexCount;");
++		statement("uint32_t vertexOffset;");
++		statement("uint32_t firstInstance;");
+ 
+ 		end_scope(";");
+ 
+@@ -2196,7 +2199,7 @@ void CompilerMSL::emit_mesh_wrapper()
+ 			SPIRV_CROSS_THROW("Input primitive type not supported");
+ 		}
+ 
+-		statement("int instanceIndex = positionInGrid.y;");
++		statement("uint instanceIndex = positionInGrid.y + drawInfo->firstInstance;");
+ 
+ 		statement("for (int i = 0; i < vertexCount; ++i)");
+ 		begin_scope();
+@@ -2229,6 +2232,15 @@ void CompilerMSL::emit_mesh_wrapper()
+ 
+ 		end_scope();
+ 		statement("else vertexIndex = inputIndex;");
++		statement("vertexIndex += drawInfo->vertexOffset;");
++		for (int i = 0; i < 31; ++i)
++		{
++			if (!vertex_bindings[i])
++				continue;
++			auto step = join("drawInfo->instanceSteps[", i, "]");
++			statement("uint attributeIndex", i, " = ", step, " == 0 ? vertexIndex : drawInfo->firstInstance + (", step,
++			          " == 0xffffffff ? 0 : positionInGrid.y / ", step, ");");
++		}
+ 
+ 		if (stage_in_var_id)
+ 		{
+@@ -2279,7 +2291,7 @@ void CompilerMSL::emit_mesh_wrapper()
+ 			    "*(device " + packed + component + " *)(vb" +
+ 			    std::to_string(variable.binding) + " + " +
+ 			    std::to_string(variable.offset) +
+-			    " + vertexIndex * drawInfo->vertexStrides[" +
++			    " + attributeIndex" + std::to_string(variable.binding) + " * drawInfo->vertexStrides[" +
+ 			    std::to_string(variable.binding) + "])";
+ 
+ 			auto loaded_type = parent_type;
+@@ -2370,7 +2382,12 @@ void CompilerMSL::emit_mesh_wrapper()
+ 					break;
+ 				}
+ 				case BuiltInBaseInstance: {
+-					statement(need_comma ? ", " : "", "0");
++					statement(need_comma ? ", " : "", "drawInfo->firstInstance");
++					need_comma = true;
++					break;
++				}
++				case BuiltInBaseVertex: {
++					statement(need_comma ? ", " : "", "drawInfo->vertexOffset");
+ 					need_comma = true;
+ 					break;
+ 				}
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index c55c3cc..742ef5d 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -165,14 +165,18 @@ struct DrawInfo {
+ 	int32_t indexSize;
+ 	uint64_t indexBuffer;
+ 	uint32_t vertexStrides[kMVKMaxBufferCount];
++	uint32_t instanceSteps[kMVKMaxBufferCount];
+ 	uint8_t topoStrip;
+ 	uint32_t vertexCount;
++	uint32_t vertexOffset;
++	uint32_t firstInstance;
+ };
+ 
+ static_assert(kMVKMaxBufferCount == 31,
+               "DrawInfo.vertexStrides must match SPIRV-Cross");
++static_assert(sizeof(DrawInfo) == 280, "DrawInfo must match MVKMeshDrawInfo");
+ 
+-static void setGeometryVertexStrides(DrawInfo& drawInfo,
++static void setGeometryVertexLayout(DrawInfo& drawInfo,
+                                      MVKCommandEncoder* cmdEncoder,
+                                      MVKGraphicsPipeline* pipeline) {
+ 	bool dynamicStride =
+@@ -188,6 +192,7 @@ static void setGeometryVertexStrides(DrawInfo& drawInfo,
+ 			dynamicStride
+ 				? vkState._vertexBuffers[vkIdx].stride
+ 				: pipeline->getVkVertexBindingStride((uint32_t)vkIdx);
++		drawInfo.instanceSteps[mtlIdx] = pipeline->getVkVertexBindingInstanceStep((uint32_t)vkIdx);
+ 	}
+ }
+ 
+@@ -206,6 +211,102 @@ static NSUInteger meshPrimitiveCount(VkPrimitiveTopology topology, NSUInteger co
+ 	}
+ }
+ 
++#if MVK_XCODE_14
++static void bindGeometryTransformFeedback(MVKCommandEncoder* cmdEncoder) {
++	if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
++		const auto& xfb = cmdEncoder->_transformFeedbackBinding;
++		MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
++													   xfb.mtlBuffer, xfb.offset, xfb.index);
++		[cmdEncoder->_mtlRenderEncoder useResource:xfb.mtlBuffer
++												 usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
++	}
++	if (cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) {
++		const auto& counter = cmdEncoder->_transformFeedbackCounterBinding;
++		MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
++											   counter.mtlBuffer, counter.offset, counter.index);
++		[cmdEncoder->_mtlRenderEncoder useResource:counter.mtlBuffer
++										 usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageMesh];
++	}
++	if (cmdEncoder->_transformFeedbackCapacityBinding.mtlBuffer) {
++		const auto& capacity = cmdEncoder->_transformFeedbackCapacityBinding;
++		MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
++											   capacity.mtlBuffer, capacity.offset, capacity.index);
++		[cmdEncoder->_mtlRenderEncoder useResource:capacity.mtlBuffer
++										 usage:MTLResourceUsageRead stages:MTLRenderStageMesh];
++	}
++	if (cmdEncoder->_transformFeedbackBaseBinding.mtlBuffer) {
++		const auto& base = cmdEncoder->_transformFeedbackBaseBinding;
++		MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
++											   base.mtlBuffer, base.offset, base.index);
++		[cmdEncoder->_mtlRenderEncoder useResource:base.mtlBuffer
++										 usage:MTLResourceUsageRead stages:MTLRenderStageMesh];
++	}
++}
++
++static void encodeGeometryIndirect(MVKCommandEncoder* cmdEncoder,
++										 id<MTLBuffer> indirectBuffer,
++										 VkDeviceSize indirectBufferOffset,
++										 uint32_t indirectBufferStride,
++										 uint32_t drawCount,
++										 const MVKIndexMTLBufferBinding* indexBuffer) {
++	if (!drawCount) { return; }
++
++	auto* pipeline = cmdEncoder->getGraphicsPipeline();
++	auto* dispatchBuffer = cmdEncoder->getTempMTLBuffer(sizeof(MTLDispatchThreadgroupsIndirectArguments) * drawCount, true);
++	auto* drawInfoBuffer = cmdEncoder->getTempMTLBuffer(sizeof(DrawInfo) * drawCount, true);
++	uint32_t primitiveType = cmdEncoder->getVkGraphics().getPrimitiveTopology();
++	DrawInfo drawInfo = {};
++	setGeometryVertexLayout(drawInfo, cmdEncoder, pipeline);
++	uint32_t indexSize = indexBuffer ? (uint32_t)mvkMTLIndexTypeSizeInBytes((MTLIndexType)indexBuffer->mtlIndexType) : 0;
++	uint64_t indexAddress = indexBuffer ? indexBuffer->mtlBuffer.gpuAddress + indexBuffer->offset : 0;
++
++	cmdEncoder->encodeStoreActions(true);
++	id<MTLComputeCommandEncoder> computeEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDrawIndirectConvertBuffers);
++	id<MTLComputePipelineState> computePipeline = cmdEncoder->getCommandEncodingPool()->getCmdDrawIndirectMeshConvertBuffersMTLComputePipelineState(indexBuffer != nullptr);
++	auto& state = cmdEncoder->getMtlCompute();
++	state.bindPipeline(computeEncoder, computePipeline);
++	state.bindBuffer(computeEncoder, indirectBuffer, indirectBufferOffset, 0);
++	state.bindBuffer(computeEncoder, dispatchBuffer->_mtlBuffer, dispatchBuffer->_offset, 1);
++	state.bindBuffer(computeEncoder, drawInfoBuffer->_mtlBuffer, drawInfoBuffer->_offset, 2);
++	state.bindStructBytes(computeEncoder, &indirectBufferStride, 3);
++	state.bindStructBytes(computeEncoder, &drawCount, 4);
++	state.bindStructBytes(computeEncoder, &primitiveType, 5);
++	state.bindStructBytes(computeEncoder, &drawInfo, 8);
++	if (indexBuffer) {
++		state.bindStructBytes(computeEncoder, &indexAddress, 6);
++		state.bindStructBytes(computeEncoder, &indexSize, 7);
++	}
++	NSUInteger threadWidth = computePipeline.threadExecutionWidth;
++	if (cmdEncoder->getMetalFeatures().nonUniformThreadgroups) {
++		[computeEncoder dispatchThreads: MTLSizeMake(drawCount, 1, 1)
++				 threadsPerThreadgroup: MTLSizeMake(threadWidth, 1, 1)];
++	} else {
++		[computeEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(drawCount, threadWidth), 1, 1)
++					threadsPerThreadgroup: MTLSizeMake(threadWidth, 1, 1)];
++	}
++
++	cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
++	cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
++	if (!pipeline->hasValidMTLPipelineStates()) { return; }
++	bindGeometryTransformFeedback(cmdEncoder);
++
++	if (indexBuffer) {
++		[cmdEncoder->_mtlRenderEncoder useResource: indexBuffer->mtlBuffer
++									 usage: MTLResourceUsageRead
++									stages: MTLRenderStageObject];
++	}
++	for (uint32_t drawIdx = 0; drawIdx < drawCount; drawIdx++) {
++		[cmdEncoder->_mtlRenderEncoder setObjectBuffer: drawInfoBuffer->_mtlBuffer
++										 offset: drawInfoBuffer->_offset + drawIdx * sizeof(DrawInfo)
++										atIndex: pipeline->getDrawInfoBufferIndex()];
++		[cmdEncoder->_mtlRenderEncoder drawMeshThreadgroupsWithIndirectBuffer: dispatchBuffer->_mtlBuffer
++														 indirectBufferOffset: dispatchBuffer->_offset + drawIdx * sizeof(MTLDispatchThreadgroupsIndirectArguments)
++												  threadsPerObjectThreadgroup: MTLSizeMake(1, 1, 1)
++													threadsPerMeshThreadgroup: MTLSizeMake(1, 1, 1)];
++	}
++}
++#endif
++
+ #pragma mark -
+ #pragma mark MVKCmdDraw
+ 
+@@ -410,43 +511,15 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
+ #if MVK_XCODE_14
+                 } else if (pipeline->isGeometryPipeline()) {
+ 					DrawInfo drawInfo = {};
+-					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
+-						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
+-						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+-																	   xfb.mtlBuffer, xfb.offset, xfb.index);
+-						[cmdEncoder->_mtlRenderEncoder useResource:xfb.mtlBuffer
+-																 usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
+-					}
+-					if (cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) {
+-						const auto& counter = cmdEncoder->_transformFeedbackCounterBinding;
+-						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+-															   counter.mtlBuffer, counter.offset, counter.index);
+-						[cmdEncoder->_mtlRenderEncoder useResource:counter.mtlBuffer
+-														 usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageMesh];
+-					}
+-					if (cmdEncoder->_transformFeedbackCapacityBinding.mtlBuffer) {
+-						const auto& capacity = cmdEncoder->_transformFeedbackCapacityBinding;
+-						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+-															   capacity.mtlBuffer, capacity.offset, capacity.index);
+-						[cmdEncoder->_mtlRenderEncoder useResource:capacity.mtlBuffer
+-														 usage:MTLResourceUsageRead stages:MTLRenderStageMesh];
+-					}
+-					if (cmdEncoder->_transformFeedbackBaseBinding.mtlBuffer) {
+-						const auto& base = cmdEncoder->_transformFeedbackBaseBinding;
+-						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+-															   base.mtlBuffer, base.offset, base.index);
+-						[cmdEncoder->_mtlRenderEncoder useResource:base.mtlBuffer
+-														 usage:MTLResourceUsageRead stages:MTLRenderStageMesh];
+-					}
++					bindGeometryTransformFeedback(cmdEncoder);
+ 
+ 					drawInfo.vertexCount = _vertexCount;
+-					setGeometryVertexStrides(drawInfo, cmdEncoder, pipeline);
++					drawInfo.vertexOffset = _firstVertex;
++					drawInfo.firstInstance = _firstInstance;
++					setGeometryVertexLayout(drawInfo, cmdEncoder, pipeline);
+ 					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
+ 					auto threadCount = meshPrimitiveCount(cmdEncoder->getVkGraphics().getPrimitiveTopology(), _vertexCount);
+ 
+-					if (_firstVertex) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "First vertex not supported yet.");
+-					if (_firstInstance) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "First instance not supported yet.");
+-
+ 					[cmdEncoder->_mtlRenderEncoder drawMeshThreadgroups: MTLSizeMake(threadCount, _instanceCount, 1)
+ 											threadsPerObjectThreadgroup: MTLSizeMake(1, 1, 1)
+ 											  threadsPerMeshThreadgroup: MTLSizeMake(1, 1, 1)];
+@@ -717,47 +790,19 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
+ #if MVK_XCODE_14
+                 } else if (pipeline->isGeometryPipeline()) {
+ 					DrawInfo drawInfo = {};
+-					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
+-						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
+-						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+-																	   xfb.mtlBuffer, xfb.offset, xfb.index);
+-						[cmdEncoder->_mtlRenderEncoder useResource:xfb.mtlBuffer
+-																 usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
+-					}
+-					if (cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) {
+-						const auto& counter = cmdEncoder->_transformFeedbackCounterBinding;
+-						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+-															   counter.mtlBuffer, counter.offset, counter.index);
+-						[cmdEncoder->_mtlRenderEncoder useResource:counter.mtlBuffer
+-														 usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageMesh];
+-					}
+-					if (cmdEncoder->_transformFeedbackCapacityBinding.mtlBuffer) {
+-						const auto& capacity = cmdEncoder->_transformFeedbackCapacityBinding;
+-						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+-															   capacity.mtlBuffer, capacity.offset, capacity.index);
+-						[cmdEncoder->_mtlRenderEncoder useResource:capacity.mtlBuffer
+-														 usage:MTLResourceUsageRead stages:MTLRenderStageMesh];
+-					}
+-					if (cmdEncoder->_transformFeedbackBaseBinding.mtlBuffer) {
+-						const auto& base = cmdEncoder->_transformFeedbackBaseBinding;
+-						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+-															   base.mtlBuffer, base.offset, base.index);
+-						[cmdEncoder->_mtlRenderEncoder useResource:base.mtlBuffer
+-														 usage:MTLResourceUsageRead stages:MTLRenderStageMesh];
+-					}
++					bindGeometryTransformFeedback(cmdEncoder);
+ 					drawInfo.indexed = true;
+ 					drawInfo.indexSize = (int)idxSize;
+ 					drawInfo.indexBuffer = ibb.mtlBuffer.gpuAddress + idxBuffOffset;
+ 
+ 					[cmdEncoder->_mtlRenderEncoder useResource: ibb.mtlBuffer usage: MTLResourceUsageRead stages: MTLRenderStageObject];
+ 					drawInfo.vertexCount = _indexCount;
+-					setGeometryVertexStrides(drawInfo, cmdEncoder, pipeline);
++					drawInfo.vertexOffset = uint32_t(_vertexOffset);
++					drawInfo.firstInstance = _firstInstance;
++					setGeometryVertexLayout(drawInfo, cmdEncoder, pipeline);
+ 					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
+ 					auto threadCount = meshPrimitiveCount(cmdEncoder->getVkGraphics().getPrimitiveTopology(), _indexCount);
+ 
+-					if (_vertexOffset) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Vertex offset not supported yet.");
+-					if (_firstInstance) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "First instance not supported yet.");
+-
+ 					[cmdEncoder->_mtlRenderEncoder drawMeshThreadgroups:MTLSizeMake(threadCount, _instanceCount, 1)
+ 											threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+ 											  threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+@@ -900,7 +945,8 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
+ 
+ #if MVK_XCODE_14
+     if (pipeline->isGeometryPipeline()) {
+-        reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "CmdDrawIndirect with geometry shader is not yet supported.");
++        encodeGeometryIndirect(cmdEncoder, _mtlIndirectBuffer, _mtlIndirectBufferOffset,
++            _mtlIndirectBufferStride, _drawCount, nullptr);
+         return;
+     }
+ #endif
+@@ -1280,7 +1326,8 @@ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKI
+ 
+ #if MVK_XCODE_14
+     if (pipeline->isGeometryPipeline()) {
+-        reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "CmdDrawIndexedIndirect with geometry shader is not yet supported.");
++        encodeGeometryIndirect(cmdEncoder, _mtlIndirectBuffer, _mtlIndirectBufferOffset,
++            _mtlIndirectBufferStride, _drawCount, &ibb);
+         return;
+     }
+ #endif
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h
+index 49ff067..6955b5a 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h
+@@ -123,6 +123,7 @@ public:
+ 
+ 	/** Returns a MTLComputePipelineState for converting the contents of an indirect buffer. */
+ 	id<MTLComputePipelineState> getCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed);
++	id<MTLComputePipelineState> getCmdDrawIndirectMeshConvertBuffersMTLComputePipelineState(bool indexed);
+ 
+ 	/** Returns a MTLComputePipelineState for converting an indirect buffer for use in a tessellated draw. */
+ 	id<MTLComputePipelineState> getCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(bool indexed);
+@@ -175,6 +176,7 @@ protected:
+ 	id<MTLComputePipelineState> _mtlClearColorImageComputePipelineState[kColorImageCount] = {nil, nil, nil, nil, nil, nil};
+ 	id<MTLComputePipelineState> _mtlResolveColorImageComputePipelineState[kColorImageCount] = {nil, nil, nil, nil, nil, nil};
+ 	id<MTLComputePipelineState> _mtlDrawIndirectConvertBuffersComputePipelineState[2] = {nil, nil};
++	id<MTLComputePipelineState> _mtlDrawIndirectMeshConvertBuffersComputePipelineState[2] = {nil, nil};
+ 	id<MTLComputePipelineState> _mtlDrawIndirectTessConvertBuffersComputePipelineState[2] = {nil, nil};
+ 	id<MTLComputePipelineState> _mtlDrawIndexedCopyIndexBufferComputePipelineState[2] = {nil, nil};
+ 	id<MTLComputePipelineState> _mtlCopyQueryPoolResultsComputePipelineState = nil;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm
+index 7edc1ea..c81b2e8 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm
+@@ -149,6 +149,10 @@ id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectConvertBuf
+ 	MVK_ENC_REZ_ACCESS(_mtlDrawIndirectConvertBuffersComputePipelineState[indexed ? 1 : 0], newCmdDrawIndirectConvertBuffersMTLComputePipelineState(indexed, _commandPool));
+ }
+ 
++id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectMeshConvertBuffersMTLComputePipelineState(bool indexed) {
++	MVK_ENC_REZ_ACCESS(_mtlDrawIndirectMeshConvertBuffersComputePipelineState[indexed ? 1 : 0], newCmdDrawIndirectMeshConvertBuffersMTLComputePipelineState(indexed, _commandPool));
++}
++
+ id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(bool indexed) {
+ 	MVK_ENC_REZ_ACCESS(_mtlDrawIndirectTessConvertBuffersComputePipelineState[indexed ? 1 : 0], newCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(indexed, _commandPool));
+ }
+@@ -241,6 +245,10 @@ void MVKCommandEncodingPool::destroyMetalResources() {
+ 		_mtlResolveColorImageComputePipelineState[i] = nil;
+ 	}
+ 
++    [_mtlDrawIndirectMeshConvertBuffersComputePipelineState[0] release];
++    [_mtlDrawIndirectMeshConvertBuffersComputePipelineState[1] release];
++    _mtlDrawIndirectMeshConvertBuffersComputePipelineState[0] = nil;
++    _mtlDrawIndirectMeshConvertBuffersComputePipelineState[1] = nil;
+     [_mtlDrawIndirectConvertBuffersComputePipelineState[0] release];
+     [_mtlDrawIndirectConvertBuffersComputePipelineState[1] release];
+     _mtlDrawIndirectConvertBuffersComputePipelineState[0] = nil;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+index 6180468..e7ddb13 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+@@ -348,6 +348,77 @@ kernel void cmdDrawIndexedIndirectConvertBuffers(const device char* srcBuff [[bu
+ 	}
+ }
+ 
++struct MVKMeshDrawInfo {
++	int32_t indexed;
++	int32_t indexSize;
++	uint64_t indexBuffer;
++	uint32_t vertexStrides[31];
++	uint32_t instanceSteps[31];
++	uint8_t topoStrip;
++	uint32_t vertexCount;
++	uint32_t vertexOffset;
++	uint32_t firstInstance;
++};
++
++static uint32_t meshThreadgroupCount(uint32_t vertexCount, uint32_t primitiveType) {
++	switch (primitiveType) {
++		case 0: return vertexCount;
++		case 1: return vertexCount / 2;
++		case 2: return vertexCount > 1 ? vertexCount - 1 : 0;
++		case 3: return vertexCount / 3;
++		case 4: return vertexCount > 2 ? vertexCount - 2 : 0;
++		case 6: return vertexCount / 4;
++		case 7: return vertexCount > 3 ? vertexCount - 3 : 0;
++		case 8: return vertexCount / 6;
++		case 9: return vertexCount > 5 ? (vertexCount - 4) / 2 : 0;
++		default: return 0;
++	}
++}
++
++kernel void cmdDrawIndirectMeshConvertBuffers(const device char* srcBuff [[buffer(0)]],
++                                              device MTLDispatchThreadgroupsIndirectArguments* dispatchBuff [[buffer(1)]],
++                                              device MVKMeshDrawInfo* drawInfoBuff [[buffer(2)]],
++                                              constant uint32_t& srcStride [[buffer(3)]],
++                                              constant uint32_t& drawCount [[buffer(4)]],
++                                              constant uint32_t& primitiveType [[buffer(5)]],
++                                              constant MVKMeshDrawInfo& drawInfo [[buffer(8)]],
++                                              uint idx [[thread_position_in_grid]]) {
++	if (idx >= drawCount) { return; }
++	const device auto& src = *reinterpret_cast<const device MTLDrawPrimitivesIndirectArguments*>(srcBuff + idx * srcStride);
++	dispatchBuff[idx].threadgroupsPerGrid[0] = meshThreadgroupCount(src.vertexCount, primitiveType);
++	dispatchBuff[idx].threadgroupsPerGrid[1] = src.instanceCount;
++	dispatchBuff[idx].threadgroupsPerGrid[2] = 1;
++	drawInfoBuff[idx] = drawInfo;
++	drawInfoBuff[idx].vertexCount = src.vertexCount;
++	drawInfoBuff[idx].vertexOffset = src.vertexStart;
++	drawInfoBuff[idx].firstInstance = src.baseInstance;
++}
++
++kernel void cmdDrawIndexedIndirectMeshConvertBuffers(const device char* srcBuff [[buffer(0)]],
++                                                     device MTLDispatchThreadgroupsIndirectArguments* dispatchBuff [[buffer(1)]],
++                                                     device MVKMeshDrawInfo* drawInfoBuff [[buffer(2)]],
++                                                     constant uint32_t& srcStride [[buffer(3)]],
++                                                     constant uint32_t& drawCount [[buffer(4)]],
++                                                     constant uint32_t& primitiveType [[buffer(5)]],
++                                                     constant uint64_t& indexBuffer [[buffer(6)]],
++                                                     constant uint32_t& indexSize [[buffer(7)]],
++                                                     constant MVKMeshDrawInfo& drawInfo [[buffer(8)]],
++                                                     uint idx [[thread_position_in_grid]]) {
++	if (idx >= drawCount) { return; }
++	const device auto& src = *reinterpret_cast<const device MTLDrawIndexedPrimitivesIndirectArguments*>(srcBuff + idx * srcStride);
++	dispatchBuff[idx].threadgroupsPerGrid[0] = meshThreadgroupCount(src.indexCount, primitiveType);
++	dispatchBuff[idx].threadgroupsPerGrid[1] = src.instanceCount;
++	dispatchBuff[idx].threadgroupsPerGrid[2] = 1;
++	drawInfoBuff[idx] = drawInfo;
++	drawInfoBuff[idx].indexed = true;
++	drawInfoBuff[idx].indexSize = int32_t(indexSize);
++	drawInfoBuff[idx].indexBuffer = indexBuffer + uint64_t(src.indexStart) * indexSize;
++	drawInfoBuff[idx].vertexCount = src.indexCount;
++	drawInfoBuff[idx].vertexOffset = uint32_t(src.baseVertex);
++	drawInfoBuff[idx].firstInstance = src.baseInstance;
++}
++
++
+ kernel void cmdDrawIndirectTessConvertBuffers(const device char* srcBuff [[buffer(0)]],
+                                               device char* destBuff [[buffer(1)]],
+                                               device char* paramsBuff [[buffer(2)]],
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+index 07df1e8..c538633 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+@@ -359,6 +359,7 @@ public:
+ 	id<MTLComputePipelineState> newCmdDrawIndirectByteCountMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+ 
+ 	/** Returns a new MTLComputePipelineState for converting the contents of an indirect buffer. */
++	id<MTLComputePipelineState> newCmdDrawIndirectMeshConvertBuffersMTLComputePipelineState(bool indexed, MVKVulkanAPIDeviceObject* owner);
+ 	id<MTLComputePipelineState> newCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed,
+ 																						MVKVulkanAPIDeviceObject* owner);
+ 
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
+index 7501d8a..d71462c 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
+@@ -559,6 +559,10 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndirectConvert
+ 									  : "cmdDrawIndirectConvertBuffers", owner);
+ }
+ 
++id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndirectMeshConvertBuffersMTLComputePipelineState(bool indexed, MVKVulkanAPIDeviceObject* owner) {
++	return newMTLComputePipelineState(indexed ? "cmdDrawIndexedIndirectMeshConvertBuffers" : "cmdDrawIndirectMeshConvertBuffers", owner);
++}
++
+ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndirectPopulateIndexesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+ 	return newMTLComputePipelineState("cmdDrawIndirectPopulateIndexes", owner);
+ }
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index 256b30a..935ccfc 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -327,6 +327,8 @@ public:
+ 	/** Returns the stride for the given vertex buffer binding (only valid for static strides) */
+ 	uint32_t getVertexStride(uint32_t binding) const { return _vertexStrides[binding]; }
+ 	uint32_t getVkVertexBindingStride(uint32_t binding) const { return _vkVertexBindingStrides[binding]; }
++	/** Returns 0 for a per-vertex binding, UINT32_MAX for a zero divisor, else the divisor. */
++	uint32_t getVkVertexBindingInstanceStep(uint32_t binding) const { return _vkVertexBindingInstanceSteps[binding]; }
+ 	const VkViewport* getViewports() const { return _viewports; }
+ 	const VkRect2D* getScissors() const { return _scissors; }
+ 	const MTLSamplePosition* getSampleLocations() const { return _sampleLocations; }
+@@ -417,6 +419,7 @@ protected:
+ 	MVKStaticBitSet<kMVKMaxBufferCount> _mtlVertexBuffers;
+ 	uint32_t _vertexStrides[kMVKMaxBufferCount] = {};
+ 	uint32_t _vkVertexBindingStrides[kMVKMaxBufferCount] = {};
++	uint32_t _vkVertexBindingInstanceSteps[kMVKMaxBufferCount] = {};
+ 	MVKPipelineStageResourceInfo _stageResources[kMVKShaderStageFragment + 1] = {};
+ 
+ 	id<MTLComputePipelineState> _mtlTessVertexStageState = nil;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index b0d9fc3..ebc14a5 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1363,6 +1363,18 @@ MTLMeshRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLMeshRenderPipelineDe
+             _mtlVertexBuffers.set(vbIdx);
+             _vkVertexBuffers.set(pVKVB->binding);
+             _vkVertexBindingStrides[pVKVB->binding] = pVKVB->stride;
++            _vkVertexBindingInstanceSteps[pVKVB->binding] = pVKVB->inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
++        }
++    }
++
++    for (const auto* next = (VkBaseInStructure*)pVI->pNext; next; next = next->pNext) {
++        if (next->sType != VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO) { continue; }
++        auto* pDivisors = (VkPipelineVertexInputDivisorStateCreateInfo*)next;
++        for (uint32_t i = 0; i < pDivisors->vertexBindingDivisorCount; i++) {
++            const auto& divisor = pDivisors->pVertexBindingDivisors[i];
++            if (divisor.binding < kMVKMaxBufferCount && _vkVertexBindingInstanceSteps[divisor.binding]) {
++                _vkVertexBindingInstanceSteps[divisor.binding] = divisor.divisor ? divisor.divisor : UINT32_MAX;
++            }
+         }
+     }
+ 

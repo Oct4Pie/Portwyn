@@ -1,0 +1,1010 @@
+#!/usr/bin/python3
+"""Settings for the Linux desktop. `--apply` rebuilds the session files
+from saved choices without opening a window."""
+
+from __future__ import annotations
+
+import sys
+
+import portwyn_settings_core as core
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--apply"]:
+    sys.exit(core.apply_main(sys.argv[2:]))
+
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+import hashlib  # noqa: E402
+import os  # noqa: E402
+from pathlib import Path  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+
+from portwyn_network import internet_connected  # noqa: E402
+from portwyn_shell import load_style, monitor_geometry, symbolic_icon  # noqa: E402
+
+APP_ID = "org.portwyn.Settings"
+COLOURS = (("Midnight", "#10141c"), ("Ocean", "#1d3557"), ("Forest", "#23413a"),
+           ("Plum", "#3d2a4a"), ("Graphite", "#4a4a4f"))
+THUMB = (112, 63)
+# portwyn-steam reads this; present = Steam's web views draw on the CPU.
+STEAM_SOFTWARE = Path.home() / ".config/portwyn/steam-software-ui"
+PAGES = (
+    ("network", "Network", "network-wired-symbolic"),
+    ("sound", "Sound", "audio-speakers-symbolic"),
+    ("displays", "Displays", "video-display-symbolic"),
+    ("appearance", "Appearance", "preferences-desktop-wallpaper-symbolic"),
+    ("keyboard", "Keyboard", "input-keyboard-symbolic"),
+    ("mouse", "Mouse", "input-mouse-symbolic"),
+    ("datetime", "Date & Time", "preferences-system-time-symbolic"),
+    ("storage", "Storage", "drive-harddisk-symbolic"),
+    ("about", "About", "help-about-symbolic"),
+)
+CLOCK_SWITCHES = (("use_24h", "24-hour time"), ("show_date", "Show date"),
+                  ("show_seconds", "Show seconds"))
+
+
+def command(*args: str, timeout: float = 3) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(args, text=True, capture_output=True, timeout=timeout,
+                              check=False, env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return subprocess.CompletedProcess(args, 1, "", str(error))
+
+
+def launch(*args: str) -> bool:
+    try:
+        subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+def gio_settings(schema_id: str, key: str):
+    source = Gio.SettingsSchemaSource.get_default()
+    schema = source.lookup(schema_id, True) if source else None
+    if schema is None or not schema.has_key(key):
+        return None
+    return Gio.Settings.new(schema_id)
+
+
+# Backends; each returns None when unavailable.
+
+def output_state() -> tuple[int, bool] | None:
+    fields = command("/usr/local/bin/portwyn-volume", "state").stdout.split()
+    if len(fields) == 2 and fields[0].isdigit() and fields[1] in ("0", "1"):
+        return min(100, int(fields[0])), fields[1] == "1"
+    return None
+
+
+def read_sound() -> dict:
+    listing = command("/usr/bin/pactl", "--format=json", "list", "sinks")
+    sinks = (core.parse_pactl_devices(listing.stdout, inputs=False)
+             if listing.returncode == 0 else [])
+    default = command("/usr/bin/pactl", "get-default-sink")
+    sink = (default.stdout.strip() or None) if default.returncode == 0 else None
+    return {"sinks": sinks, "sink": sink, "output": output_state()}
+
+
+def brightness_level() -> int | None:
+    value = command("/usr/local/bin/portwyn-display-dimmer", "--get").stdout.strip()
+    return int(value) if value.isdigit() and 20 <= int(value) <= 100 else None
+
+
+def read_network() -> dict:
+    try:
+        servers = core.parse_resolv_conf(Path("/etc/resolv.conf").read_text())
+    except OSError:
+        servers = []
+    return {"connected": internet_connected(), "address": core.interface_address(),
+            "dns": servers}
+
+
+def read_about() -> list[tuple[str, str]]:
+    rows = []
+    build = core.runtime_build()
+    if build:
+        rows.append(("Portwyn system", f"Build {build}"))
+    try:
+        release = core.parse_os_release(Path("/etc/os-release").read_text())
+        if release.get("PRETTY_NAME"):
+            rows.append(("Operating system", release["PRETTY_NAME"]))
+    except OSError:
+        pass
+    rows.append(("Kernel", os.uname().release))
+    cores = os.cpu_count()
+    if cores:
+        rows.append(("Processor", f"{cores} cores" if cores != 1 else "1 core"))
+    try:
+        memory = core.parse_meminfo_total(Path("/proc/meminfo").read_text())
+        if memory:
+            rows.append(("Memory", core.format_size(memory)))
+    except OSError:
+        pass
+    try:
+        rows.append(("Disk", core.format_size(core.disk_usage(str(Path.home()))[1])))
+    except OSError:
+        pass
+    return rows
+
+
+def cover_pixbuf(path: str, width: int, height: int):
+    """Scaled to fill width × height, centred; None if it can't be read."""
+    try:
+        _format, source_width, source_height = GdkPixbuf.Pixbuf.get_file_info(path)
+        if not source_width or not source_height:
+            return None
+        scale = max(width / source_width, height / source_height)
+        scaled = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+            path, max(1, round(source_width * scale)), max(1, round(source_height * scale)), False)
+        return scaled.new_subpixbuf((scaled.get_width() - width) // 2,
+                                    (scaled.get_height() - height) // 2, width, height)
+    except (GLib.Error, TypeError, ValueError):
+        return None
+
+
+def colour_pixbuf(colour: str, width: int, height: int):
+    pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, width, height)
+    pixbuf.fill(int(colour[1:], 16) << 8 | 0xFF)
+    return pixbuf
+
+
+# Widgets
+
+def separator_header(row: Gtk.ListBoxRow, before: Gtk.ListBoxRow | None) -> None:
+    if before is None:
+        row.set_header(None)
+    elif row.get_header() is None:
+        row.set_header(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+
+def styled(widget, *classes):
+    context = widget.get_style_context()
+    for name in classes:
+        context.add_class(name)
+    return widget
+
+
+class Row(Gtk.ListBoxRow):
+    """Title (and an optional line under it) on the left, control on the right."""
+
+    def __init__(self, title: str, control: Gtk.Widget | None = None,
+                 subtitle: str | None = None) -> None:
+        super().__init__(activatable=False, selectable=False)
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        self.add(box)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        box.pack_start(text, True, True, 0)
+        self.title = Gtk.Label(label=title, xalign=0)
+        text.pack_start(self.title, False, False, 0)
+        self.subtitle = styled(Gtk.Label(xalign=0, wrap=True), "caption")
+        self.subtitle.set_no_show_all(True)
+        text.pack_start(self.subtitle, False, False, 0)
+        self.default_subtitle = subtitle
+        self.set_subtitle(subtitle)
+        self.control = control
+        if control is not None:
+            control.set_valign(Gtk.Align.CENTER)
+            box.pack_end(control, False, False, 0)
+
+    def set_subtitle(self, text: str | None) -> None:
+        self.subtitle.set_text(text or "")
+        self.subtitle.set_visible(bool(text))
+
+    def set_available(self, available: bool, reason: str = "Not available right now") -> None:
+        self.set_sensitive(available)
+        self.set_subtitle(self.default_subtitle if available else reason)
+
+
+def value_label(text: str = "") -> Gtk.Label:
+    label = styled(Gtk.Label(label=text, xalign=1, selectable=True), "value")
+    label.set_ellipsize(Pango.EllipsizeMode.END)
+    label.set_max_width_chars(40)
+    label.set_can_focus(False)
+    return label
+
+
+def slider(low: float, high: float, step: float, start: str | None = None,
+           end: str | None = None, leading: Gtk.Widget | None = None,
+           width: int = 220) -> tuple[Gtk.Box, Gtk.Scale]:
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, low, high, step)
+    scale.set_draw_value(False)
+    scale.set_size_request(width, -1)
+    if leading is not None:
+        box.pack_start(leading, False, False, 0)
+    if start:
+        box.pack_start(styled(Gtk.Label(label=start), "caption"), False, False, 0)
+    box.pack_start(scale, True, True, 0)
+    if end:
+        box.pack_start(styled(Gtk.Label(label=end), "caption"), False, False, 0)
+    return box, scale
+
+
+class Page(Gtk.ScrolledWindow):
+    def __init__(self, title: str) -> None:
+        super().__init__()
+        self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        styled(self.body, "page")
+        self.add(self.body)
+        self.body.pack_start(styled(Gtk.Label(label=title, xalign=0), "page-title"),
+                             False, False, 0)
+
+    def group(self, title: str | None = None, caption: str | None = None) -> Gtk.ListBox:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        if title:
+            box.pack_start(styled(Gtk.Label(label=title, xalign=0), "group-title"),
+                           False, False, 0)
+        rows = styled(Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE), "card")
+        rows.set_header_func(separator_header)
+        box.pack_start(rows, False, False, 0)
+        if caption:
+            box.pack_start(styled(Gtk.Label(label=caption, xalign=0, wrap=True), "caption",
+                                  "group-caption"), False, False, 0)
+        self.body.pack_start(box, False, False, 0)
+        rows.container = box
+        return rows
+
+
+class LayoutPicker(Gtk.MenuButton):
+    """A button naming the layout; its popover lists every layout with a search."""
+
+    def __init__(self, layouts: list[tuple[str, str]], chosen, on_choose) -> None:
+        super().__init__()
+        self.names = dict(layouts)
+        self.on_choose = on_choose
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.label = Gtk.Label()
+        self.label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.label.set_max_width_chars(24)
+        box.pack_start(self.label, False, False, 0)
+        box.pack_start(symbolic_icon("pan-down-symbolic"), False, False, 0)
+        self.add(box)
+        self.show_layout(chosen)
+
+        popover = styled(Gtk.Popover(), "portwyn-settings-popover")
+        self.set_popover(popover)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, border_width=8)
+        popover.add(content)
+        self.search = Gtk.SearchEntry(placeholder_text="Search")
+        content.pack_start(self.search, False, False, 0)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_size_request(300, 280)
+        content.pack_start(scroll, True, True, 0)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        for code, name in layouts:
+            row = Gtk.ListBoxRow()
+            row.code, row.name = code, name.casefold()
+            row.add(Gtk.Label(label=name, xalign=0, margin=6))
+            self.list.add(row)
+        self.list.set_filter_func(self.matches)
+        self.list.connect("row-activated", self.chosen)
+        scroll.add(self.list)
+        self.search.connect("search-changed", lambda *_: self.list.invalidate_filter())
+        self.search.connect("activate", self.first_match)
+        popover.connect("show", self.opened)
+        content.show_all()
+
+    def show_layout(self, code: str) -> None:
+        self.label.set_text(self.names.get(code, code))
+
+    def matches(self, row: Gtk.ListBoxRow) -> bool:
+        words = self.search.get_text().casefold().split()
+        return all(word in row.name or word == row.code for word in words)
+
+    def opened(self, _popover) -> None:
+        self.search.set_text("")
+        self.search.grab_focus()
+
+    def first_match(self, _entry) -> None:
+        for row in self.list.get_children():
+            if self.matches(row):
+                self.chosen(self.list, row)
+                return
+
+    def chosen(self, _list, row) -> None:
+        self.get_popover().popdown()
+        self.show_layout(row.code)
+        self.on_choose(row.code)
+
+
+class SettingsWindow(Gtk.ApplicationWindow):
+    def __init__(self, application: Gtk.Application) -> None:
+        super().__init__(application=application, title="Settings")
+        styled(self, "portwyn-settings")
+        bounds = monitor_geometry()
+        self.set_default_size(min(820, bounds.width - 40), min(560, bounds.height - 60))
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_icon_name("preferences-system")
+        self.closed = False
+        self.timeouts: dict[str, int] = {}
+        self.pending: dict[str, object] = {}
+        self.worker = ThreadPoolExecutor(max_workers=1)
+        self.settings = core.load_settings()
+        self.clock_switches: dict[str, list[tuple[Gtk.Switch, int]]] = {}
+        self.sound_revision = 0
+        self.sound_dragging = False
+        self.connect("destroy", self.on_destroy)
+        self.connect("focus-in-event", lambda *_: self.refresh_page())
+        self.connect("notify::scale-factor", lambda *_: self.fill_wallpapers())
+
+        layout = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.add(layout)
+        sidebar_scroll = styled(Gtk.ScrolledWindow(), "sidebar")
+        sidebar_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sidebar_scroll.set_size_request(200, -1)
+        layout.pack_start(sidebar_scroll, False, False, 0)
+        self.sidebar = Gtk.ListBox(selection_mode=Gtk.SelectionMode.BROWSE)
+        sidebar_scroll.add(self.sidebar)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.NONE)
+        layout.pack_start(self.stack, True, True, 0)
+        self.refreshers = {}
+        for name, title, icon in PAGES:
+            row = Gtk.ListBoxRow()
+            row.page = name
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            box.pack_start(symbolic_icon(icon), False, False, 0)
+            box.pack_start(Gtk.Label(label=title, xalign=0), True, True, 0)
+            row.add(box)
+            row.get_accessible().set_name(title)
+            self.sidebar.add(row)
+            page = Page(title)
+            getattr(self, f"build_{name}")(page)
+            self.stack.add_named(page, name)
+        self.sidebar.connect("row-selected", self.page_selected)
+        accelerators = Gtk.AccelGroup()
+        for key in ("w", "q"):
+            accelerators.connect(Gdk.keyval_from_name(key), Gdk.ModifierType.CONTROL_MASK,
+                                 0, lambda *_: self.close() or True)
+        self.add_accel_group(accelerators)
+        self.set_focus_visible(False)
+
+    # Plumbing
+
+    def run(self, work, done=None, *args) -> None:
+        """Work off the UI thread, one job at a time, in order."""
+        def finished(future):
+            try:
+                result = future.result()
+            except Exception as error:  # a failing backend must not end Settings
+                print(f"portwyn-settings: {error}", file=sys.stderr)
+                result = None
+            if done is not None:
+                GLib.idle_add(deliver, result)
+
+        def deliver(result):
+            if not self.closed:
+                done(result, *args)
+            return False
+        try:
+            self.worker.submit(work).add_done_callback(finished)
+        except RuntimeError:
+            pass
+
+    def later(self, key: str, delay: int, callback) -> None:
+        if self.timeouts.get(key):
+            GLib.source_remove(self.timeouts[key])
+        self.pending[key] = callback
+
+        def fire():
+            self.timeouts[key] = 0
+            self.pending.pop(key, None)
+            callback()
+            return False
+        self.timeouts[key] = GLib.timeout_add(delay, fire)
+
+    def on_destroy(self, *_args) -> None:
+        self.closed = True
+        for source in self.timeouts.values():
+            if source:
+                GLib.source_remove(source)
+        self.timeouts.clear()
+        # A change made just before closing still saves and applies; the
+        # worker finishes queued jobs before the process exits.
+        for callback in self.pending.values():
+            callback()
+        self.pending.clear()
+        Gio.Settings.sync()
+        self.worker.shutdown(wait=False)
+
+    def select_page(self, name: str) -> None:
+        for row in self.sidebar.get_children():
+            if row.page == name:
+                self.sidebar.select_row(row)
+                return
+
+    def page_selected(self, _list, row) -> None:
+        if row is not None:
+            self.stack.set_visible_child_name(row.page)
+            self.refresh_page()
+
+    def refresh_page(self) -> None:
+        refresh = self.refreshers.get(self.stack.get_visible_child_name())
+        if refresh:
+            refresh()
+
+    def save(self, then=None) -> None:
+        settings = core.validate(self.settings)
+
+        def work():
+            core.save_settings(settings)
+            if then:
+                then(settings)
+        self.run(work)
+
+    def apply_labwc(self) -> None:
+        def then(settings):
+            core.write_labwc_dir(settings)
+            core.reconfigure_labwc()
+        self.later("labwc", 400, lambda: self.save(then))
+
+    # Network
+
+    def build_network(self, page: Page) -> None:
+        rows = page.group(caption="Your Mac provides the internet connection.")
+        self.network_icon = symbolic_icon("network-offline-symbolic")
+        self.network_value = value_label()
+        status = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        status.pack_start(self.network_icon, False, False, 0)
+        status.pack_start(self.network_value, False, False, 0)
+        rows.add(Row("Internet", status))
+        details = page.group("Details")
+        self.address_value = value_label()
+        self.dns_value = value_label()
+        details.add(Row("IP address", self.address_value))
+        details.add(Row("DNS servers", self.dns_value))
+        self.refreshers["network"] = lambda: self.run(read_network, self.show_network)
+
+    def show_network(self, state) -> None:
+        if not state:
+            return
+        connected = state["connected"]
+        self.network_icon.set_from_icon_name(
+            "network-wired-symbolic" if connected else "network-offline-symbolic",
+            Gtk.IconSize.MENU)
+        self.network_value.set_text("Connected" if connected else "Offline")
+        self.address_value.set_text(state["address"] or "None")
+        self.dns_value.set_text(", ".join(state["dns"]) or "None")
+
+    # Sound
+
+    def build_sound(self, page: Page) -> None:
+        output = page.group("Output", "Sound plays through your Mac.")
+        self.sink_combo = Gtk.ComboBoxText()
+        self.sink_row = Row("Device", self.sink_combo)
+        output.add(self.sink_row)
+        self.sink_handler = self.sink_combo.connect("changed", self.device_changed)
+        self.mute = styled(Gtk.ToggleButton(), "icon")
+        self.mute.set_relief(Gtk.ReliefStyle.NONE)
+        self.mute_icon = symbolic_icon("audio-volume-high-symbolic")
+        self.mute.add(self.mute_icon)
+        self.mute.set_tooltip_text("Mute")
+        self.mute.get_accessible().set_name("Mute")
+        volume_box, self.output_scale = slider(0, 100, 1, leading=self.mute)
+        self.output_scale.get_accessible().set_name("Output volume")
+        self.output_row = Row("Volume", volume_box)
+        output.add(self.output_row)
+        self.output_handler = self.output_scale.connect("value-changed", self.output_changed)
+        self.mute_handler = self.mute.connect("toggled", self.mute_changed)
+
+        self.output_scale.connect("button-press-event", lambda *_: self.drag_sound(True))
+        self.output_scale.connect("button-release-event", lambda *_: self.drag_sound(False))
+        self.refreshers["sound"] = self.refresh_sound
+
+    def drag_sound(self, dragging: bool) -> bool:
+        self.sound_dragging = dragging
+        return False
+
+    def refresh_sound(self) -> None:
+        if self.timeouts.get("sound-poll"):
+            return
+        revision = self.sound_revision
+        self.run(read_sound, self.show_sound, revision)
+
+        def poll():
+            self.timeouts["sound-poll"] = 0
+            if self.stack.get_visible_child_name() == "sound":
+                self.refresh_sound()
+            return False
+        self.timeouts["sound-poll"] = GLib.timeout_add_seconds(2, poll)
+
+    def fill_devices(self, combo, handler, row, found, default) -> None:
+        combo.handler_block(handler)
+        combo.remove_all()
+        for name, description in found:
+            combo.append(name, description)
+        if default:
+            combo.set_active_id(default)
+        combo.handler_unblock(handler)
+        if len(found) > 1:
+            row.show_all()
+        else:
+            row.hide()
+
+    def show_sound(self, state, revision) -> None:
+        if not state:
+            return
+        self.fill_devices(self.sink_combo, self.sink_handler, self.sink_row,
+                          state["sinks"], state["sink"])
+        if revision != self.sound_revision or self.sound_dragging \
+                or self.timeouts.get("output"):
+            return
+        output = state["output"]
+        self.output_row.set_available(output is not None, "No sound output")
+        if output:
+            level, muted = output
+            self.output_scale.handler_block(self.output_handler)
+            self.output_scale.set_value(level)
+            self.output_scale.handler_unblock(self.output_handler)
+            self.mute.handler_block(self.mute_handler)
+            self.mute.set_active(muted)
+            self.mute.handler_unblock(self.mute_handler)
+            self.update_mute_icon(level, muted)
+
+    def update_mute_icon(self, level: int, muted: bool) -> None:
+        sound = ("muted" if muted or level == 0 else "low" if level < 35
+                 else "medium" if level < 70 else "high")
+        self.mute_icon.set_from_icon_name(f"audio-volume-{sound}-symbolic", Gtk.IconSize.MENU)
+        label = "Unmute" if muted else "Mute"
+        self.mute.set_tooltip_text(label)
+        self.mute.get_accessible().set_name(label)
+
+    def device_changed(self, combo) -> None:
+        name = combo.get_active_id()
+        if not name:
+            return
+        self.sound_revision += 1
+        self.run(lambda: command("/usr/bin/pactl", "set-default-sink", name),
+                 lambda *_: self.run(read_sound, self.show_sound, self.sound_revision))
+
+    def output_changed(self, scale) -> None:
+        self.sound_revision += 1
+        level = int(scale.get_value())
+        self.mute.handler_block(self.mute_handler)
+        self.mute.set_active(False)
+        self.mute.handler_unblock(self.mute_handler)
+        self.update_mute_icon(level, False)
+        self.later("output", 120, lambda: self.run(
+            lambda: command("/usr/local/bin/portwyn-volume", "set", str(level))))
+
+    def mute_changed(self, button) -> None:
+        self.sound_revision += 1
+        muted = button.get_active()
+        self.update_mute_icon(int(self.output_scale.get_value()), muted)
+        self.run(lambda: command("/usr/local/bin/portwyn-volume", "mute", str(int(muted))))
+
+    # Displays
+
+    def build_displays(self, page: Page) -> None:
+        rows = page.group(caption="The desktop’s size and scale are set in "
+                                  "Portwyn Settings → Display on your Mac.")
+        box, self.brightness_scale = slider(
+            20, 100, 1, leading=symbolic_icon("display-brightness-symbolic"))
+        self.brightness_scale.get_accessible().set_name("Brightness")
+        self.brightness_row = Row("Brightness", box)
+        rows.add(self.brightness_row)
+        self.brightness_handler = self.brightness_scale.connect(
+            "value-changed", self.brightness_changed)
+        self.resolution_value = value_label()
+        rows.add(Row("Resolution", self.resolution_value))
+
+        text = page.group("Text")
+        self.text_settings = gio_settings("org.gnome.desktop.interface", "text-scaling-factor")
+        self.text_combo = Gtk.ComboBoxText()
+        for label, _factor in core.TEXT_SIZES:
+            self.text_combo.append_text(label)
+        text_row = Row("Text size", self.text_combo)
+        text.add(text_row)
+        if self.text_settings is None:
+            text_row.set_available(False)
+        else:
+            factor = self.text_settings.get_double("text-scaling-factor")
+            self.text_combo.set_active(min(
+                range(len(core.TEXT_SIZES)), key=lambda i: abs(core.TEXT_SIZES[i][1] - factor)))
+            self.text_combo.connect("changed", self.text_size_changed)
+
+        steam = page.group("Steam")
+        self.steam_gpu = Gtk.Switch(active=not STEAM_SOFTWARE.exists())
+        self.steam_gpu.connect("notify::active", self.steam_gpu_changed)
+        steam.add(Row("Draw Steam with the graphics card", self.steam_gpu,
+                      "Turn this off if Steam’s window stays black. "
+                      "It applies the next time Steam opens."))
+        self.refreshers["displays"] = self.refresh_displays
+
+    def steam_gpu_changed(self, switch, _param) -> None:
+        try:
+            if switch.get_active():
+                STEAM_SOFTWARE.unlink(missing_ok=True)
+            else:
+                STEAM_SOFTWARE.parent.mkdir(parents=True, exist_ok=True)
+                STEAM_SOFTWARE.touch()
+        except OSError:
+            switch.handler_block_by_func(self.steam_gpu_changed)
+            switch.set_active(not STEAM_SOFTWARE.exists())
+            switch.handler_unblock_by_func(self.steam_gpu_changed)
+
+    def refresh_displays(self) -> None:
+        if self.timeouts.get("brightness"):
+            return
+        # GDK has the logical size; the Mac sets custom modes that
+        # wlr-randr doesn't list.
+        bounds = monitor_geometry()
+        self.resolution_value.set_text(core.format_resolution(
+            bounds.width, bounds.height, self.get_scale_factor()))
+        self.run(brightness_level, self.show_displays)
+
+    def show_displays(self, level) -> None:
+        self.brightness_row.set_available(level is not None)
+        if level is not None and not self.timeouts.get("brightness"):
+            self.brightness_scale.handler_block(self.brightness_handler)
+            self.brightness_scale.set_value(level)
+            self.brightness_scale.handler_unblock(self.brightness_handler)
+
+    def brightness_changed(self, scale) -> None:
+        level = int(scale.get_value())
+        self.later("brightness", 120, lambda: self.run(
+            lambda: command("/usr/local/bin/portwyn-display-dimmer", "--set", str(level))))
+
+    def text_size_changed(self, combo) -> None:
+        index = combo.get_active()
+        if 0 <= index < len(core.TEXT_SIZES):
+            self.text_settings.set_double("text-scaling-factor", core.TEXT_SIZES[index][1])
+
+    # Appearance
+
+    def build_appearance(self, page: Page) -> None:
+        rows = page.group("Wallpaper")
+        row = Gtk.ListBoxRow(activatable=False, selectable=False)
+        rows.add(row)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        row.add(content)
+        self.wallpapers = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
+                                      column_spacing=6, row_spacing=6, halign=Gtk.Align.START,
+                                      max_children_per_line=8, min_children_per_line=2)
+        content.pack_start(self.wallpapers, False, False, 0)
+        choose = Gtk.Button(label="Choose Picture…", halign=Gtk.Align.START)
+        choose.connect("clicked", self.choose_picture)
+        content.pack_start(choose, False, False, 0)
+        self.wallpaper_tiles: dict[str, Gtk.Button] = {}
+        self.fill_wallpapers()
+        self.clock_group(page, "Clock")
+        self.refreshers["appearance"] = lambda: self.run(core.current_wallpaper,
+                                                         self.mark_wallpaper)
+
+    def wallpaper_choices(self) -> list[tuple[str, str, str]]:
+        """(path or colour, accessible name, mode)."""
+        choices = []
+        arcade = core.arcade_wallpaper()
+        for directory, mode in ((core.BACKGROUNDS, "stretch"), (core.wallpaper_dir(), "zoom")):
+            try:
+                pictures = sorted(path for path in directory.iterdir()
+                                  if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+                                  and not path.name.startswith("colour-"))
+            except OSError:
+                continue
+            for path in pictures:
+                if path in (core.ARCADE_WIDE, core.ARCADE_TALL):
+                    if path == arcade:
+                        choices.append((str(path), "Arcade", mode))
+                    continue
+                name = ("Your picture" if mode == "zoom"
+                        else path.stem.replace("-", " ").title())
+                choices.append((str(path), name, mode))
+        choices.extend((colour, name, "colour") for name, colour in COLOURS)
+        return choices
+
+    def fill_wallpapers(self) -> None:
+        for child in self.wallpapers.get_children():
+            child.destroy()
+        self.wallpaper_tiles.clear()
+        scale = self.get_scale_factor()
+        width, height = THUMB
+        for value, name, mode in self.wallpaper_choices():
+            button = styled(Gtk.Button(), "wallpaper")
+            button.set_relief(Gtk.ReliefStyle.NONE)
+            button.set_tooltip_text(name)
+            button.get_accessible().set_name(name)
+            image = Gtk.Image()
+            image.set_size_request(width, height)
+            button.add(image)
+            button.connect("clicked", self.wallpaper_clicked, value, mode)
+            self.wallpapers.add(button)
+            self.wallpaper_tiles[value] = button
+            if mode == "colour":
+                self.show_thumbnail(colour_pixbuf(value, width * scale, height * scale),
+                                    image, scale)
+            else:
+                self.run(lambda value=value: cover_pixbuf(value, width * scale, height * scale),
+                         self.show_thumbnail, image, scale)
+        self.wallpapers.show_all()
+        self.run(core.current_wallpaper, self.mark_wallpaper)
+
+    def show_thumbnail(self, pixbuf, image: Gtk.Image, scale: int) -> None:
+        if pixbuf is not None:
+            image.set_from_surface(Gdk.cairo_surface_create_from_pixbuf(pixbuf, scale, None))
+
+    def mark_wallpaper(self, current) -> None:
+        if current in (str(core.ARCADE_WIDE), str(core.ARCADE_TALL)):
+            current = str(core.arcade_wallpaper())
+        if current and Path(current).name.startswith("colour-"):
+            current = "#" + Path(current).stem.split("-", 1)[1]
+        for value, button in self.wallpaper_tiles.items():
+            context = button.get_style_context()
+            (context.add_class if value == current else context.remove_class)("selected")
+
+    def wallpaper_clicked(self, _button, value: str, mode: str) -> None:
+        self.mark_wallpaper(value)
+
+        def work():
+            path, applied_mode = value, mode
+            if mode == "colour":
+                # The desktop's colour mode has no command; a plain image does.
+                folder = core.wallpaper_dir()
+                folder.mkdir(parents=True, exist_ok=True)
+                path = str(folder / f"colour-{value[1:].lower()}.png")
+                if not Path(path).exists():
+                    colour_pixbuf(value, 16, 16).savev(path, "png", [], [])
+                applied_mode = "stretch"
+            return core.set_wallpaper(path, applied_mode)
+        self.run(work, lambda ok: ok or self.run(core.current_wallpaper, self.mark_wallpaper))
+
+    def choose_picture(self, _button) -> None:
+        dialog = Gtk.FileChooserDialog(title="Choose Picture", transient_for=self,
+                                       action=Gtk.FileChooserAction.OPEN)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.ACCEPT)
+        dialog.set_default_response(Gtk.ResponseType.ACCEPT)
+        pictures = Gtk.FileFilter()
+        pictures.set_name("Pictures")
+        for mime in ("image/png", "image/jpeg", "image/webp", "image/bmp", "image/gif"):
+            pictures.add_mime_type(mime)
+        dialog.add_filter(pictures)
+        dialog.set_current_folder(str(Path.home()))
+        response = dialog.run()
+        chosen = dialog.get_filename()
+        dialog.destroy()
+        if response != Gtk.ResponseType.ACCEPT or not chosen:
+            return
+
+        def work():
+            # A copy keeps the wallpaper when the original moves or a Mac
+            # folder isn't shared any more.
+            source = Path(chosen)
+            if cover_pixbuf(str(source), 8, 8) is None:
+                return None
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+            folder = core.wallpaper_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / f"picture-{digest}{source.suffix.lower() or '.png'}"
+            if not target.exists():
+                shutil.copyfile(source, target)
+            core.set_wallpaper(str(target), "zoom")
+            return str(target)
+
+        def done(target):
+            if target:
+                self.fill_wallpapers()
+        self.run(work, done)
+
+    # Clock
+
+    def clock_group(self, page: Page, title: str) -> None:
+        rows = page.group(title)
+        for key, label in CLOCK_SWITCHES:
+            switch = Gtk.Switch(active=self.settings["clock"][key])
+            handler = switch.connect("notify::active", self.clock_changed, key)
+            self.clock_switches.setdefault(key, []).append((switch, handler))
+            rows.add(Row(label, switch))
+
+    def clock_changed(self, switch, _param, key: str) -> None:
+        active = switch.get_active()
+        self.settings["clock"][key] = active
+        for other, handler in self.clock_switches[key]:
+            if other is not switch:
+                other.handler_block(handler)
+                other.set_active(active)
+                other.handler_unblock(handler)
+
+        def then(settings):
+            core.reload_waybar(core.write_waybar_top(settings))
+        self.later("clock", 200, lambda: self.save(then))
+
+    # Keyboard
+
+    def build_keyboard(self, page: Page) -> None:
+        rows = page.group(caption="Use the same layout as your Mac keyboard.")
+        picker = LayoutPicker(core.keyboard_layouts(), self.settings["keyboard"]["layout"],
+                              self.layout_chosen)
+        rows.add(Row("Layout", picker))
+        repeat = page.group("Key Repeat")
+        keyboard = self.settings["keyboard"]
+        self.repeat_switch = Gtk.Switch(active=keyboard["repeat"])
+        self.repeat_switch.connect("notify::active", self.repeat_changed)
+        repeat.add(Row("Repeat keys", self.repeat_switch, "Hold a key to type it again."))
+        low, high, _ = core.RANGES[("keyboard", "repeat_delay")]
+        box, self.delay_scale = slider(low, high, 10, "Short", "Long")
+        self.delay_scale.set_value(keyboard["repeat_delay"])
+        self.delay_scale.get_accessible().set_name("Delay")
+        self.delay_scale.connect("value-changed", self.repeat_value, "repeat_delay")
+        self.delay_row = Row("Delay", box)
+        repeat.add(self.delay_row)
+        low, high, _ = core.RANGES[("keyboard", "repeat_rate")]
+        box, self.rate_scale = slider(low, high, 1, "Slow", "Fast")
+        self.rate_scale.set_value(keyboard["repeat_rate"])
+        self.rate_scale.get_accessible().set_name("Speed")
+        self.rate_scale.connect("value-changed", self.repeat_value, "repeat_rate")
+        self.rate_row = Row("Speed", box)
+        repeat.add(self.rate_row)
+        self.delay_row.set_sensitive(keyboard["repeat"])
+        self.rate_row.set_sensitive(keyboard["repeat"])
+
+    def layout_chosen(self, code: str) -> None:
+        self.settings["keyboard"]["layout"] = code
+        self.apply_labwc()
+
+    def repeat_changed(self, switch, _param) -> None:
+        active = switch.get_active()
+        self.settings["keyboard"]["repeat"] = active
+        self.delay_row.set_sensitive(active)
+        self.rate_row.set_sensitive(active)
+        self.apply_labwc()
+
+    def repeat_value(self, scale, key: str) -> None:
+        self.settings["keyboard"][key] = int(scale.get_value())
+        self.apply_labwc()
+
+    # Mouse
+
+    def build_mouse(self, page: Page) -> None:
+        rows = page.group(caption="Pointer speed and scroll direction follow your Mac.")
+        mouse = self.settings["mouse"]
+        low, high, _ = core.RANGES[("mouse", "scroll_factor")]
+        box, scroll = slider(low, high, 0.05, "Slow", "Fast")
+        scroll.set_value(mouse["scroll_factor"])
+        scroll.get_accessible().set_name("Scroll speed")
+        scroll.connect("value-changed", self.scroll_changed)
+        rows.add(Row("Scroll speed", box))
+
+        self.mouse_settings = gio_settings("org.gnome.desktop.peripherals.mouse", "double-click")
+        low, high, _ = core.RANGES[("mouse", "double_click")]
+        box, click = slider(low, high, 10, "Slow", "Fast")
+        # Fast is a shorter time, on the right; the slider shows low + high - time.
+        self.click_span = low + high
+        click.get_accessible().set_name("Double-click speed")
+        double_click = Row("Double-click speed", box)
+        rows.add(double_click)
+        if self.mouse_settings is None:
+            double_click.set_available(False)
+        else:
+            click.set_value(self.click_span - self.mouse_settings.get_int("double-click"))
+            click.connect("value-changed", self.double_click_changed)
+
+    def scroll_changed(self, scale) -> None:
+        self.settings["mouse"]["scroll_factor"] = round(scale.get_value(), 2)
+        self.apply_labwc()
+
+    def double_click_changed(self, scale) -> None:
+        value = int(self.click_span - scale.get_value())
+        self.settings["mouse"]["double_click"] = value
+        self.later("double-click", 200,
+                   lambda: self.mouse_settings.set_int("double-click", value))
+        self.apply_labwc()
+
+    # Date & Time
+
+    def build_datetime(self, page: Page) -> None:
+        rows = page.group()
+        zone = core.time_zone()
+        zone_row = Row("Time zone", value_label(zone or "Unknown"), "Follows your Mac")
+        rows.add(zone_row)
+        self.clock_group(page, "Clock")
+
+    # Storage
+
+    def build_storage(self, page: Page) -> None:
+        rows = page.group(caption="Steam, games and your files use this space. To make it bigger, "
+                                  "use Portwyn Settings → General → Disk size on your Mac.")
+        row = Gtk.ListBoxRow(activatable=False, selectable=False)
+        rows.add(row)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        row.add(box)
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        box.pack_start(top, False, False, 0)
+        top.pack_start(Gtk.Label(label="Portwyn’s disk", xalign=0), True, True, 0)
+        self.usage_value = value_label()
+        top.pack_start(self.usage_value, False, False, 0)
+        self.usage_bar = Gtk.LevelBar(min_value=0, max_value=1)
+        self.usage_bar.set_mode(Gtk.LevelBarMode.CONTINUOUS)
+        for name in ("low", "high", "full"):
+            self.usage_bar.remove_offset_value(name)
+        self.usage_bar.add_offset_value("usage-normal", 0.9)
+        self.usage_bar.add_offset_value("usage-full", 1.0)
+        box.pack_start(self.usage_bar, False, False, 0)
+        files = Gtk.Button(label="Open Files", halign=Gtk.Align.START)
+        files.connect("clicked", lambda *_: launch("thunar", str(Path.home())))
+        rows.container.pack_start(files, False, False, 0)
+        self.refreshers["storage"] = lambda: self.run(
+            lambda: core.disk_usage(str(Path.home())), self.show_storage)
+
+    def show_storage(self, usage) -> None:
+        if not usage or not usage[1]:
+            self.usage_value.set_text("Unknown")
+            self.usage_bar.set_value(0)
+            return
+        used, total = usage
+        self.usage_value.set_text(core.format_usage(used, total))
+        self.usage_bar.set_value(min(1.0, used / total))
+
+    # About
+
+    def build_about(self, page: Page) -> None:
+        self.about_rows = page.group()
+        self.about_text = ""
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        copy = Gtk.Button(label="Copy Details")
+        copy.connect("clicked", self.copy_details)
+        actions.pack_start(copy, False, False, 0)
+        if os.access("/usr/local/bin/portwyn-shutdown", os.X_OK):
+            power = styled(Gtk.Button(label="Shut Down…"), "destructive-action")
+            power.connect("clicked", lambda *_: launch(
+                "/usr/local/bin/portwyn-quick-settings", "--shut-down"))
+            actions.pack_end(power, False, False, 0)
+        page.body.pack_start(actions, False, False, 0)
+        self.refreshers["about"] = lambda: (not self.about_text
+                                            and self.run(read_about, self.show_about))
+
+    def show_about(self, rows) -> None:
+        if not rows or self.about_text:
+            return
+        for title, value in rows:
+            self.about_rows.add(Row(title, value_label(value)))
+        self.about_rows.show_all()
+        self.about_text = "\n".join(f"{title}: {value}" for title, value in rows) + "\n"
+
+    def copy_details(self, _button) -> None:
+        if self.about_text:
+            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            clipboard.set_text(self.about_text, -1)
+            clipboard.store()
+
+
+def command_line(application: Gtk.Application, invocation) -> int:
+    arguments = invocation.get_arguments()[1:]
+    windows = application.get_windows()
+    window = windows[0] if windows else SettingsWindow(application)
+    if not windows:
+        window.show_all()
+        window.select_page(PAGES[0][0])
+    pages = {name for name, _title, _icon in PAGES}
+    if arguments and arguments[0] in pages:
+        window.select_page(arguments[0])
+    window.present()
+    return 0
+
+
+def main() -> int:
+    if sys.argv[1:] and sys.argv[1] not in {name for name, _t, _i in PAGES}:
+        raise SystemExit("usage: portwyn-settings [--apply | PAGE]")
+    GLib.set_prgname(APP_ID)
+    Gdk.set_program_class(APP_ID)
+    application = Gtk.Application(application_id=APP_ID,
+                                  flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+    application.connect("startup", lambda *_: load_style())
+    application.connect("command-line", command_line)
+    return application.run(sys.argv)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as error:
+        print(f"Portwyn settings failed: {error}", file=sys.stderr)
+        raise SystemExit(1) from error

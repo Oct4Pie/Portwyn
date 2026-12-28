@@ -1,0 +1,23 @@
+Subject: kk: free only the pool object when its buffer allocation fails
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 after Portwyn 0252.
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46368
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/blob/11bcc14cfe63/src/kosmickrisp/vulkan/kk_descriptor_set.c
+
+The heap guard can reject the buffer before util_vma_heap_init. The
+normal destructor walks an uninitialized hole list in that case. At
+this point the pool owns no buffer and no sets. Free its allocation
+with the caller's allocator and propagate the original Vulkan error.
+
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -637,6 +637,7 @@ kk_CreateDescriptorPool(VkDevice _device,
+    if (mem_size) {
+       result = kk_alloc_bo(dev, &dev->vk.base, mem_size, 0u, &pool->bo);
+       if (result != VK_SUCCESS) {
+-         kk_destroy_descriptor_pool(dev, pAllocator, pool);
++         /* The VMA heap is initialized only after the BO succeeds. */
++         vk_object_free(&dev->vk, pAllocator, pool);
+          return result;
+       }

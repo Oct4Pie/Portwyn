@@ -1,0 +1,1434 @@
+Wine fixes made after our pin.
+Base: ValveSoftware/wine 4c5e47d409a8 after 0038 and proton/0022.
+V marks a Valve commit, the rest are WineHQ. Tests are
+left out. Adapted by hand: fede0b891, db8ab1435, ed66b79e8.
+
+ntdll: fede0b891, 42f7a5125, 5981c2708, V b226770b1, 74272424d, e0e8166da,
+  fc5dd34cc, 80e1217aa, e96bcf9ee
+server: 3d15b75cf, 63f809136, 77bf09aaa, 7b1d54f67, 864ca426a, 7a89cb87c
+win32u, winex11: 27aad48fa, 8bbb829c7, 7f5ecb956, e93c13bec, ed66b79e8
+dinput: V 9436929c8
+secur32, crypt32: 35b1e7eb9, 668b692bd, 563aa5f6f, a358d7ecf
+winhttp, wininet, ws2_32: df71145f2, db8ab1435, 91e1b5f57, cb3de0f05,
+  af25fb409, 793e2e71f
+dwrite, d2d1: 691c9e314, 48e3b9969, 433451257, 9b1eb4638, eb76babec,
+  0246a13dc
+mfreadwrite, evr: V e505183c5, V 3ec4f4c5e, V 7d3945b9f, V 2f5a7df8a,
+  7edd71a8d, 2f73d9efc, 4d2286053, 5fc7c7958, 5d711b3bd
+https://gitlab.winehq.org/wine/wine/-/commits/master
+https://github.com/ValveSoftware/wine/commits/experimental_11.0
+
+diff --git a/dlls/crypt32/chain.c b/dlls/crypt32/chain.c
+index 1b38e78..24c7b98 100644
+--- a/dlls/crypt32/chain.c
++++ b/dlls/crypt32/chain.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include <stdarg.h>
++#include <string.h>
+ #include <wchar.h>
+ 
+ #include "windef.h"
+@@ -29,6 +30,10 @@
+ #include "wininet.h"
+ #include "wine/debug.h"
+ #include "crypt32_private.h"
++#include "inaddr.h"
++#include "in6addr.h"
++#include "ip2string.h"
++#include "ntstatus.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(crypt);
+ WINE_DECLARE_DEBUG_CHANNEL(chain);
+@@ -3164,6 +3169,10 @@ static BOOL match_dns_to_subject_alt_name(const CERT_EXTENSION *ext,
+     BOOL matches = FALSE;
+     CERT_ALT_NAME_INFO *subjectName;
+     DWORD size;
++    IN_ADDR server_ip_v4;
++    IN6_ADDR server_ip_v6;
++    const WCHAR *terminator;
++    BOOL have_v4 = FALSE, have_v6 = FALSE, parsed_ip = FALSE;
+ 
+     TRACE_(chain)("%s\n", debugstr_w(server_name));
+     /* This could be spoofed by the embedded NULL vulnerability, since the
+@@ -3220,6 +3229,28 @@ static BOOL match_dns_to_subject_alt_name(const CERT_EXTENSION *ext,
+                  subjectName->rgAltEntry[i].pwszDNSName))
+                     matches = TRUE;
+             }
++            if (subjectName->rgAltEntry[i].dwAltNameChoice ==
++             CERT_ALT_NAME_IP_ADDRESS)
++            {
++                if (!parsed_ip)
++                {
++                    parsed_ip = TRUE;
++                    have_v4 = RtlIpv4StringToAddressW(server_name, TRUE,
++                     &terminator, &server_ip_v4) == STATUS_SUCCESS &&
++                     *terminator == 0;
++                    have_v6 = !have_v4 && RtlIpv6StringToAddressW(server_name,
++                     &terminator, &server_ip_v6) == STATUS_SUCCESS &&
++                     *terminator == 0;
++                }
++                if (subjectName->rgAltEntry[i].IPAddress.cbData == 4 &&
++                 have_v4 && !memcmp(&server_ip_v4.S_un.S_addr,
++                 subjectName->rgAltEntry[i].IPAddress.pbData, 4))
++                    matches = TRUE;
++                else if (subjectName->rgAltEntry[i].IPAddress.cbData == 16 &&
++                 have_v6 && !memcmp(server_ip_v6.u.Byte,
++                 subjectName->rgAltEntry[i].IPAddress.pbData, 16))
++                    matches = TRUE;
++            }
+         }
+         LocalFree(subjectName);
+     }
+diff --git a/dlls/crypt32/crypt32_private.h b/dlls/crypt32/crypt32_private.h
+index 6a00b20..3a8cd40 100644
+--- a/dlls/crypt32/crypt32_private.h
++++ b/dlls/crypt32/crypt32_private.h
+@@ -31,6 +31,16 @@ BOOL cng_prepare_signature(const char *alg_oid, BYTE *encoded_sig, DWORD encoded
+  * NULL on failure. */
+ WCHAR *CRYPT32_AllocateUniqueContainerName(void);
+ 
++/* Encodes attributes as a SET OF while preserving the order in which they
++ * appear in attributes->rgAttr, rather than sorting them into DER order.
++ * Needed when hashing PKCS#7 authenticated attributes in order to verify a
++ * signature: the signature covers the attributes exactly as the signer
++ * encoded them, and that encoding is not required to be canonical.
++ * On success *pbEncoded is LocalAlloc'd and the caller frees it.
++ */
++BOOL CRYPT_AsnEncodePKCSAttributesUnsorted(const CRYPT_ATTRIBUTES *attributes,
++ BYTE **pbEncoded, DWORD *pcbEncoded);
++
+ /* a few asn.1 tags we need */
+ #define ASN_BOOL            (ASN_UNIVERSAL | ASN_PRIMITIVE | 0x01)
+ #define ASN_BITSTRING       (ASN_UNIVERSAL | ASN_PRIMITIVE | 0x03)
+diff --git a/dlls/crypt32/encode.c b/dlls/crypt32/encode.c
+index ecec1bf..037c478 100644
+--- a/dlls/crypt32/encode.c
++++ b/dlls/crypt32/encode.c
+@@ -1234,6 +1234,7 @@ struct DERSetDescriptor
+     size_t                  itemSize;
+     size_t                  itemOffset;
+     CryptEncodeObjectExFunc encode;
++    BOOL                    noSort;
+ };
+ 
+ static BOOL WINAPI CRYPT_DEREncodeItemsAsSet(DWORD dwCertEncodingType,
+@@ -1291,8 +1292,9 @@ static BOOL WINAPI CRYPT_DEREncodeItemsAsSet(DWORD dwCertEncodingType,
+         {
+             if (dwFlags & CRYPT_ENCODE_ALLOC_FLAG)
+                 pbEncoded = *(BYTE **)pbEncoded;
+-            qsort(setOf.rgBlob, setOf.cBlob, sizeof(CRYPT_DER_BLOB),
+-             BLOBComp);
++            if (!desc->noSort)
++                qsort(setOf.rgBlob, setOf.cBlob, sizeof(CRYPT_DER_BLOB),
++                 BLOBComp);
+             *pbEncoded++ = ASN_CONSTRUCTOR | ASN_SETOF;
+             CRYPT_EncodeLen(bytesNeeded - lenBytes - 1, pbEncoded, &lenBytes);
+             pbEncoded += lenBytes;
+@@ -1903,7 +1905,7 @@ static BOOL WINAPI CRYPT_AsnEncodePKCSAttributes(DWORD dwCertEncodingType,
+     {
+         const CRYPT_ATTRIBUTES *attributes = pvStructInfo;
+         struct DERSetDescriptor desc = { attributes->cAttr, attributes->rgAttr,
+-         sizeof(CRYPT_ATTRIBUTE), 0, CRYPT_AsnEncodePKCSAttribute };
++         sizeof(CRYPT_ATTRIBUTE), 0, CRYPT_AsnEncodePKCSAttribute, FALSE };
+ 
+         ret = CRYPT_DEREncodeItemsAsSet(X509_ASN_ENCODING, lpszStructType,
+          &desc, dwFlags, pEncodePara, pbEncoded, pcbEncoded);
+@@ -1916,6 +1918,16 @@ static BOOL WINAPI CRYPT_AsnEncodePKCSAttributes(DWORD dwCertEncodingType,
+     return ret;
+ }
+ 
++BOOL CRYPT_AsnEncodePKCSAttributesUnsorted(const CRYPT_ATTRIBUTES *attributes,
++ BYTE **pbEncoded, DWORD *pcbEncoded)
++{
++    struct DERSetDescriptor desc = { attributes->cAttr, attributes->rgAttr,
++     sizeof(CRYPT_ATTRIBUTE), 0, CRYPT_AsnEncodePKCSAttribute, TRUE };
++
++    return CRYPT_DEREncodeItemsAsSet(X509_ASN_ENCODING, NULL, &desc,
++     CRYPT_ENCODE_ALLOC_FLAG, NULL, (BYTE *)pbEncoded, pcbEncoded);
++}
++
+ /* Like CRYPT_AsnEncodePKCSContentInfo, but allows the OID to be NULL */
+ static BOOL WINAPI CRYPT_AsnEncodePKCSContentInfoInternal(
+  DWORD dwCertEncodingType, LPCSTR lpszStructType, const void *pvStructInfo,
+diff --git a/dlls/crypt32/msg.c b/dlls/crypt32/msg.c
+index fafa404..61f6c4d 100644
+--- a/dlls/crypt32/msg.c
++++ b/dlls/crypt32/msg.c
+@@ -1136,9 +1136,22 @@ static BOOL CSignedMsgData_UpdateAuthenticatedAttributes(
+                 LPBYTE encodedAttrs;
+                 DWORD size;
+ 
+-                ret = CryptEncodeObjectEx(X509_ASN_ENCODING, PKCS_ATTRIBUTES,
+-                 &msg_data->info->rgSignerInfo[i].AuthAttrs,
+-                 CRYPT_ENCODE_ALLOC_FLAG, NULL, &encodedAttrs, &size);
++                /* The signature covers the authenticated attributes exactly
++                 * as the signer encoded them, and that encoding is not
++                 * required to be in canonical DER SET OF order.  Sorting
++                 * them here would change the digest and reject a valid
++                 * signature, so preserve the decoded order when verifying.
++                 * When signing, sort as DER requires.
++                 */
++                if (flag == Verify)
++                    ret = CRYPT_AsnEncodePKCSAttributesUnsorted(
++                     &msg_data->info->rgSignerInfo[i].AuthAttrs,
++                     &encodedAttrs, &size);
++                else
++                    ret = CryptEncodeObjectEx(X509_ASN_ENCODING,
++                     PKCS_ATTRIBUTES,
++                     &msg_data->info->rgSignerInfo[i].AuthAttrs,
++                     CRYPT_ENCODE_ALLOC_FLAG, NULL, &encodedAttrs, &size);
+                 if (ret)
+                 {
+                     ret = CryptHashData(
+diff --git a/dlls/d2d1/command_list.c b/dlls/d2d1/command_list.c
+index 0ca1bb9..88f9d99 100644
+--- a/dlls/d2d1/command_list.c
++++ b/dlls/d2d1/command_list.c
+@@ -870,7 +870,6 @@ void d2d_command_list_fill_geometry(struct d2d_command_list *command_list,
+             orig_opacity_brush, &opacity_brush)))
+     {
+         command_list->state = D2D_COMMAND_LIST_STATE_ERROR;
+-        ID2D1Brush_Release(brush);
+         return;
+     }
+ 
+diff --git a/dlls/d2d1/factory.c b/dlls/d2d1/factory.c
+index 80c1476..83f461b 100644
+--- a/dlls/d2d1/factory.c
++++ b/dlls/d2d1/factory.c
+@@ -844,6 +844,7 @@ static HRESULT parse_effect_inputs(IXmlReader *reader, struct d2d_effect_registr
+ 
+     min_inputs = d2d_effect_properties_get_property_by_name(effect->properties, L"MinInputs");
+     max_inputs = d2d_effect_properties_get_property_by_name(effect->properties, L"MaxInputs");
++    inputs = d2d_effect_properties_get_property_by_name(effect->properties, L"Inputs");
+ 
+     if (!IXmlReader_IsEmptyElement(reader))
+     {
+diff --git a/dlls/dinput/dinput_main.c b/dlls/dinput/dinput_main.c
+index 593d9a8..74aefb7 100644
+--- a/dlls/dinput/dinput_main.c
++++ b/dlls/dinput/dinput_main.c
+@@ -457,7 +457,7 @@ void dinput_hooks_acquire_device( IDirectInputDevice8W *iface )
+     list_add_tail( &acquired_device_list, &impl->entry );
+     LeaveCriticalSection( &dinput_hook_crit );
+ 
+-    SendMessageW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0 );
++    SendMessageTimeoutW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0, SMTO_BLOCK, INFINITE, NULL );
+ }
+ 
+ void dinput_hooks_unacquire_device( IDirectInputDevice8W *iface )
+@@ -468,7 +468,7 @@ void dinput_hooks_unacquire_device( IDirectInputDevice8W *iface )
+     list_remove( &impl->entry );
+     LeaveCriticalSection( &dinput_hook_crit );
+ 
+-    SendMessageW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0 );
++    SendMessageTimeoutW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0, SMTO_BLOCK, INFINITE, NULL );
+ }
+ 
+ void input_thread_add_user(void)
+@@ -490,7 +490,7 @@ void input_thread_remove_user(void)
+ 
+         if (!(stop_event = CreateEventW( NULL, FALSE, FALSE, NULL )))
+             ERR( "Failed to create stop event, error %lu\n", GetLastError() );
+-        SendMessageW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_THREAD_STOP, 0 );
++        SendMessageTimeoutW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_THREAD_STOP, 0, SMTO_BLOCK, INFINITE, NULL );
+         WaitForSingleObject( stop_event, INFINITE );
+         CloseHandle( stop_event );
+         CloseHandle( dinput_thread );
+diff --git a/dlls/dwrite/gdiinterop.c b/dlls/dwrite/gdiinterop.c
+index 7f4b7f7..86b8862 100644
+--- a/dlls/dwrite/gdiinterop.c
++++ b/dlls/dwrite/gdiinterop.c
+@@ -993,7 +993,7 @@ static HRESULT WINAPI memresourcestream_ReadFileFragment(IDWriteFontFileStream *
+     if (!GetFontFileInfo(stream->key, 0, &fileinfo, sizeof(fileinfo), NULL))
+         return E_INVALIDARG;
+ 
+-    if ((offset >= fileinfo.size.QuadPart - 1) || (fragment_size > fileinfo.size.QuadPart - offset))
++    if ((offset >= fileinfo.size.QuadPart) || (fragment_size > fileinfo.size.QuadPart - offset))
+         return E_INVALIDARG;
+ 
+     if (!(fragment = malloc(fragment_size)))
+diff --git a/dlls/dwrite/layout.c b/dlls/dwrite/layout.c
+index aefb492..ef8f11c 100644
+--- a/dlls/dwrite/layout.c
++++ b/dlls/dwrite/layout.c
+@@ -1165,6 +1165,8 @@ static HRESULT layout_compute_runs(struct dwrite_textlayout *layout)
+         {
+             free(layout->clustermetrics);
+             free(layout->clusters);
++            layout->clustermetrics = NULL;
++            layout->clusters = NULL;
+             return E_OUTOFMEMORY;
+         }
+     }
+diff --git a/dlls/dwrite/opentype.c b/dlls/dwrite/opentype.c
+index d561950..f76035f 100644
+--- a/dlls/dwrite/opentype.c
++++ b/dlls/dwrite/opentype.c
+@@ -5445,8 +5445,10 @@ static BOOL opentype_layout_context_apply_lookup(struct scriptshaping_context *c
+ 
+     for (i = 0; i < lookup_count; ++i)
+     {
+-        unsigned int idx = GET_BE_WORD(lookup_records[i]);
+-        unsigned int orig_len, lookup_index, next;
++        unsigned int idx, orig_len, lookup_index, next;
++
++        idx = GET_BE_WORD(lookup_records[2*i]);
++        lookup_index = GET_BE_WORD(lookup_records[2*i+1]);
+ 
+         if (idx >= count)
+             continue;
+@@ -5455,8 +5457,6 @@ static BOOL opentype_layout_context_apply_lookup(struct scriptshaping_context *c
+ 
+         orig_len = context->glyph_count;
+ 
+-        lookup_index = GET_BE_WORD(lookup_records[i+1]);
+-
+         --context->nesting_level_left;
+         context->u.buffer.apply_context_lookup(context, lookup_index);
+         ++context->nesting_level_left;
+diff --git a/dlls/dwrite/shape.c b/dlls/dwrite/shape.c
+index 2408075..dd5d974 100644
+--- a/dlls/dwrite/shape.c
++++ b/dlls/dwrite/shape.c
+@@ -288,21 +288,14 @@ HRESULT shape_get_positions(struct scriptshaping_context *context, const unsigne
+     return S_OK;
+ }
+ 
+-static unsigned int shape_get_script_lang_index(struct scriptshaping_context *context, const unsigned int *scripts,
++static void shape_get_script_lang_index(struct scriptshaping_context *context, const unsigned int *scripts,
+         unsigned int table, unsigned int *script_index, unsigned int *language_index)
+ {
+-    unsigned int script;
++    *script_index = *language_index = ~0u;
+ 
+     /* Resolve script tag to actually supported script. */
+-    if ((script = shape_select_script(context->cache, table, scripts, script_index)))
+-    {
+-        unsigned int language = context->language_tag;
+-
+-        if ((language = shape_select_language(context->cache, table, *script_index, language, language_index)))
+-            return script;
+-    }
+-
+-    return 0;
++    if (shape_select_script(context->cache, table, scripts, script_index))
++        shape_select_language(context->cache, table, *script_index, context->language_tag, language_index);
+ }
+ 
+ HRESULT shape_get_glyphs(struct scriptshaping_context *context, const unsigned int *scripts)
+diff --git a/dlls/evr/presenter.c b/dlls/evr/presenter.c
+index 7ad59cc..6383ae0 100644
+--- a/dlls/evr/presenter.c
++++ b/dlls/evr/presenter.c
+@@ -1446,6 +1446,7 @@ static HRESULT WINAPI video_presenter_control_SetVideoWindow(IMFVideoDisplayCont
+     {
+         if (presenter->swapchain)
+             IDirect3DSwapChain9_Release(presenter->swapchain);
++        presenter->swapchain = NULL;
+         presenter->video_window = window;
+         hr = video_presenter_create_swapchain(presenter);
+     }
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+index 34215c3..7183172 100644
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -73,6 +73,13 @@ enum media_stream_flags
+     STREAM_FLAG_STOPPED = 0x8,          /* Received MEStreamStopped */
+ };
+ 
++enum transform_entry_state
++{
++    MFT_STATE_READY = 0,
++    MFT_STATE_DRAINING,
++    MFT_STATE_DRAINED,
++};
++
+ struct transform_entry
+ {
+     struct list entry;
+@@ -82,6 +89,7 @@ struct transform_entry
+     GUID category;
+     BOOL hidden;
+     BOOL attributes_initialized;
++    enum transform_entry_state state;
+ };
+ 
+ struct media_stream
+@@ -290,7 +298,7 @@ static ULONG WINAPI source_reader_async_command_AddRef(IUnknown *iface)
+ static ULONG WINAPI source_reader_async_command_Release(IUnknown *iface)
+ {
+     struct source_reader_async_command *command = impl_from_async_command_IUnknown(iface);
+-    ULONG refcount = InterlockedIncrement(&command->refcount);
++    ULONG refcount = InterlockedDecrement(&command->refcount);
+ 
+     if (!refcount)
+     {
+@@ -317,6 +325,7 @@ static HRESULT source_reader_create_async_op(enum source_reader_async_op op, str
+         return E_OUTOFMEMORY;
+ 
+     command->IUnknown_iface.lpVtbl = &source_reader_async_command_vtbl;
++    command->refcount = 1;
+     command->op = op;
+ 
+     *ret = command;
+@@ -407,17 +416,20 @@ static HRESULT WINAPI source_reader_callback_GetParameters(IMFAsyncCallback *ifa
+ static void source_reader_response_ready(struct source_reader *reader, struct stream_response *response)
+ {
+     struct source_reader_async_command *command;
+-    struct media_stream *stream = &reader->streams[response->stream_index];
++    struct media_stream *stream = NULL;
+     HRESULT hr;
+ 
+-    if (!stream->requests)
++    if (response->stream_index < reader->stream_count)
++        stream = &reader->streams[response->stream_index];
++
++    if (stream && !stream->requests)
+         return;
+ 
+     if (reader->async_callback)
+     {
+         if (SUCCEEDED(source_reader_create_async_op(SOURCE_READER_ASYNC_SAMPLE_READY, &command)))
+         {
+-            command->u.sample.stream_index = stream->index;
++            command->u.sample.stream_index = response->stream_index;
+             if (FAILED(hr = MFPutWorkItem(reader->queue, &reader->async_commands_callback, &command->IUnknown_iface)))
+                 WARN("Failed to submit async result, hr %#lx.\n", hr);
+             IUnknown_Release(&command->IUnknown_iface);
+@@ -426,7 +438,8 @@ static void source_reader_response_ready(struct source_reader *reader, struct st
+     else
+         WakeAllConditionVariable(&reader->sample_event);
+ 
+-    stream->requests--;
++    if (stream)
++        stream->requests--;
+ }
+ 
+ static HRESULT source_reader_queue_response(struct source_reader *reader, struct media_stream *stream, HRESULT status,
+@@ -726,7 +739,7 @@ static HRESULT update_media_type_from_upstream(IMFMediaType *media_type, IMFMedi
+ }
+ 
+ static HRESULT source_reader_pull_transform_samples(struct source_reader *reader, struct media_stream *stream,
+-        struct transform_entry *entry);
++        struct transform_entry *entry, BOOL drain);
+ static HRESULT source_reader_push_transform_samples(struct source_reader *reader, struct media_stream *stream,
+         struct transform_entry *entry, IMFSample *sample)
+ {
+@@ -734,12 +747,12 @@ static HRESULT source_reader_push_transform_samples(struct source_reader *reader
+ 
+     do
+     {
+-        if (FAILED(hr = source_reader_pull_transform_samples(reader, stream, entry))
++        if (FAILED(hr = source_reader_pull_transform_samples(reader, stream, entry, FALSE))
+                 && hr != MF_E_TRANSFORM_NEED_MORE_INPUT)
+             return hr;
+         if (SUCCEEDED(hr = IMFTransform_ProcessInput(entry->transform, 0, sample, 0)))
+         {
+-            hr = source_reader_pull_transform_samples(reader, stream, entry);
++            hr = source_reader_pull_transform_samples(reader, stream, entry, FALSE);
+             return hr == MF_E_TRANSFORM_NEED_MORE_INPUT ? S_OK : hr;
+         }
+     }
+@@ -835,14 +848,17 @@ static void transform_entry_initialize_attributes(struct source_reader *reader,
+ }
+ 
+ static HRESULT source_reader_pull_transform_samples(struct source_reader *reader, struct media_stream *stream,
+-        struct transform_entry *entry)
++        struct transform_entry *entry, BOOL drain)
+ {
++    enum transform_entry_state upstream_state = drain ? MFT_STATE_DRAINED : MFT_STATE_READY;
+     MFT_OUTPUT_STREAM_INFO stream_info = {0};
+     struct transform_entry *next = NULL;
+     struct list *ptr;
+     DWORD status;
+     HRESULT hr;
+ 
++    if ((ptr = list_prev(&stream->transforms, &entry->entry)))
++        upstream_state = LIST_ENTRY(ptr, struct transform_entry, entry)->state;
+     if ((ptr = list_next(&stream->transforms, &entry->entry)))
+         next = LIST_ENTRY(ptr, struct transform_entry, entry);
+ 
+@@ -865,6 +881,13 @@ static HRESULT source_reader_pull_transform_samples(struct source_reader *reader
+                 && FAILED(hr = source_reader_allocate_stream_sample(entry->transform, &stream_info, &out_buffer.pSample)))
+             break;
+ 
++        if (upstream_state == MFT_STATE_DRAINED && entry->state == MFT_STATE_READY)
++        {
++            if (FAILED(hr = IMFTransform_ProcessMessage(entry->transform, MFT_MESSAGE_COMMAND_DRAIN, 0)))
++                WARN("Failed to drain transform %p, hr %#lx\n", entry->transform, hr);
++            entry->state = MFT_STATE_DRAINING;
++        }
++
+         if (SUCCEEDED(hr = IMFTransform_ProcessOutput(entry->transform, 0, 1, &out_buffer, &status)))
+         {
+             /* propagate upstream type to the transform input type */
+@@ -887,6 +910,10 @@ static HRESULT source_reader_pull_transform_samples(struct source_reader *reader
+ 
+             entry->pending_flags = 0;
+         }
++        else if (entry->state == MFT_STATE_DRAINING && hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
++        {
++            entry->state = MFT_STATE_DRAINED;
++        }
+ 
+         if (hr == MF_E_TRANSFORM_STREAM_CHANGE && SUCCEEDED(hr = IMFTransform_GetOutputCurrentType(entry->transform, 0, &media_type)))
+         {
+@@ -920,11 +947,9 @@ static HRESULT source_reader_drain_transform_samples(struct source_reader *reade
+     if ((ptr = list_next(&stream->transforms, &entry->entry)))
+         next = LIST_ENTRY(ptr, struct transform_entry, entry);
+ 
+-    if (FAILED(hr = IMFTransform_ProcessMessage(entry->transform, MFT_MESSAGE_COMMAND_DRAIN, 0)))
+-        WARN("Failed to drain transform %p, hr %#lx\n", entry->transform, hr);
+     /* MF_E_SAMPLEALLOCATOR_EMPTY can occur here if many samples are drained
+      * from a transform, but it's not an issue if a later call succeeds. */
+-    if (FAILED(hr = source_reader_pull_transform_samples(reader, stream, entry))
++    if (FAILED(hr = source_reader_pull_transform_samples(reader, stream, entry, TRUE))
+             && hr != MF_E_TRANSFORM_NEED_MORE_INPUT)
+         WARN("Failed to pull pending samples, hr %#lx.\n", hr);
+ 
+@@ -943,6 +968,7 @@ static HRESULT source_reader_flush_transform_samples(struct source_reader *reade
+ 
+     if (FAILED(hr = IMFTransform_ProcessMessage(entry->transform, MFT_MESSAGE_COMMAND_FLUSH, 0)))
+         WARN("Failed to flush transform %p, hr %#lx\n", entry->transform, hr);
++    entry->state = MFT_STATE_READY;
+ 
+     return next ? source_reader_flush_transform_samples(reader, stream, next) : S_OK;
+ }
+@@ -1062,14 +1088,26 @@ static HRESULT source_reader_media_stream_state_handler(struct source_reader *re
+                     stream->state = STREAM_STATE_EOS;
+                     stream->flags &= ~STREAM_FLAG_SAMPLE_REQUESTED;
+ 
++                    /* The request which triggered MEEndOfStream is now dangling. If transforms are present,
++                     * complete the dangling request by draining a sample. Subsequent samples will be drained
++                     * in the sample read handler. If draining errors out here (the error is never NEED_INPUT),
++                     * we rely on the app continuing after the error response if it makes sense to do so. For
++                     * example, after a sample allocation failure, requests will succeed once the app has
++                     * released enough samples. Failure should be very rare. */
+                     if ((ptr = list_head(&stream->transforms)))
+                     {
+                         struct transform_entry *entry = LIST_ENTRY(ptr, struct transform_entry, entry);
+                         if (FAILED(hr = source_reader_drain_transform_samples(reader, stream, entry)))
++                        {
+                             WARN("Failed to drain pending samples, hr %#lx.\n", hr);
++                            if (stream->requests)
++                                source_reader_queue_response(reader, stream, hr, 0, 0, NULL);
++                        }
++                        /* Wake the synchronous reader loop to break on EOS in case nothing was drained. */
++                        if (!reader->async_callback)
++                            WakeAllConditionVariable(&reader->sample_event);
+                     }
+-
+-                    while (stream->requests)
++                    else while (stream->requests)
+                         source_reader_queue_response(reader, stream, S_OK, MF_SOURCE_READERF_ENDOFSTREAM, 0, NULL);
+ 
+                     break;
+@@ -1204,7 +1242,8 @@ static struct stream_response *media_stream_pop_response(struct source_reader *r
+         if (stream && response->stream_index != stream->index)
+             continue;
+ 
+-        if (!stream) stream = &reader->streams[response->stream_index];
++        if (!stream && response->stream_index < reader->stream_count)
++            stream = &reader->streams[response->stream_index];
+ 
+         return media_stream_detach_response(reader, response);
+     }
+@@ -1294,9 +1333,20 @@ static BOOL source_reader_get_read_result(struct source_reader *reader, struct m
+ {
+     struct stream_response *response = NULL;
+     BOOL request_sample = FALSE;
++    HRESULT hr = S_OK;
+     struct list *ptr;
+ 
+-    if ((response = media_stream_pop_response(reader, stream)))
++    if (!(response = media_stream_pop_response(reader, stream)) && stream->state == STREAM_STATE_EOS
++            && (ptr = list_head(&stream->transforms)))
++    {
++        struct transform_entry *entry = LIST_ENTRY(ptr, struct transform_entry, entry);
++
++        /* Try to drain a sample at EOS if transforms are present. Draining one at a time prevents
++         * exhaustion of the allocator in some cases. This call never returns NEED_INPUT. */
++        hr = source_reader_drain_transform_samples(reader, stream, entry);
++    }
++
++    if (response || (response = media_stream_pop_response(reader, stream)))
+     {
+         *status = response->status;
+         *stream_index = stream->index;
+@@ -1304,33 +1354,26 @@ static BOOL source_reader_get_read_result(struct source_reader *reader, struct m
+         *timestamp = response->timestamp;
+         *sample = response->sample;
+         if (*sample)
+-        {
+             IMFSample_AddRef(*sample);
+-            if (stream->state == STREAM_STATE_EOS && (ptr = list_head(&stream->transforms)))
+-            {
+-                struct transform_entry *entry = LIST_ENTRY(ptr, struct transform_entry, entry);
+-                /* Try to drain another sample in case the decoder emits many while draining.
+-                 * Draining one at a time prevents exhaustion of the allocator in some cases. */
+-                source_reader_drain_transform_samples(reader, stream, entry);
+-            }
+-        }
+ 
+         source_reader_release_response(response);
+     }
+     else
+     {
+-        *status = S_OK;
++        *status = hr;
+         *stream_index = stream->index;
+         *timestamp = 0;
+         *sample = NULL;
+ 
+-        if (stream->state == STREAM_STATE_EOS)
++        /* If an error other than NEED_INPUT occurs during draining, we should probably return it and not
++         * flag EOS. This is difficult to test in native because it's highly dependent on decoder behaviour. */
++        if (SUCCEEDED(hr) && stream->state == STREAM_STATE_EOS)
+         {
+             *stream_flags = MF_SOURCE_READERF_ENDOFSTREAM;
+         }
+         else
+         {
+-            request_sample = !(flags & MF_SOURCE_READER_CONTROLF_DRAIN);
++            request_sample = stream->state != STREAM_STATE_EOS && !(flags & MF_SOURCE_READER_CONTROLF_DRAIN);
+             *stream_flags = 0;
+         }
+     }
+@@ -1473,7 +1516,7 @@ static HRESULT source_reader_flush(struct source_reader *reader, unsigned int in
+ static HRESULT WINAPI source_reader_async_commands_callback_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
+ {
+     struct source_reader *reader = impl_from_async_commands_callback_IMFAsyncCallback(iface);
+-    struct media_stream *stream, stub_stream = { .requests = 1 };
++    struct media_stream *stream = NULL, stub_stream = { .requests = 1 };
+     struct source_reader_async_command *command;
+     struct stream_response *response;
+     DWORD stream_index, stream_flags;
+@@ -1510,6 +1553,10 @@ static HRESULT WINAPI source_reader_async_commands_callback_Invoke(IMFAsyncCallb
+                 else
+                 {
+                     stub_stream.index = command->u.read.stream_index;
++                    if (stub_stream.index < reader->stream_count)
++                        reader->streams[stub_stream.index].requests++;
++                    if (hr == MF_E_MEDIA_SOURCE_NO_STREAMS_SELECTED)
++                        hr = MF_E_INVALIDREQUEST;
+                     source_reader_queue_response(reader, &stub_stream, hr, MF_SOURCE_READERF_ERROR, 0, NULL);
+                 }
+             }
+@@ -1528,10 +1575,10 @@ static HRESULT WINAPI source_reader_async_commands_callback_Invoke(IMFAsyncCallb
+         case SOURCE_READER_ASYNC_SEEK:
+ 
+             EnterCriticalSection(&reader->cs);
+-            if (SUCCEEDED(IMFMediaSource_Start(reader->source, reader->descriptor, &command->u.seek.format,
++            if (FAILED(IMFMediaSource_Start(reader->source, reader->descriptor, &command->u.seek.format,
+                     &command->u.seek.position)))
+             {
+-                reader->flags |= SOURCE_READER_SEEKING;
++                reader->flags &= ~SOURCE_READER_SEEKING;
+             }
+             LeaveCriticalSection(&reader->cs);
+ 
+@@ -1540,7 +1587,8 @@ static HRESULT WINAPI source_reader_async_commands_callback_Invoke(IMFAsyncCallb
+         case SOURCE_READER_ASYNC_SAMPLE_READY:
+ 
+             EnterCriticalSection(&reader->cs);
+-            stream = &reader->streams[command->u.sample.stream_index];
++            if (command->u.sample.stream_index < reader->stream_count)
++                stream = &reader->streams[command->u.sample.stream_index];
+             response = media_stream_pop_response(reader, stream);
+             LeaveCriticalSection(&reader->cs);
+ 
+@@ -2268,6 +2316,8 @@ static HRESULT WINAPI src_reader_SetCurrentPosition(IMFSourceReaderEx *iface, RE
+ 
+     if (SUCCEEDED(hr))
+     {
++        reader->flags |= SOURCE_READER_SEEKING;
++
+         for (i = 0; i < reader->stream_count; ++i)
+         {
+             reader->streams[i].last_sample_ts = 0;
+@@ -2288,7 +2338,6 @@ static HRESULT WINAPI src_reader_SetCurrentPosition(IMFSourceReaderEx *iface, RE
+         {
+             if (SUCCEEDED(IMFMediaSource_Start(reader->source, reader->descriptor, format, position)))
+             {
+-                reader->flags |= SOURCE_READER_SEEKING;
+                 while (reader->flags & SOURCE_READER_SEEKING)
+                 {
+                     SleepConditionVariableCS(&reader->state_event, &reader->cs, INFINITE);
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index be0d3c9..2c9e2ce 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -2211,9 +2211,9 @@ __ASM_GLOBAL_FUNC( "#process_breakpoint",
+                    "brk #0xf000\n\t"
+                    "ret\n"
+                    "process_breakpoint_handler:\n\t"
+-                   "ldr x4, [x2, #0x108]\n\t" /* context->Pc */
++                   "ldr x4, [x2, #0xf8]\n\t"  /* context->Rip */
+                    "add x4, x4, #4\n\t"
+-                   "str x4, [x2, #0x108]\n\t"
++                   "str x4, [x2, #0xf8]\n\t"
+                    "mov w0, #0\n\t"           /* ExceptionContinueExecution */
+                    "ret" )
+ 
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index 4bc4665..f8580c5 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -1477,7 +1477,7 @@ BOOLEAN WINAPI RtlBarrier( RTL_BARRIER *barrier, ULONG flags )
+ 
+     /* Wait for previous wait iteration to complete. */
+     count = 0;
+-    while (ReadAcquire( &b->reached_thread_count ) == b->total_thread_count)
++    while (ReadAcquire( &b->reached_thread_count ) >= b->total_thread_count)
+     {
+         if (count < spin_count)
+         {
+@@ -1489,7 +1489,7 @@ BOOLEAN WINAPI RtlBarrier( RTL_BARRIER *barrier, ULONG flags )
+                           sizeof(b->reached_thread_count), NULL );
+     }
+     InterlockedIncrement( &b->waiting_thread_count );
+-    if (InterlockedIncrement( &b->reached_thread_count ) == b->total_thread_count)
++    if (InterlockedIncrement( &b->reached_thread_count ) >= b->total_thread_count)
+     {
+         WriteRelease( &b->wait_barrier_complete, 1 );
+         RtlWakeAddressAll( (const void *)&b->wait_barrier_complete );
+diff --git a/dlls/ntdll/threadpool.c b/dlls/ntdll/threadpool.c
+index f7f0262..ef12f68 100644
+--- a/dlls/ntdll/threadpool.c
++++ b/dlls/ntdll/threadpool.c
+@@ -2083,7 +2083,7 @@ static void tp_object_wait( struct threadpool_object *object, BOOL group_wait )
+     struct threadpool *pool = object->pool;
+ 
+     RtlEnterCriticalSection( &pool->cs );
+-    while (!object_is_finished( object, group_wait ))
++    while (!RtlDllShutdownInProgress() && !object_is_finished( object, group_wait ))
+     {
+         if (group_wait)
+             RtlSleepConditionVariableCS( &object->group_finished_event, &pool->cs, NULL );
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 964752c..3b0789e 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2870,7 +2870,7 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
+     }
+ 
+     *data_ret = dir_data_cache[entry];
+-    if (restart_scan) (*data_ret)->pos = 0;
++    if (restart_scan && *data_ret) (*data_ret)->pos = 0;
+     return status;
+ }
+ 
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index eed1a49..f99322d 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -325,7 +325,7 @@ static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
+ 
+     if (is_emulated_code( context->Pc ))
+     {
+-        CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT)) & ~15);
++        CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT) - 16) & ~15);
+ 
+         NtCurrentTeb()->ChpeV2CpuAreaInfo->InSimulation = 1;
+         *user_context = *context;
+@@ -1488,7 +1488,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ 
+     if (is_emulated_code( frame->pc ))
+     {
+-        CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
++        CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - 16) & ~15);
+ 
+         NtCurrentTeb()->ChpeV2CpuAreaInfo->InSimulation = 1;
+         user_context->ContextFlags = CONTEXT_FULL;
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index 96e8152..dd3a6c9 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -540,24 +540,25 @@ static int wow64_translate_control( const WSABUF *control64, struct afd_wsabuf_3
+     {
+         struct cmsghdr_32 *cmsg32 = (struct cmsghdr_32 *)ptr32;
+         const WSACMSGHDR *cmsg64 = (const WSACMSGHDR *)ptr64;
++        ULONG cmsg_len = cmsg64->cmsg_len - sizeof(*cmsg64) + sizeof(*cmsg32);
+ 
+-        if (ptr32 + sizeof(*cmsg32) + cmsg_align_32( cmsg64->cmsg_len ) > buf32 + max_len)
++        if (ptr32 + cmsg_align_32( cmsg_len ) > buf32 + max_len)
+         {
+             control32->len = 0;
+             return 0;
+         }
+ 
+-        cmsg32->cmsg_len = cmsg64->cmsg_len - sizeof(*cmsg64) + sizeof(*cmsg32);
++        cmsg32->cmsg_len = cmsg_len;
+         cmsg32->cmsg_level = cmsg64->cmsg_level;
+         cmsg32->cmsg_type = cmsg64->cmsg_type;
+-        memcpy( cmsg32 + 1, cmsg64 + 1, cmsg64->cmsg_len );
++        memcpy( cmsg32 + 1, cmsg64 + 1, cmsg_len - cmsg_align_32( sizeof(*cmsg32) ));
+ 
+         ptr64 += WSA_CMSG_ALIGN( cmsg64->cmsg_len );
+         ptr32 += cmsg_align_32( cmsg32->cmsg_len );
+     }
+ 
+     control32->len = ptr32 - buf32;
+-    FIXME("-> %d\n", control32->len);
++    TRACE("-> %d\n", control32->len);
+     return 1;
+ }
+ 
+@@ -2414,7 +2415,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+         {
+             int value = *(DWORD *)in_buffer ? IPV6_PMTUDISC_DO : IPV6_PMTUDISC_DONT;
+ 
+-            return do_setsockopt( handle, io, IPPROTO_IP, IPV6_MTU_DISCOVER, &value, sizeof(value) );
++            return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &value, sizeof(value) );
+         }
+ #else
+         {
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index e721395..b61770c 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1060,10 +1060,6 @@ static NTSTATUS context_from_server( void *dst, const struct context_data *from,
+                 to->V[i + 16].High = from->vector.arm64_regs.q16[i].high;
+             }
+         }
+-        else if (to_flags & CONTEXT_ARM64_FLOATING_POINT)
+-        {
+-            memset( &to->V[16], 0, 16 * sizeof(*to->V) );
+-        }
+         if (from->flags & SERVER_CTX_TLS)
+         {
+             to->ContextFlags |= CONTEXT_ARM64_X18;
+diff --git a/dlls/ntdll/unwind.c b/dlls/ntdll/unwind.c
+index 1e69a03..88f29a9 100644
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -968,7 +968,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                if (dispatch->TargetPc == base + table->ScopeRecord[i].JumpTarget) break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+@@ -1660,7 +1664,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                if (dispatch->TargetPc == base + table->ScopeRecord[i].JumpTarget) break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+@@ -2352,7 +2360,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                if (dispatch->TargetIp == base + table->ScopeRecord[i].JumpTarget) break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetIp >= base + table->ScopeRecord[i].BeginAddress &&
+diff --git a/dlls/secur32/schannel.c b/dlls/secur32/schannel.c
+index 8ce0ac8..ad04d59 100644
+--- a/dlls/secur32/schannel.c
++++ b/dlls/secur32/schannel.c
+@@ -731,6 +731,10 @@ static void dump_buffer_desc(SecBufferDesc *desc)
+ 
+ #define HEADER_SIZE_TLS  5
+ #define HEADER_SIZE_DTLS 13
++#define TLS_CONTENT_TYPE_CHANGE_CIPHER_SPEC 20
++#define TLS_CONTENT_TYPE_APPLICATION_DATA   23
++#define TLS_RECORD_TYPE_OFFSET          0
++#define TLS_RECORD_VERSION_MAJOR_OFFSET 1
+ 
+ static inline SIZE_T read_record_size(const BYTE *buf, SIZE_T header_size)
+ {
+@@ -742,6 +746,13 @@ static inline BOOL is_dtls_context(const struct schan_context *ctx)
+     return ctx->header_size == HEADER_SIZE_DTLS;
+ }
+ 
++static inline BOOL is_tls_record_header(BYTE *ptr)
++{
++    return ptr[TLS_RECORD_TYPE_OFFSET] >= TLS_CONTENT_TYPE_CHANGE_CIPHER_SPEC &&
++           ptr[TLS_RECORD_TYPE_OFFSET] <= TLS_CONTENT_TYPE_APPLICATION_DATA &&
++           ptr[TLS_RECORD_VERSION_MAJOR_OFFSET] == 3;
++}
++
+ static void fill_missing_sec_buffer(SecBufferDesc *input, DWORD size)
+ {
+     int idx = schan_find_sec_buffer_idx(input, 0, SECBUFFER_EMPTY);
+@@ -907,6 +918,14 @@ static SECURITY_STATUS establish_context(
+                 return SEC_E_INCOMPLETE_MESSAGE;
+             }
+ 
++            if (!is_dtls_context(ctx) && !is_tls_record_header(ptr))
++            {
++                WARN("Invalid TLS record header: %02x %02x %02x %02x %02x.\n",
++                     ptr[0], ptr[1], ptr[2], ptr[3], ptr[4]);
++                pOutput->pBuffers[idx].cbBuffer = 0;
++                return SEC_E_INVALID_TOKEN;
++            }
++
+             while (buffer->cbBuffer >= expected_size + ctx->header_size)
+             {
+                 record_size = ctx->header_size + read_record_size(ptr, ctx->header_size);
+@@ -1488,13 +1507,13 @@ static void schan_decrypt_fill_buffer(PSecBufferDesc message, ULONG buffer_type,
+ static SECURITY_STATUS SEC_ENTRY schan_DecryptMessage(PCtxtHandle context_handle,
+         PSecBufferDesc message, ULONG message_seq_no, PULONG quality)
+ {
++    unsigned expected_size, remaining_size;
+     SECURITY_STATUS status = SEC_E_OK;
+     struct schan_context *ctx;
+     struct recv_params params;
+     SecBuffer *buffer;
+     SIZE_T data_size;
+     char *data;
+-    unsigned expected_size;
+     ULONG received = 0;
+     int idx;
+     unsigned char *buf_ptr;
+@@ -1519,13 +1538,13 @@ static SECURITY_STATUS SEC_ENTRY schan_DecryptMessage(PCtxtHandle context_handle
+     {
+         TRACE("Expected %u bytes, but buffer only contains %lu bytes\n", expected_size, buffer->cbBuffer);
+         buffer->BufferType = SECBUFFER_MISSING;
+-        buffer->cbBuffer = expected_size - buffer->cbBuffer;
++        buffer->cbBuffer = remaining_size = expected_size - buffer->cbBuffer;
+ 
+         /* This is a bit weird, but windows does it too */
+         idx = schan_find_sec_buffer_idx(message, 0, SECBUFFER_EMPTY);
+         buffer = &message->pBuffers[idx];
+         buffer->BufferType = SECBUFFER_MISSING;
+-        buffer->cbBuffer = expected_size - buffer->cbBuffer;
++        buffer->cbBuffer = remaining_size;
+ 
+         TRACE("Returning SEC_E_INCOMPLETE_MESSAGE\n");
+         return SEC_E_INCOMPLETE_MESSAGE;
+diff --git a/dlls/win32u/class.c b/dlls/win32u/class.c
+index dc1a42b..55c3361 100644
+--- a/dlls/win32u/class.c
++++ b/dlls/win32u/class.c
+@@ -548,6 +548,14 @@ ATOM WINAPI NtUserRegisterClassExWOW( const WNDCLASSEXW *wc, UNICODE_STRING *nam
+ 
+     class->local      = !is_builtin && !(wc->style & CS_GLOBALCLASS);
+ 
++    /* Other non-null values must be set by caller */
++    if (wc->hIcon && !wc->hIconSm)
++        sm_icon = CopyImage( wc->hIcon, IMAGE_ICON,
++                             get_system_metrics( SM_CXSMICON ),
++                             get_system_metrics( SM_CYSMICON ),
++                             LR_COPYFROMRESOURCE );
++
++    user_lock();
+     SERVER_START_REQ( create_class )
+     {
+         req->local      = class->local;
+@@ -563,11 +571,7 @@ ATOM WINAPI NtUserRegisterClassExWOW( const WNDCLASSEXW *wc, UNICODE_STRING *nam
+         atom = reply->atom;
+     }
+     SERVER_END_REQ;
+-    if (!ret)
+-    {
+-        free( class );
+-        return 0;
+-    }
++    if (!ret) goto failed;
+ 
+     if (!(shared = find_shared_session_object( locator.id, locator.offset )))
+     {
+@@ -579,18 +583,10 @@ ATOM WINAPI NtUserRegisterClassExWOW( const WNDCLASSEXW *wc, UNICODE_STRING *nam
+             wine_server_call( req );
+         }
+         SERVER_END_REQ;
+-        free( class );
+-        return 0;
+-    }
+ 
+-    /* Other non-null values must be set by caller */
+-    if (wc->hIcon && !wc->hIconSm)
+-        sm_icon = CopyImage( wc->hIcon, IMAGE_ICON,
+-                             get_system_metrics( SM_CXSMICON ),
+-                             get_system_metrics( SM_CYSMICON ),
+-                             LR_COPYFROMRESOURCE );
++        goto failed;
++    }
+ 
+-    user_lock();
+     if (class->local) list_add_head( &class_list, &class->entry );
+     else list_add_tail( &class_list, &class->entry );
+ 
+@@ -608,6 +604,13 @@ ATOM WINAPI NtUserRegisterClassExWOW( const WNDCLASSEXW *wc, UNICODE_STRING *nam
+     class->shared        = shared;
+     release_class_ptr( class );
+     return atom;
++
++failed:
++    user_unlock();
++    NtUserDestroyCursor( sm_icon, 0 );
++    free( class );
++    return 0;
++
+ }
+ 
+ /***********************************************************************
+@@ -622,6 +625,8 @@ BOOL WINAPI NtUserUnregisterClass( UNICODE_STRING *name, HINSTANCE instance,
+     /* create the desktop window to trigger builtin class registration */
+     get_desktop_window();
+ 
++    user_lock();
++
+     SERVER_START_REQ( destroy_class )
+     {
+         req->instance = wine_server_client_ptr( instance );
+@@ -629,11 +634,14 @@ BOOL WINAPI NtUserUnregisterClass( UNICODE_STRING *name, HINSTANCE instance,
+         if (!wine_server_call_err( req )) class = wine_server_get_ptr( reply->client_ptr );
+     }
+     SERVER_END_REQ;
+-    if (!class) return FALSE;
++    if (!class)
++    {
++        user_unlock();
++        return FALSE;
++    }
+ 
+     TRACE( "%p\n", class );
+ 
+-    user_lock();
+     if (class->dce) free_dce( class->dce, 0, &drawables );
+     list_remove( &class->entry );
+     if (class->hbrBackground > (HBRUSH)(COLOR_GRADIENTINACTIVECAPTION + 1))
+diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
+index d520f64..603584d 100644
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -446,6 +446,13 @@ static HICON set_window_icon( HWND hwnd, WPARAM type, HICON icon )
+     {
+         icon_small = get_window_icon_info( hwnd, ICON_SMALL, icon_small, &ii_small );
+         user_driver->pSetWindowIcons( hwnd, icon, &ii, icon_small, &ii_small );
++        if (icon_small)
++        {
++            NtGdiDeleteObjectApp( ii_small.hbmColor );
++            NtGdiDeleteObjectApp( ii_small.hbmMask );
++        }
++        NtGdiDeleteObjectApp( ii.hbmColor );
++        NtGdiDeleteObjectApp( ii.hbmMask );
+     }
+ 
+     return ret;
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index d3ac05a..2dbac18 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2216,7 +2216,7 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+     {
+         HWND prev;
+ 
+-        if (!wparam && NtUserGetForegroundWindow() == hwnd) return 0;
++        if (!wparam && get_window_thread( NtUserGetForegroundWindow(), NULL ) == GetCurrentThreadId()) return 0;
+         if (!set_active_window( (HWND)wparam, &prev, FALSE, TRUE, lparam )) return 0;
+         return (LRESULT)prev;
+     }
+@@ -3558,28 +3558,30 @@ DWORD WINAPI NtUserWaitForInputIdle( HANDLE process, DWORD timeout, BOOL wow )
+         ret = NtUserMsgWaitForMultipleObjectsEx( 2, handles, timeout - elapsed, QS_SENDMESSAGE, 0 );
+         switch (ret)
+         {
+-        case WAIT_OBJECT_0:
+-            return 0;
+         case WAIT_OBJECT_0+2:
+             process_sent_messages();
+-            break;
++            if (timeout != INFINITE)
++            {
++                elapsed = NtGetTickCount() - start_time;
++                if (elapsed > timeout)
++                {
++                    ret = WAIT_TIMEOUT;
++                    break;
++                }
++            }
++            continue;
+         case WAIT_TIMEOUT:
+         case WAIT_FAILED:
+             TRACE("timeout or error\n");
+-            return ret;
++            break;
+         default:
+             TRACE("finished\n");
+-            return 0;
+-        }
+-        if (timeout != INFINITE)
+-        {
+-            elapsed = NtGetTickCount() - start_time;
+-            if (elapsed > timeout)
+-                break;
++            ret = 0;
++            break;
+         }
++        NtClose( handles[1] );
++        return ret;
+     }
+-
+-    return WAIT_TIMEOUT;
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index f96a669..2571d30 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2398,6 +2398,13 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+         {
+             icon_small = get_window_icon_info( hwnd, ICON_SMALL, icon_small, &ii_small );
+             user_driver->pSetWindowIcons( hwnd, icon, &ii, icon_small, &ii_small );
++            if (icon_small)
++            {
++                NtGdiDeleteObjectApp( ii_small.hbmColor );
++                NtGdiDeleteObjectApp( ii_small.hbmMask );
++            }
++            NtGdiDeleteObjectApp( ii.hbmColor );
++            NtGdiDeleteObjectApp( ii.hbmMask );
+         }
+ 
+         owner_hint = NtUserGetWindowRelative(hwnd, GW_OWNER);
+@@ -2666,7 +2673,7 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
+     apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, NULL );
+     if (!surface) return FALSE;
+ 
+-    if (!hdc_src || surface == &dummy_surface)
++    if (!hdc_src || surface == &dummy_surface || NtUserWindowFromDC( hdc_src ) == hwnd)
+     {
+         user_driver->pUpdateLayeredWindow( hwnd, source_alpha, flags );
+         ret = TRUE;
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 87c2f1d..2babb64 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -936,14 +936,8 @@ static void set_window_icon_data( struct x11drv_win_data *data, HICON icon, cons
+             }
+         }
+         free( bits_small );
+-        NtGdiDeleteObjectApp( ii_small->hbmColor );
+-        NtGdiDeleteObjectApp( ii_small->hbmMask );
+     }
+-
+     if (!create_icon_pixmaps( hDC, ii, &icon_pixmap, &mask_pixmap )) icon_pixmap = mask_pixmap = 0;
+-
+-    NtGdiDeleteObjectApp( ii->hbmColor );
+-    NtGdiDeleteObjectApp( ii->hbmMask );
+     NtGdiDeleteObjectApp( hDC );
+ 
+     if (data->icon_pixmap) XFreePixmap( gdi_display, data->icon_pixmap );
+diff --git a/dlls/winhttp/request.c b/dlls/winhttp/request.c
+index 731e1b2..ac940b7 100644
+--- a/dlls/winhttp/request.c
++++ b/dlls/winhttp/request.c
+@@ -43,14 +43,6 @@ WINE_DEFAULT_DEBUG_CHANNEL(winhttp);
+ 
+ #define DEFAULT_KEEP_ALIVE_TIMEOUT 30000
+ 
+-#define ACTUAL_DEFAULT_RECEIVE_RESPONSE_TIMEOUT 21000
+-
+-static int request_receive_response_timeout( struct request *req )
+-{
+-    if (req->receive_response_timeout == -1) return ACTUAL_DEFAULT_RECEIVE_RESPONSE_TIMEOUT;
+-    return req->receive_response_timeout;
+-}
+-
+ static const WCHAR *attribute_table[] =
+ {
+     L"Mime-Version",                /* WINHTTP_QUERY_MIME_VERSION               = 0  */
+@@ -1693,7 +1685,7 @@ static DWORD open_connection( struct request *request )
+             return ret;
+         }
+         netconn_set_timeout( netconn, TRUE, request->send_timeout );
+-        netconn_set_timeout( netconn, FALSE, request_receive_response_timeout( request ));
++        netconn_set_timeout( netconn, FALSE, request->receive_response_timeout);
+ 
+         request->netconn = netconn;
+ 
+@@ -1731,7 +1723,7 @@ static DWORD open_connection( struct request *request )
+         TRACE("using connection %p\n", netconn);
+ 
+         netconn_set_timeout( netconn, TRUE, request->send_timeout );
+-        netconn_set_timeout( netconn, FALSE, request_receive_response_timeout( request ));
++        netconn_set_timeout( netconn, FALSE, request->receive_response_timeout);
+         request->netconn = netconn;
+     }
+ 
+@@ -1949,34 +1941,35 @@ static DWORD refill_buffer( struct request *request, BOOL notify )
+ 
+ static void finished_reading( struct request *request )
+ {
+-    BOOL close = FALSE, close_request_headers;
++    BOOL close = FALSE, close_request_headers = FALSE;
+     WCHAR connection[20];
+-    DWORD size = sizeof(connection);
++    DWORD size = sizeof(connection), size2 = size;
+ 
+     if (!request->netconn) return;
+ 
+     if (request->netconn->socket == -1) close = TRUE;
+     else if (request->hdr.disable_flags & WINHTTP_DISABLE_KEEP_ALIVE) close = TRUE;
+     else if (!query_headers( request, WINHTTP_QUERY_CONNECTION, NULL, connection, &size, NULL ) ||
+-             !query_headers( request, WINHTTP_QUERY_PROXY_CONNECTION, NULL, connection, &size, NULL ))
++             !query_headers( request, WINHTTP_QUERY_PROXY_CONNECTION, NULL, connection, &size2, NULL ))
+     {
+         if (!wcsicmp( connection, L"close" )) close = TRUE;
+     }
+     else if (!wcscmp( request->version, L"HTTP/1.0" )) close = TRUE;
+ 
+-    size = sizeof(connection);
+-    close_request_headers =
+-            (!query_headers( request, WINHTTP_QUERY_CONNECTION | WINHTTP_QUERY_FLAG_REQUEST_HEADERS, NULL, connection, &size, NULL )
+-             || !query_headers( request, WINHTTP_QUERY_PROXY_CONNECTION | WINHTTP_QUERY_FLAG_REQUEST_HEADERS, NULL, connection, &size, NULL ))
+-             && !wcsicmp( connection, L"close" );
++    size = size2 = sizeof(connection);
++    if (!query_headers( request, WINHTTP_QUERY_CONNECTION | WINHTTP_QUERY_FLAG_REQUEST_HEADERS, NULL, connection, &size, NULL ) ||
++        !query_headers( request, WINHTTP_QUERY_PROXY_CONNECTION | WINHTTP_QUERY_FLAG_REQUEST_HEADERS, NULL, connection, &size2, NULL ))
++    {
++        if (!wcsicmp( connection, L"close" )) close_request_headers = TRUE;
++    }
++
+     if (close || close_request_headers)
+     {
+         if (close_request_headers) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_CLOSING_CONNECTION, 0, 0 );
+         netconn_release( request->netconn );
+         if (close_request_headers) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_CONNECTION_CLOSED, 0, 0 );
+     }
+-    else
+-        cache_connection( request->netconn );
++    else cache_connection( request->netconn );
+     request->netconn = NULL;
+ }
+ 
+@@ -2280,7 +2273,6 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD
+     }
+ 
+     drain_content( request );
+-    clear_response_headers( request );
+ 
+     if (session->agent)
+         process_header( request, L"User-Agent", session->agent, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW, TRUE );
+@@ -2291,6 +2283,8 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD
+     if (request->creds[TARGET_SERVER][SCHEME_BASIC].username)
+         do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_BASIC );
+ 
++    clear_response_headers( request );
++
+     buflen = sizeof(buf);
+     chunked = !query_headers( request, WINHTTP_QUERY_FLAG_REQUEST_HEADERS | WINHTTP_QUERY_TRANSFER_ENCODING,
+                               NULL, buf, &buflen, NULL ) && !wcsicmp( buf, L"chunked" );
+@@ -2365,7 +2359,7 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD
+ 
+     if (!chunked && content_length <= optional_len)
+     {
+-        netconn_set_timeout( request->netconn, FALSE, request_receive_response_timeout( request ));
++        netconn_set_timeout( request->netconn, FALSE, request->receive_response_timeout);
+         request->read_reply_status = read_reply( request );
+         if (request->state == REQUEST_RESPONSE_STATE_READ_RESPONSE_QUEUED)
+             request->state = REQUEST_RESPONSE_STATE_READ_RESPONSE_QUEUED_REPLY_RECEIVED;
+@@ -2991,7 +2985,7 @@ static DWORD receive_response( struct request *request )
+         }
+         /* fallthrough */
+     case REQUEST_RESPONSE_STATE_READ_RESPONSE_QUEUED_REQUEST_SENT:
+-        netconn_set_timeout( request->netconn, FALSE, request_receive_response_timeout( request ));
++        netconn_set_timeout( request->netconn, FALSE, request->receive_response_timeout);
+         request->read_reply_status = read_reply( request );
+         request->state = REQUEST_RESPONSE_STATE_REPLY_RECEIVED;
+         break;
+diff --git a/dlls/wininet/http.c b/dlls/wininet/http.c
+index 60325a9..d070c86 100644
+--- a/dlls/wininet/http.c
++++ b/dlls/wininet/http.c
+@@ -1159,6 +1159,7 @@ static BOOL HTTP_DoAuthorization( http_request_t *request, LPCWSTR pszAuthValue,
+                                                 in.pvBuffer ? &in_desc : NULL,
+                                                 0, &pAuthInfo->ctx, &out_desc,
+                                                 &pAuthInfo->attr, &pAuthInfo->exp);
++        free(in.pvBuffer);
+         if (sec_status == SEC_E_OK)
+         {
+             pAuthInfo->finished = TRUE;
+diff --git a/dlls/wininet/internet.c b/dlls/wininet/internet.c
+index e787499..48de9f0 100644
+--- a/dlls/wininet/internet.c
++++ b/dlls/wininet/internet.c
+@@ -2317,9 +2317,9 @@ BOOL WINAPI InternetCrackUrlW(const WCHAR *lpszUrl, DWORD dwUrlLength, DWORD dwF
+                 }
+             }
+             /* if ends in \. or \.. append a backslash */
+-            if (tmppath[len - 1] == '.' &&
++            if (len >= 2 && tmppath[len - 1] == '.' &&
+                     (tmppath[len - 2] == '\\' ||
+-                     (tmppath[len - 2] == '.' && tmppath[len - 3] == '\\')))
++                     (len >= 3 && tmppath[len - 2] == '.' && tmppath[len - 3] == '\\')))
+             {
+                 if (len < MAX_PATH - 1)
+                 {
+diff --git a/dlls/ws2_32/protocol.c b/dlls/ws2_32/protocol.c
+index 3e91ab8..653a4d8 100644
+--- a/dlls/ws2_32/protocol.c
++++ b/dlls/ws2_32/protocol.c
+@@ -1791,7 +1791,7 @@ int WINAPI WSAStringToAddressW( WCHAR *string, int family, WSAPROTOCOL_INFOW *pr
+ int WINAPI WSAAddressToStringA( struct sockaddr *addr, DWORD addr_len,
+                                 WSAPROTOCOL_INFOA *info, char *string, DWORD *string_len )
+ {
+-    char buffer[54]; /* 32 digits + 7':' + '[' + '%" + 5 digits + ']:' + 5 digits + '\0' */
++    char buffer[64];
+     DWORD size;
+ 
+     TRACE( "addr %s\n", debugstr_sockaddr(addr) );
+@@ -1882,7 +1882,7 @@ int WINAPI WSAAddressToStringW( struct sockaddr *addr, DWORD addr_len,
+                                 WSAPROTOCOL_INFOW *info, WCHAR *string, DWORD *string_len )
+ {
+     INT ret;
+-    char buf[54]; /* 32 digits + 7':' + '[' + '%" + 5 digits + ']:' + 5 digits + '\0' */
++    char buf[64];
+ 
+     TRACE( "(%p, %lu, %p, %p, %p)\n", addr, addr_len, info, string, string_len );
+ 
+diff --git a/server/file.h b/server/file.h
+index d516681..66e6072 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -146,7 +146,9 @@ typedef void (*timeout_callback)( void *private );
+ 
+ static inline abstime_t timeout_to_abstime( timeout_t timeout )
+ {
+-    return timeout > 0 ? timeout : timeout - monotonic_time;
++    if (timeout > 0) return timeout;
++    if (-TIMEOUT_INFINITE + monotonic_time > timeout) return -TIMEOUT_INFINITE;
++    return timeout - monotonic_time;
+ }
+ 
+ static inline timeout_t abstime_to_timeout( abstime_t abstime )
+diff --git a/server/queue.c b/server/queue.c
+index b1c8552..21f3734 100644
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -250,6 +250,7 @@ static unsigned int cursor_history_latest;
+ 
+ static void queue_hardware_message( struct desktop *desktop, struct message *msg, int always_queue );
+ static void free_message( struct message *msg );
++static void stop_key_repeat( struct desktop *desktop );
+ 
+ /* set the caret window in a given thread input, requires write lock on the thread input shared member */
+ static void set_caret_window( struct thread_input *input, input_shm_t *shared, user_handle_t win )
+@@ -706,6 +707,7 @@ static void set_foreground_input( struct desktop *desktop, struct process *proce
+     old_input_shm = desktop->foreground_input ? desktop->foreground_input->shared : &dummy_obj.shm.input;
+ 
+     set_clip_rectangle( desktop, NULL, SET_CURSOR_NOCLIP, 1 );
++    stop_key_repeat( desktop );
+     desktop->foreground_input = input;
+     desktop->foreground_pid = process->id;
+ 
+@@ -2462,24 +2464,24 @@ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, c
+     }
+ 
+     /* send numpad vkeys if NumLock is active */
+-    if ((input->kbd.vkey & KBDNUMPAD) && (desktop->keystate[VK_NUMLOCK] & 0x01) &&
+-        !(desktop->keystate[VK_SHIFT] & 0x80))
+-    {
+-       switch (vkey)
+-       {
+-       case VK_INSERT: hook_vkey = vkey = VK_NUMPAD0; break;
+-       case VK_END:    hook_vkey = vkey = VK_NUMPAD1; break;
+-       case VK_DOWN:   hook_vkey = vkey = VK_NUMPAD2; break;
+-       case VK_NEXT:   hook_vkey = vkey = VK_NUMPAD3; break;
+-       case VK_LEFT:   hook_vkey = vkey = VK_NUMPAD4; break;
+-       case VK_CLEAR:  hook_vkey = vkey = VK_NUMPAD5; break;
+-       case VK_RIGHT:  hook_vkey = vkey = VK_NUMPAD6; break;
+-       case VK_HOME:   hook_vkey = vkey = VK_NUMPAD7; break;
+-       case VK_UP:     hook_vkey = vkey = VK_NUMPAD8; break;
+-       case VK_PRIOR:  hook_vkey = vkey = VK_NUMPAD9; break;
+-       case VK_DELETE: hook_vkey = vkey = VK_DECIMAL; break;
+-       default: break;
+-       }
++    if ((input->kbd.vkey & KBDNUMPAD) && (desktop_shm->keystate[VK_NUMLOCK] & 0x01) &&
++        !(desktop_shm->keystate[VK_SHIFT] & 0x80))
++    {
++        switch (vkey)
++        {
++        case VK_INSERT: hook_vkey = vkey = VK_NUMPAD0; break;
++        case VK_END:    hook_vkey = vkey = VK_NUMPAD1; break;
++        case VK_DOWN:   hook_vkey = vkey = VK_NUMPAD2; break;
++        case VK_NEXT:   hook_vkey = vkey = VK_NUMPAD3; break;
++        case VK_LEFT:   hook_vkey = vkey = VK_NUMPAD4; break;
++        case VK_CLEAR:  hook_vkey = vkey = VK_NUMPAD5; break;
++        case VK_RIGHT:  hook_vkey = vkey = VK_NUMPAD6; break;
++        case VK_HOME:   hook_vkey = vkey = VK_NUMPAD7; break;
++        case VK_UP:     hook_vkey = vkey = VK_NUMPAD8; break;
++        case VK_PRIOR:  hook_vkey = vkey = VK_NUMPAD9; break;
++        case VK_DELETE: hook_vkey = vkey = VK_DECIMAL; break;
++        default: break;
++        }
+     }
+ 
+     if (origin == IMO_HARDWARE)
+diff --git a/server/sock.c b/server/sock.c
+index 3e24f80..b70fe42 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -2752,6 +2752,11 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+             set_error( STATUS_INVALID_ADDRESS );
+             return;
+         }
++        if (sock->state == SOCK_UNCONNECTED) /* clear events */
++        {
++            sock->pending_events &= ~AFD_POLL_CONNECT_ERR;
++            sock->reported_events &= ~AFD_POLL_CONNECT_ERR;
++        }
+         if (unix_addr.addr.sa_family == AF_INET && !memcmp( &unix_addr.in.sin_addr, magic_loopback_addr, 4 ))
+             unix_addr.in.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+ 
+diff --git a/server/thread.c b/server/thread.c
+index 185244e..65e6aa3 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -1646,6 +1646,7 @@ int thread_get_inflight_fd( struct thread *thread, int client )
+             {
+                 ret = thread->inflight[i].server;
+                 thread->inflight[i].server = thread->inflight[i].client = -1;
++                clear_error();
+                 return ret;
+             }
+         }
+diff --git a/server/user.h b/server/user.h
+index 4531199..98410d6 100644
+--- a/server/user.h
++++ b/server/user.h
+@@ -83,7 +83,6 @@ struct desktop
+     struct thread_input *foreground_input; /* thread input of foreground thread */
+     process_id_t         foreground_pid;   /* id of the foreground process */
+     unsigned int         users;            /* processes and threads using this desktop */
+-    unsigned char        keystate[256];    /* asynchronous key state */
+     unsigned char        alt_pressed;      /* last key press was Alt (used to determine msg on release) */
+     struct key_repeat    key_repeat;       /* key auto-repeat */
+     unsigned int         clip_flags;       /* last cursor clip flags */
+diff --git a/server/window.c b/server/window.c
+index 28e7828..fc09c9a 100644
+--- a/server/window.c
++++ b/server/window.c
+@@ -2187,7 +2187,7 @@ void free_window_handle( struct window *win )
+         else
+             send_notify_message( child->handle, WM_WINE_DESTROYWINDOW, 0, 0 );
+     }
+-    LIST_FOR_EACH_ENTRY_SAFE( child, next, &win->children, struct window, entry )
++    LIST_FOR_EACH_ENTRY_SAFE( child, next, &win->unlinked, struct window, entry )
+     {
+         if (!child->handle) continue;
+         if (!win->thread || !child->thread || win->thread == child->thread)

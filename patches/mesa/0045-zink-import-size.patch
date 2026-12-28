@@ -1,0 +1,128 @@
+Subject: zink: import opaque memory with the size it was exported with
+
+glImportMemoryFdEXT dropped the size, and zink allocated the requirement of
+its own buffer, rounded to minMemoryMapAlignment. An opaque handle can only be
+imported with its own size, so a driver that needs more than the GL size for a
+buffer refuses it. KosmicKrisp needs 32 bytes more. Wine backs persistent
+buffers of 32-bit programs this way, and WineD3D lost every one of them.
+
+Pass the size on and import with it. An object that is smaller than the GL
+buffer, or than the image needs, keeps the old path and the driver's error.
+The log line now has the allocated size and the VkResult.
+
+Assisted-by: LLM
+Base: Mesa 26.2.3 31e9a6b2e95e and 26.2.4 7b5c29eef7a7, after 0014.
+Upstream: main still drops the size, no open MR.
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14393 (open) has the same
+error on NVIDIA.
+
+diff --git a/src/gallium/drivers/zink/zink_bo.c b/src/gallium/drivers/zink/zink_bo.c
+index de10524..9ff1b8a 100644
+--- a/src/gallium/drivers/zink/zink_bo.c
++++ b/src/gallium/drivers/zink/zink_bo.c
+@@ -250,7 +250,8 @@ bo_create_internal(struct zink_screen *screen,
+    mai.memoryTypeIndex = mem_type_idx;
+    if (screen->info.mem_props.memoryTypes[mai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+       alignment = MAX2(alignment, screen->info.props.limits.minMemoryMapAlignment);
+-      mai.allocationSize = align64(mai.allocationSize, screen->info.props.limits.minMemoryMapAlignment);
++      if (!(flags & ZINK_ALLOC_EXACT_SIZE))
++         mai.allocationSize = align64(mai.allocationSize, screen->info.props.limits.minMemoryMapAlignment);
+    }
+    unsigned vk_heap_idx = screen->info.mem_props.memoryTypes[mem_type_idx].heapIndex;
+    if (mai.allocationSize > screen->info.mem_props.memoryHeaps[vk_heap_idx].size) {
+@@ -266,7 +267,8 @@ bo_create_internal(struct zink_screen *screen,
+ 
+    VkResult ret = VKSCR(AllocateMemory)(screen->dev, &mai, NULL, &bo->mem);
+    if (!zink_screen_handle_vkresult(screen, ret)) {
+-      mesa_loge("zink: couldn't allocate memory: heap=%u size=%" PRIu64, heap, size);
++      mesa_loge("zink: couldn't allocate memory: heap=%u size=%" PRIu64 " (%s)",
++                heap, (uint64_t)mai.allocationSize, vk_Result_to_str(ret));
+       if (zink_debug & ZINK_DEBUG_MEM) {
+          zink_debug_mem_print_stats(screen);
+          /* abort with mem debug to allow debugging */
+@@ -622,7 +624,8 @@ no_slab:
+     * like constant/uniform buffers, can benefit from better and more reuse.
+     */
+    if (heap == ZINK_HEAP_DEVICE_LOCAL_VISIBLE) {
+-      size = align64(size, screen->info.props.limits.minMemoryMapAlignment);
++      if (!(flags & ZINK_ALLOC_EXACT_SIZE))
++         size = align64(size, screen->info.props.limits.minMemoryMapAlignment);
+       alignment = align(alignment, screen->info.props.limits.minMemoryMapAlignment);
+    }
+ 
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index ff8f296..480750f 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -1158,6 +1158,18 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
+       assert(zink_mem_type_idx_from_types(screen, heap, reqs->memoryTypeBits) != UINT32_MAX);
+    }
+ 
++   uint64_t size = reqs->size;
++   enum zink_alloc_flag flags = mai.pNext ? ZINK_ALLOC_NO_SUBALLOC : 0;
++   /* An opaque handle can only be imported with the size it was allocated with.
++    * Buffer requirements may exceed the GL size the exporter allocated.
++    */
++   if (alloc_info->whandle && alloc_info->whandle->type == ZINK_EXTERNAL_MEMORY_HANDLE &&
++       (obj->is_buffer ? alloc_info->whandle->size >= templ->width0 :
++                         alloc_info->whandle->size >= reqs->size)) {
++      size = alloc_info->whandle->size;
++      flags |= ZINK_ALLOC_EXACT_SIZE;
++   }
++
+    while (1) {
+       /* iterate over all available memory types to reduce chance of oom */
+       for (unsigned i = 0; !obj->bo && i < screen->heap_count[heap]; i++) {
+@@ -1165,7 +1177,7 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
+             continue;
+ 
+          mai.memoryTypeIndex = screen->heap_map[heap][i];
+-         obj->bo = zink_bo(zink_bo_create(screen, reqs->size, alignment, heap, mai.pNext ? ZINK_ALLOC_NO_SUBALLOC : 0, mai.memoryTypeIndex, mai.pNext));
++         obj->bo = zink_bo(zink_bo_create(screen, size, alignment, heap, flags, mai.memoryTypeIndex, mai.pNext));
+       }
+ 
+       if (obj->bo || heap != ZINK_HEAP_DEVICE_LOCAL_VISIBLE)
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index 1390642..e7447bc 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -236,6 +236,7 @@ enum zink_heap {
+ enum zink_alloc_flag {
+    ZINK_ALLOC_SPARSE = 1<<0,
+    ZINK_ALLOC_NO_SUBALLOC = 1<<1,
++   ZINK_ALLOC_EXACT_SIZE = 1<<2,
+ };
+ 
+ enum zink_debug {
+diff --git a/src/gallium/include/frontend/winsys_handle.h b/src/gallium/include/frontend/winsys_handle.h
+index 289cb9d..0a37110 100644
+--- a/src/gallium/include/frontend/winsys_handle.h
++++ b/src/gallium/include/frontend/winsys_handle.h
+@@ -104,6 +104,7 @@ struct winsys_handle
+ 
+    /**
+     * Total size of the object.
++    * Input to memobj_create_from_handle.
+     * Output for resource_get_handle.
+     */
+    uint64_t size;
+diff --git a/src/mesa/main/externalobjects.c b/src/mesa/main/externalobjects.c
+index 7fdd4e3..9ebf18a 100644
+--- a/src/mesa/main/externalobjects.c
++++ b/src/mesa/main/externalobjects.c
+@@ -73,6 +73,7 @@ import_memoryobj_fd(struct gl_context *ctx,
+ #ifdef HAVE_LIBDRM
+       .modifier = DRM_FORMAT_MOD_INVALID,
+ #endif
++      .size = size,
+    };
+ 
+    obj->memory = screen->memobj_create_from_handle(screen,
+@@ -103,6 +104,7 @@ import_memoryobj_win32(struct gl_context *ctx,
+       .modifier = DRM_FORMAT_MOD_INVALID,
+ #endif
+       .name = name,
++      .size = size,
+    };
+ 
+    obj->memory = screen->memobj_create_from_handle(screen,

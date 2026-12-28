@@ -1,0 +1,356 @@
+#!/bin/sh
+# Build a VKD3D-Proton D3D12 component in isolation.
+# This never replaces Proton's pinned VKD3D-Proton DLLs.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/../../.." && pwd)
+# shellcheck source=scripts/lib/ensure-pinned-container-image
+. "$project_dir/scripts/lib/ensure-pinned-container-image"
+
+source_dir="$project_dir/build/upstream/vkd3d-proton-3.0.1"
+build_dir="$project_dir/build/build/vkd3d-proton-3.0.1-arm64ec"
+output_dir="$project_dir/build/runtime/vkd3d-proton-3.0.1-arm64ec"
+cross_file="$project_dir/tools/containers/vkd3d-proton-arm64ec.ini"
+llvm_readobj=/opt/homebrew/opt/llvm@15/bin/llvm-readobj
+revision=3b10bd7a7ec6a7347e616cf8bea59333afec2255
+patch_declarations=$(python3 "$project_dir/tools/lib/patch_manifest.py" emit build-vkd3d-proton-candidate)
+eval "$patch_declarations"
+checkpoint_patch_sha256=$(python3 "$project_dir/tools/lib/patch_identity.py" "$checkpoint_patch" | awk '{print $1}')
+version=3.0.1
+qualification_contract=vkd3d-proton-3.0.1-3b10bd7a
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+jobs=${PORTWYN_BUILD_JOBS:-2}
+overlap_patch=
+overlap_patch_sha256=none
+deadline_patch=
+stage_patch=
+stage_patch_sha256=none
+probe_patch=
+probe_patch_sha256=none
+deadline_patch_sha256=none
+arm64x_flags=
+abi=arm64ec-chpe
+pe_target=aarch64-windows
+lib_target=arm64ec-w64-mingw32
+mode=${1:-}
+enable_trace=auto
+usage='usage: build-vkd3d-proton-candidate [--present-diagnostic|--exp11|--exp11-i386|--exp11-counts|--exp11-join|--exp11-submit|--exp11-addresses|--exp11-bind-sets|--exp11-bind-sets-trace ABSOLUTE_RESULTS_DIR]'
+case "$mode" in
+    --present-diagnostic|--exp11|--exp11-i386|--exp11-counts|--exp11-join|--exp11-submit|--exp11-addresses|--exp11-bind-sets|--exp11-bind-sets-trace)
+    test "$#" = 2 || { echo "$usage" >&2; exit 2; }
+    diagnostic_root=$(python3 - "$project_dir/build/results" "$2" <<'PY'
+from pathlib import Path
+import sys
+base, output = map(Path, sys.argv[1:])
+assert output.is_absolute() and output.resolve().is_relative_to(base.resolve()) and output.resolve() != base.resolve()
+print(output.resolve())
+PY
+)
+    source_dir="$project_dir/build/upstream/proton/vkd3d-proton"
+    revision=212991fc2c266bc0d59f4c4ce8f80f7126508d71
+    version=3.0-portwyn-present-diagnostic
+    qualification_contract=portwyn-present-diagnostic-212991fc-default-off
+    build_dir="$diagnostic_root/build"
+    output_dir="$diagnostic_root/driver"
+    overlap_patch=$diagnostic_overlap_patch
+    overlap_patch_sha256=$diagnostic_overlap_patch_sha256
+    if test "$mode" != --present-diagnostic; then
+        source_dir="$project_dir/build/upstream/proton-exp11-candidate/vkd3d-proton"
+        revision=30b0eb9bc12dc9f40e1a33a2be8c87cf0846447b
+        version=proton-exp11
+        qualification_contract=portwyn-exp11-30b0eb9
+        sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:3a8199ffdd54c51f47e1b0d059e6fe583745214043f1f8c2e2e18377e72a3776
+        arm64x_flags=-marm64x
+        if test "$mode" = --exp11-i386; then
+            abi=i386
+            pe_target=i386-windows
+            lib_target=i386-w64-mingw32
+            arm64x_flags=
+            cross_file="$project_dir/tools/containers/vkd3d-proton-i386.ini"
+            build_dir="$diagnostic_root/build-i386"
+            output_dir="$diagnostic_root/driver-i386"
+            qualification_contract=portwyn-exp11-30b0eb9-i386
+        elif test "$mode" = --exp11-counts; then
+            qualification_contract=portwyn-exp11-30b0eb9-binding-diagnostic
+            build_dir="$diagnostic_root/build-counts"
+            output_dir="$diagnostic_root/driver-counts"
+            probe_patch=$count_bindings_patch
+            probe_patch_sha256=$count_bindings_patch_sha256
+        elif test "$mode" = --exp11-join; then
+            qualification_contract=portwyn-exp11-30b0eb9-adjacent-pushes
+            build_dir="$diagnostic_root/build-join"
+            output_dir="$diagnostic_root/driver-join"
+            probe_patch=$join_pushes_patch
+            probe_patch_sha256=$join_pushes_patch_sha256
+        elif test "$mode" = --exp11-submit; then
+            qualification_contract=portwyn-exp11-30b0eb9-submission-diagnostic
+            build_dir="$diagnostic_root/build-submit"
+            output_dir="$diagnostic_root/driver-submit"
+            probe_patch=$submission_trace_patch
+            probe_patch_sha256=$submission_trace_patch_sha256
+        elif test "$mode" = --exp11-addresses; then
+            qualification_contract=portwyn-exp11-30b0eb9-address-diagnostic
+            build_dir="$diagnostic_root/build-addresses"
+            output_dir="$diagnostic_root/driver-addresses"
+            probe_patch=$address_count_patch
+            probe_patch_sha256=$address_count_patch_sha256
+        elif test "$mode" = --exp11-bind-sets || test "$mode" = --exp11-bind-sets-trace; then
+            qualification_contract=portwyn-exp11-30b0eb9-bind-sets-experiment
+            build_dir="$diagnostic_root/build-bind-sets"
+            output_dir="$diagnostic_root/driver-bind-sets"
+            if test "$mode" = --exp11-bind-sets-trace; then
+                enable_trace=true
+                qualification_contract="$qualification_contract-trace"
+                build_dir="$build_dir-trace"
+                output_dir="$output_dir-trace"
+            fi
+            probe_patch=$bind_sets_patch
+            probe_patch_sha256=$bind_sets_patch_sha256
+        fi
+        if test -n "$probe_patch"; then
+            test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$probe_patch" | awk '{print $1}')" = "$probe_patch_sha256"
+        fi
+        overlap_patch=$exp11_overlap_patch
+        overlap_patch_sha256=$exp11_overlap_patch_sha256
+        deadline_patch=$exp11_deadline_patch
+        deadline_patch_sha256=$exp11_deadline_patch_sha256
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$deadline_patch" | awk '{print $1}')" = "$deadline_patch_sha256"
+        stage_patch=$exp11_stage_patch
+        stage_patch_sha256=$exp11_stage_patch_sha256
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$stage_patch" | awk '{print $1}')" = "$stage_patch_sha256"
+        test -e "$source_dir/.git" || { echo 'prepare the pinned Exp11 source and submodules first' >&2; exit 1; }
+    fi
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$overlap_patch" | awk '{print $1}')" = "$overlap_patch_sha256" || exit 1
+    ;;
+    '') test "$#" = 0 || { echo "$usage" >&2; exit 2; } ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
+
+case "$jobs" in
+    ''|*[!0-9]*|0)
+        printf '%s\n' 'PORTWYN_BUILD_JOBS must be a positive integer' >&2
+        exit 2
+        ;;
+esac
+for command in docker git rsync shasum; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+test -x "$llvm_readobj" || {
+    printf '%s\n' 'Homebrew llvm@15 is required for the PE audit' >&2
+    exit 1
+}
+test -f "$cross_file" || {
+    printf '%s\n' "missing $abi cross file: $cross_file" >&2
+    exit 1
+}
+ensure_pinned_container_image "$sdk"
+mkdir -p \
+    "$project_dir/build/upstream" \
+    "$project_dir/build/build" \
+    "$project_dir/build/runtime"
+
+if test ! -e "$source_dir/.git"; then
+    mkdir -p "$source_dir"
+    git -C "$source_dir" init -q
+    git -C "$source_dir" remote add origin https://github.com/HansKristian-Work/vkd3d-proton.git
+    git -C "$source_dir" fetch --depth 1 origin "$revision"
+    git -C "$source_dir" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+fi
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision" || {
+    printf '%s\n' "unexpected VKD3D-Proton revision in $source_dir; refusing to reset it" >&2
+    exit 1
+}
+if test "$mode" != --exp11 && test -z "$probe_patch"; then
+    git -C "$source_dir" submodule sync --recursive
+    git -C "$source_dir" submodule update --init --recursive --depth 1
+fi
+if test -n "$(git -C "$source_dir" status --porcelain --untracked-files=no --ignore-submodules=none)"; then
+    printf '%s\n' "modified dependency source: $source_dir" >&2
+    git -C "$source_dir" status --short --untracked-files=no --ignore-submodules=none >&2
+    exit 1
+fi
+if ! git -C "$source_dir" submodule status --recursive | awk 'substr($0, 1, 1) != " " { exit 1 }'; then
+    printf '%s\n' 'VKD3D-Proton submodules are not at the recorded revisions' >&2
+    exit 1
+fi
+
+source_date_epoch=$(git -C "$source_dir" show -s --format=%ct "$revision")
+cross_file_sha256=$(shasum -a 256 "$cross_file" | awk '{print $1}')
+profile_sha256=$(shasum -a 256 "$source_dir/VP_D3D12_VKD3D_PROTON_profile.json" | awk '{print $1}')
+builder_sha256=$(shasum -a 256 "$0" | awk '{print $1}')
+build_inputs=$(
+    {
+        printf '%s\n' \
+            "revision=$revision" \
+            "version=$version" \
+            "sdk=$sdk" \
+            "source_date_epoch=$source_date_epoch" \
+            "cross_file_sha256=$cross_file_sha256" \
+            "profile_sha256=$profile_sha256" \
+            "builder_sha256=$builder_sha256" \
+            "checkpoint_patch_sha256=$checkpoint_patch_sha256" \
+            "overlap_patch_sha256=$overlap_patch_sha256" \
+            "deadline_patch_sha256=$deadline_patch_sha256" \
+            "stage_patch_sha256=$stage_patch_sha256" \
+            "probe_patch_sha256=$probe_patch_sha256" \
+            "enable_trace=$enable_trace" \
+            "arm64x_flags=$arm64x_flags" \
+            "abi=$abi" \
+            'meson=--buildtype plain --strip -Denable_tests=false'
+        git -C "$source_dir" submodule status --recursive
+    } | shasum -a 256 | awk '{print $1}'
+)
+input_stamp="$build_dir/.portwyn-inputs"
+if test ! -f "$input_stamp" || test "$(cat "$input_stamp")" != "$build_inputs"; then
+    rm -rf "$build_dir"
+fi
+
+mkdir -p "$(dirname "$build_dir")" "$(dirname "$output_dir")"
+stage_source=$(mktemp -d "$(dirname "$build_dir")/vkd3d-source.XXXXXX")
+stage_output=$(mktemp -d "$(dirname "$output_dir")/vkd3d-stage.XXXXXX")
+cleanup() {
+    rm -rf "$stage_source" "$stage_output"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+rsync -a --exclude=.git "$source_dir/" "$stage_source/"
+# Give patch application an explicit source root independent of the enclosing
+# Portwyn worktree; verify the applied stack before handing it to the compiler.
+git -C "$stage_source" init -q
+git -C "$stage_source" apply --check "$checkpoint_patch"
+git -C "$stage_source" apply "$checkpoint_patch"
+git -C "$stage_source" apply --reverse --check "$checkpoint_patch"
+if test -n "$overlap_patch"; then
+    git -C "$stage_source" apply --check "$overlap_patch"
+    git -C "$stage_source" apply "$overlap_patch"
+    git -C "$stage_source" apply --reverse --check "$overlap_patch"
+fi
+if test -n "$deadline_patch"; then
+    git -C "$stage_source" apply --check "$deadline_patch"
+    git -C "$stage_source" apply "$deadline_patch"
+    git -C "$stage_source" apply --reverse --check "$deadline_patch"
+fi
+if test -n "$stage_patch"; then
+    git -C "$stage_source" apply --check "$stage_patch"
+    git -C "$stage_source" apply "$stage_patch"
+    git -C "$stage_source" apply --reverse --check "$stage_patch"
+fi
+if test -n "$probe_patch"; then
+    git -C "$stage_source" apply --check "$probe_patch"
+    git -C "$stage_source" apply "$probe_patch"
+    git -C "$stage_source" apply --reverse --check "$probe_patch"
+fi
+mkdir -p "$build_dir"
+
+build_log="$build_dir/build.log"
+docker run --rm --platform linux/arm64 --cpus "$jobs" --memory 4g \
+    --env JOBS="$jobs" \
+    --env ENABLE_TRACE="$enable_trace" \
+    --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+    --env TZ=UTC \
+    --env LC_ALL=C \
+    --env ARM64X_FLAGS="$arm64x_flags" \
+    --env PE_TARGET="$pe_target" --env LIB_TARGET="$lib_target" \
+    --volume "$stage_source:/source:ro" \
+    --volume "$build_dir:/build" \
+    --volume "$stage_output:/out" \
+    --volume "$cross_file:/cross.ini:ro" \
+    "$sdk" sh -ec '
+        if test ! -f /build/build.ninja; then
+            set -- --cross-file /cross.ini
+            if test -n "$ARM64X_FLAGS"; then
+                quote=$(printf "\\047")
+                sed -e "/^c_args/s/\]$/, $quote$ARM64X_FLAGS$quote]/" \
+                    -e "/^cpp_args/s/\]$/, $quote$ARM64X_FLAGS$quote]/" /cross.ini >/tmp/portwyn-arm64x.ini
+                set -- --cross-file /tmp/portwyn-arm64x.ini \
+                    -Dc_link_args="$ARM64X_FLAGS" -Dcpp_link_args="$ARM64X_FLAGS"
+            fi
+            if test "$ENABLE_TRACE" = true; then
+                set -- "$@" -Denable_trace=true
+            fi
+            meson setup /build /source "$@" \
+                --prefix /out \
+                --bindir "lib/wine/vkd3d-proton/$PE_TARGET" \
+                --libdir "lib/$LIB_TARGET" \
+                --buildtype plain --strip --wrap-mode=nodownload \
+                -Denable_tests=false
+        fi
+        meson compile -C /build -j "$JOBS"
+        meson install -C /build --no-rebuild
+    ' >"$build_log" 2>&1 || {
+        tail -n 100 "$build_log" >&2
+        exit 1
+    }
+printf '%s\n' "$build_inputs" > "$input_stamp"
+
+dll_path="lib/wine/vkd3d-proton/$pe_target"
+dll_dir="$stage_output/$dll_path"
+for dll in d3d12.dll d3d12core.dll; do
+    artifact="$dll_dir/$dll"
+    test -s "$artifact" || {
+        printf '%s\n' "candidate build did not install $dll" >&2
+        exit 1
+    }
+    if test "$abi" = i386; then
+        headers=$("$llvm_readobj" --file-headers "$artifact")
+        if ! printf '%s\n' "$headers" | grep -q 'Machine: IMAGE_FILE_MACHINE_I386 ' ||
+           ! printf '%s\n' "$headers" | grep -q 'IMAGE_FILE_DLL '; then
+            printf '%s\n' "candidate $dll is not an i386 DLL" >&2
+            exit 1
+        fi
+    else
+        "$llvm_readobj" --coff-load-config "$artifact" | grep -Eq \
+        'CHPEMetadataPointer: 0x[1-9A-Fa-f][0-9A-Fa-f]*' || {
+            printf '%s\n' "candidate $dll is not an ARM64EC/CHPE image" >&2
+            exit 1
+        }
+    fi
+done
+if test -n "$stage_patch"; then
+    grep -aFq 'PORTWYN_VKD3D_STAGE_CACHE' "$dll_dir/d3d12core.dll" || {
+        echo 'missing shader reuse switch in the Exp11 candidate' >&2
+        exit 1
+    }
+fi
+if test -n "$overlap_patch"; then
+    strings "$dll_dir/d3d12core.dll" | grep -q 'PORTWYN_PRESENT_COMPLETE' || {
+        echo 'diagnostic DLL is missing present instrumentation; refusing to publish' >&2
+        exit 1
+    }
+fi
+install -m 0644 "$source_dir/LICENSE" "$stage_output/LICENSE"
+install -m 0644 "$source_dir/VP_D3D12_VKD3D_PROTON_profile.json" \
+    "$stage_output/VP_D3D12_VKD3D_PROTON_profile.json"
+{
+    printf 'vkd3d_version=%s\n' "$version"
+    printf 'vkd3d_revision=%s\n' "$revision"
+    printf 'checkpoint_patch_sha256=%s\n' "$checkpoint_patch_sha256"
+    printf 'overlap_patch_sha256=%s\n' "$overlap_patch_sha256"
+    printf 'deadline_patch_sha256=%s\n' "$deadline_patch_sha256"
+    printf 'stage_patch_sha256=%s\n' "$stage_patch_sha256"
+    printf 'probe_patch_sha256=%s\n' "$probe_patch_sha256"
+    printf 'abi=%s\n' "$abi"
+    printf 'status=experimental-upstream-d3d12-candidate\n'
+    printf 'qualification_contract=%s\n' "$qualification_contract"
+    printf 'sdk=%s\n' "$sdk"
+    printf 'source_date_epoch=%s\n' "$source_date_epoch"
+    printf 'build_inputs_sha256=%s\n' "$build_inputs"
+    printf 'cross_file_sha256=%s\n' "$cross_file_sha256"
+    printf 'vulkan_profile_sha256=%s\n' "$profile_sha256"
+    printf 'builder_sha256=%s\n' "$builder_sha256"
+    git -C "$source_dir" submodule status --recursive
+} > "$stage_output/build.lock"
+(
+    cd "$stage_output"
+    shasum -a 256 "$dll_path/d3d12.dll" "$dll_path/d3d12core.dll" > artifacts.sha256
+)
+
+rm -rf "$output_dir"
+mv "$stage_output" "$output_dir"
+stage_output=''
+file "$output_dir/$dll_path/d3d12.dll" "$output_dir/$dll_path/d3d12core.dll"
+cat "$output_dir/artifacts.sha256"
+printf '%s\n' "built isolated VKD3D-Proton $version $abi candidate in $output_dir"

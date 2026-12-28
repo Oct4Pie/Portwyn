@@ -1,0 +1,28 @@
+Subject: vkr: contain failed command buffers when the guest skips the reply
+
+Base: virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0064.
+Upstream: https://gitlab.freedesktop.org/virgl/virglrenderer/-/blob/b8fcefb946ad/src/venus/vkr_command_buffer.c
+Upstream: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1045
+
+Venus sends EndCommandBuffer without a reply. If the driver reports a
+recording error (for example a refused geometry heap) the guest can still
+submit that invalid buffer and see a blank frame. Use the existing
+per-device loss path for an error the guest cannot observe. Synchronous
+callers can handle a recoverable error themselves.
+
+diff --git a/src/venus/vkr_command_buffer.c b/src/venus/vkr_command_buffer.c
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -156,7 +156,11 @@ vkr_dispatch_vkEndCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
+       return;
+    }
+    args->ret = vk->EndCommandBuffer(args->commandBuffer);
+-   if (args->ret == VK_ERROR_DEVICE_LOST &&
++   const struct vkr_cs_decoder *dec = (const void *)dispatch->decoder;
++   /* No reply means the guest will assume the recording succeeded. */
++   const bool failed_async = args->ret < VK_SUCCESS &&
++      !(dec->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT);
++   if ((args->ret == VK_ERROR_DEVICE_LOST || failed_async) &&
+        !atomic_exchange(&cmd->device->pipeline_failed, true)) {
+       struct vkr_context *ctx = dispatch->data;
+       char line[256];

@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$repo_dir"
+
+cargo build -p portwyn-renderer -p portwyn-vmm -p portwyn-cli
+target/debug/portwyn-vmm renderer-smoke \
+  --renderer target/debug/portwyn-renderer \
+  --verify-crash-isolation
+target/debug/portwyn host audit \
+  target/debug/portwyn-vmm \
+  target/debug/portwyn-renderer

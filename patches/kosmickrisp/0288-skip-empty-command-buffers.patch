@@ -1,0 +1,66 @@
+Subject: kk: don't commit command buffers without encoders
+
+They cost a commit and a completion for no work.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0287.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -487,6 +487,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+          goto fail_allocator;
+    }
+    mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator);
++   cmd->has_encoders = false;
+    cmd->vertex_sync_at_end = false;
+    cmd->vertex_buffer_writes = false;
+    cmd->vertex_images_written = true;
+@@ -570,6 +571,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+ 
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
++   cmd->has_encoders = true;
+    /* The next draw can rewrite the descriptor before this encoder ends. */
+    state->render.encoder_dummy_mask = state->render.dummy_mask;
+    kk_es_add(KK_ES_RENDER_ENCODERS);
+@@ -652,6 +654,7 @@ cs_get_compute_at(struct kk_cmd_buffer *cmd, const char *site, bool direct)
+          memset(&cmd->overlap, 0, sizeof(cmd->overlap));
+       kk_es_add(KK_ES_COMPUTE_ENCODERS);
+       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
++      cmd->has_encoders = true;
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+       kk_encoder_update_debug(cmd, cmd->metal.compute);
+       kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.compute);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -339,6 +339,8 @@ struct kk_cmd_buffer {
+    bool vertex_images_written;
+    /* This render encoder's vertex stage waits for all earlier work. */
+    bool vertex_writes_ordered;
++   /* Set by the first encoder. Without one there is nothing to commit. */
++   bool has_encoders;
+    /* Bumped whenever an input of kk_msc_bind_draw may have changed. */
+    uint32_t msc_bind_gen;
+    /* Bumped when only graphics push constants changed. */
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -117,7 +117,7 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
+ static bool
+ kk_cmd_buffer_has_work(struct kk_cmd_buffer *cmd)
+ {
+-   return cmd->metal.cmd_buf;
++   return cmd->metal.cmd_buf && cmd->has_encoders;
+ }
+ 
+ static void
+@@ -339,7 +339,7 @@ kk_queue_submit_work(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+       bool observed = dev->msc && kk_msc_observed_enabled();
+       if (observed) simple_mtx_lock(&dev->msc->observed_lock);
+       bool stale = observed && cmd_buffer->msc_recorded_emulation != kk_msc_observed_state(dev);
+-      if (cmd_buffer->submitted || stale) {
++      if ((cmd_buffer->submitted || stale) && kk_cmd_buffer_has_work(cmd_buffer)) {
+          if (observed) simple_mtx_unlock(&dev->msc->observed_lock);
+          if (stale && !cmd_buffer->msc_stale_submit_logged) {
+             cmd_buffer->msc_stale_submit_logged = true;

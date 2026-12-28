@@ -1,0 +1,26 @@
+Subject: [UPSTREAM] Remove stale RWX intervals on protection changes
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0037
+Upstream: https://github.com/FEX-Emu/FEX/pull/6248, 55cb323e67 (open)
+
+A write to code the program had made read-only was allowed instead of raising
+an exception. Test left out.
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 511c8d1..c080899 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -64,9 +64,13 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+       if (EffectiveRWX) {
+         LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", AlignedBase, AlignedBase + AlignedSize);
+         RWXIntervals.Insert(ProtInterval);
++      } else {
++        RWXIntervals.Remove(ProtInterval);
+       }
+       if (DEPDisabled && !HasExec) {
+         DEPPromotedIntervals.Insert(ProtInterval);
++      } else if (DEPDisabled) {
++        DEPPromotedIntervals.Remove(ProtInterval);
+       }
+       return true;
+     } else if (XIntervals.Intersect(ProtInterval)) {

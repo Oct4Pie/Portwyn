@@ -1,0 +1,414 @@
+Check query, binding, descriptor and push constant ranges.
+
+These values come from the guest and were used unchecked, so a bad one could
+write outside MoltenVK's memory. Refuse or ignore the call. Descriptor writes
+may still run on into the following bindings, as Vulkan allows. Each check
+runs once per call or per descriptor write.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0054.
+Upstream main (5189f8de86ec365860f63bf1da736815cfaea5cd, 2026-10-13) has no such
+checks, and no report or pull request was found.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdQueries.h b/MoltenVK/MoltenVK/Commands/MVKCmdQueries.h
+index 20fee65..5b0641e 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdQueries.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdQueries.h
+@@ -36,6 +36,8 @@ public:
+ 						uint32_t query);
+ 
+ protected:
++	bool getQueryInMetalPass(MVKCommandEncoder* cmdEncoder, uint32_t& query);
++
+     MVKQueryPool* _queryPool;
+     uint32_t _query;
+ };
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdQueries.mm b/MoltenVK/MoltenVK/Commands/MVKCmdQueries.mm
+index 878c2b7..0caad03 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdQueries.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdQueries.mm
+@@ -34,6 +34,23 @@ VkResult MVKCmdQuery::setContent(MVKCommandBuffer* cmdBuff,
+ 	return VK_SUCCESS;
+ }
+ 
++// In a multiview render pass, multiple queries are produced, one for each view.
++// Therefore, when encoding, we must offset the query by the number of views already
++// drawn in all previous Metal passes.
++// Returns false if the pool does not contain the queries.
++bool MVKCmdQuery::getQueryInMetalPass(MVKCommandEncoder* cmdEncoder, uint32_t& query) {
++	uint32_t passIdx = cmdEncoder->getMultiviewPassIndex();
++	uint32_t queryCount = 1;
++	query = _query;
++	if (cmdEncoder->isInRenderPass()) {
++		queryCount = std::max(cmdEncoder->getSubpass()->getViewCountInMetalPass(passIdx), 1u);
++	}
++	if (passIdx > 0) {
++		query += cmdEncoder->getSubpass()->getViewCountUpToMetalPass(passIdx - 1);
++	}
++	return _queryPool->clampQueryCount(query, queryCount) == queryCount;
++}
++
+ 
+ #pragma mark -
+ #pragma mark MVKCmdBeginQuery
+@@ -52,12 +69,8 @@ VkResult MVKCmdBeginQuery::setContent(MVKCommandBuffer* cmdBuff,
+ }
+ 
+ void MVKCmdBeginQuery::encode(MVKCommandEncoder* cmdEncoder) {
+-    // In a multiview render pass, multiple queries are produced, one for each view.
+-    // Therefore, when encoding, we must offset the query by the number of views already
+-    // drawn in all previous Metal passes.
+-    uint32_t query = _query;
+-    if (cmdEncoder->getMultiviewPassIndex() > 0)
+-        query += cmdEncoder->getSubpass()->getViewCountUpToMetalPass(cmdEncoder->getMultiviewPassIndex() - 1);
++    uint32_t query;
++    if ( !getQueryInMetalPass(cmdEncoder, query) ) { return; }
+     _queryPool->beginQuery(query, _flags, cmdEncoder);
+ }
+ 
+@@ -66,9 +79,8 @@ void MVKCmdBeginQuery::encode(MVKCommandEncoder* cmdEncoder) {
+ #pragma mark MVKCmdEndQuery
+ 
+ void MVKCmdEndQuery::encode(MVKCommandEncoder* cmdEncoder) {
+-    uint32_t query = _query;
+-    if (cmdEncoder->getMultiviewPassIndex() > 0)
+-        query += cmdEncoder->getSubpass()->getViewCountUpToMetalPass(cmdEncoder->getMultiviewPassIndex() - 1);
++    uint32_t query;
++    if ( !getQueryInMetalPass(cmdEncoder, query) ) { return; }
+     _queryPool->endQuery(query, cmdEncoder);
+ }
+ 
+@@ -91,9 +103,8 @@ VkResult MVKCmdWriteTimestamp::setContent(MVKCommandBuffer* cmdBuff,
+ }
+ 
+ void MVKCmdWriteTimestamp::encode(MVKCommandEncoder* cmdEncoder) {
+-    uint32_t query = _query;
+-    if (cmdEncoder->getMultiviewPassIndex() > 0)
+-        query += cmdEncoder->getSubpass()->getViewCountUpToMetalPass(cmdEncoder->getMultiviewPassIndex() - 1);
++    uint32_t query;
++    if ( !getQueryInMetalPass(cmdEncoder, query) ) { return; }
+     _queryPool->endQuery(query, cmdEncoder);
+ }
+ 
+@@ -108,12 +119,13 @@ VkResult MVKCmdResetQueryPool::setContent(MVKCommandBuffer* cmdBuff,
+ 
+ 	VkResult rslt = MVKCmdQuery::setContent(cmdBuff, queryPool, firstQuery);
+ 
+-	_queryCount = queryCount;
++	_queryCount = _queryPool->clampQueryCount(firstQuery, queryCount);
+ 
+ 	return rslt;
+ }
+ 
+ void MVKCmdResetQueryPool::encode(MVKCommandEncoder* cmdEncoder) {
++    if (_queryCount == 0) { return; }
+     cmdEncoder->resetQueries(_queryPool, _query, _queryCount);
+     _queryPool->resetResults(_query, _queryCount, cmdEncoder);
+ }
+@@ -133,7 +145,7 @@ VkResult MVKCmdCopyQueryPoolResults::setContent(MVKCommandBuffer* cmdBuff,
+ 
+ 	VkResult rslt = MVKCmdQuery::setContent(cmdBuff, queryPool, firstQuery);
+ 
+-	_queryCount = queryCount;
++	_queryCount = _queryPool->clampQueryCount(firstQuery, queryCount);
+     _destBuffer = (MVKBuffer*) destBuffer;
+     _destOffset = destOffset;
+     _destStride = destStride;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index ffbb672..af75fc7 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -1968,6 +1968,7 @@ void MVKCommandEncoderState::bindComputePipeline(MVKComputePipeline* pipeline) {
+ }
+ 
+ void MVKCommandEncoderState::pushConstants(uint32_t offset, uint32_t size, const void* data) {
++	if (offset > kMVKMaxPushConstantsSize || size > kMVKMaxPushConstantsSize - offset) { return; }
+ 	mvkEnsureSize(_vkShared._pushConstants, offset + size);
+ 	memcpy(_vkShared._pushConstants.data() + offset, data, size);
+ 	invalidateImplicitBuffer(*this, VK_PIPELINE_BIND_POINT_ALL, MVKNonVolatileImplicitBuffer::PushConstant);
+@@ -1985,6 +1986,14 @@ void MVKCommandEncoderState::bindDescriptorSets(
+   MVKDescriptorSet*const* sets,
+   uint32_t dynamicOffsetCount,
+   const uint32_t* dynamicOffsets) {
++	size_t layoutSetCount = layout->getDescriptorSetCount();
++	if (firstSet > layoutSetCount || setCount > layoutSetCount - firstSet) { return; }
++	uint64_t neededOffsetCount = 0;
++	for (uint32_t i = 0; i < setCount; i++) {
++		if (sets[i]) { neededOffsetCount += layout->getDescriptorSetLayout(firstSet + i)->dynamicOffsetCount(sets[i]->variableDescriptorCount); }
++	}
++	if (neededOffsetCount > dynamicOffsetCount) { return; }
++
+ 	auto affected = MVKStaticBitSet<kMVKMaxDescriptorSetCount>::range(firstSet, firstSet + setCount);
+ 	applyToActiveMTLState(bindPoint, [affected](auto& mtl){
+ 		invalidateDescriptorSetImplicitBuffers(mtl);
+@@ -2008,7 +2017,7 @@ MVKVulkanCommonEncoderState* MVKCommandEncoderState::getVkEncoderState(VkPipelin
+ }
+ 
+ void MVKCommandEncoderState::pushDescriptorSet(VkPipelineBindPoint bindPoint, MVKPipelineLayout* layout, uint32_t set, uint32_t writeCount, const VkWriteDescriptorSet* writes) {
+-	assert(layout->pushDescriptor() == set);
++	if ( !layout->hasPushDescriptor() || layout->pushDescriptor() != set ) { return; }
+ 	if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+ 		MVKDescriptorSetLayout* dsl = layout->getDescriptorSetLayout(set);
+ 		_vkGraphics.ensurePushDescriptorSize(dsl->cpuSize());
+@@ -2026,7 +2035,7 @@ void MVKCommandEncoderState::pushDescriptorSet(VkPipelineBindPoint bindPoint, MV
+ }
+ 
+ void MVKCommandEncoderState::pushDescriptorSet(MVKDescriptorUpdateTemplate* updateTemplate, MVKPipelineLayout* layout, uint32_t set, const void* data) {
+-	assert(layout->pushDescriptor() == set);
++	if ( !layout->hasPushDescriptor() || layout->pushDescriptor() != set ) { return; }
+ 	VkPipelineBindPoint bindPoint = updateTemplate->getBindPoint();
+ 	if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+ 		MVKDescriptorSetLayout* dsl = layout->getDescriptorSetLayout(set);
+@@ -2045,7 +2054,9 @@ void MVKCommandEncoderState::pushDescriptorSet(MVKDescriptorUpdateTemplate* upda
+ }
+ 
+ void MVKCommandEncoderState::bindVertexBuffers(uint32_t firstBinding, MVKArrayRef<const MVKVertexMTLBufferBinding> buffers) {
+-	mvkCopy(&_vkGraphics._vertexBuffers[firstBinding], buffers.data(), buffers.size());
++	if (firstBinding >= kMVKMaxBufferCount) { return; }
++	size_t count = std::min<size_t>(buffers.size(), kMVKMaxBufferCount - firstBinding);
++	mvkCopy(&_vkGraphics._vertexBuffers[firstBinding], buffers.data(), count);
+ }
+ 
+ void MVKCommandEncoderState::bindIndexBuffer(const MVKIndexMTLBufferBinding& buffer) {
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
+index 8ddda8d..5dcf2ef 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
+@@ -571,6 +571,18 @@ MVKDescriptorSetLayout* MVKDescriptorSetLayout::Create(MVKDevice* device, const
+ 	bool needsSizeBuf = false;
+ 	bool hasAnyBindings = false;
+ 
++	// Sizes and offsets are 32-bit. No descriptor needs more than 64 bytes, including its auxiliary data.
++	uint64_t maxSize = 0;
++	for (const auto& bind : MVKArrayRef(pCreateInfo->pBindings, numBindings)) {
++		maxSize += (uint64_t(bind.descriptorCount) + 1) * 64;
++	}
++	if (maxSize > UINT32_MAX) {
++		VkDescriptorSetLayoutCreateInfo emptyInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
++		MVKDescriptorSetLayout* ret = Create(device, &emptyInfo);
++		ret->setConfigurationResult(ret->reportError(VK_ERROR_OUT_OF_HOST_MEMORY, "vkCreateDescriptorSetLayout(): Too many descriptors."));
++		return ret;
++	}
++
+ 	MVKArgumentBufferMode argBufMode = pickArgumentBufferMode(device, pCreateInfo);
+ 
+ 	for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+@@ -1410,6 +1422,45 @@ static void writeDescriptorSetCPUBufferDispatch(
+ 	}
+ }
+ 
++/**
++ * Returns the given binding, or null if it is not in the layout or `count` descriptors from `start` don't fit in the set.
++ * The range may run on into the following bindings, if they match.
++ */
++static inline const MVKDescriptorBinding* getBindingForRange(
++	const MVKDescriptorSetLayout* layout, uint32_t variableCount,
++	uint32_t binding, uint32_t start, uint32_t count)
++{
++	auto bindings = layout->bindings();
++	size_t idx = layout->getBindingIndex(binding);
++	if (idx >= bindings.size() || !bindings[idx].descriptorCount) { return nullptr; }
++
++	const MVKDescriptorBinding& first = bindings[idx];
++	uint64_t needed = uint64_t(start) + count;
++	uint32_t available = first.isVariable() ? variableCount : first.descriptorCount;
++	while (needed > available) {
++		needed -= available;
++		do {
++			if (++idx >= bindings.size()) { return nullptr; }
++		} while (!bindings[idx].descriptorCount);
++		const MVKDescriptorBinding& next = bindings[idx];
++		if (next.descriptorType != first.descriptorType || next.cpuLayout != first.cpuLayout || next.gpuLayout != first.gpuLayout ||
++			next.hasImmutableSamplers() != first.hasImmutableSamplers()) { return nullptr; }
++		available = next.isVariable() ? variableCount : next.descriptorCount;
++	}
++	return &first;
++}
++
++/** As above, and also returns null if the binding is written from another kind of data. */
++static inline const MVKDescriptorBinding* getBindingForWrite(
++	const MVKDescriptorSetLayout* layout, uint32_t variableCount,
++	uint32_t binding, VkDescriptorType type, uint32_t start, uint32_t count)
++{
++	auto* res = getBindingForRange(layout, variableCount, binding, start, count);
++	if (!res || res->descriptorType == type) { return res; }
++	auto source = getDescriptorUpdateSourceType(type);
++	return source != MVKDescriptorUpdateSourceType::Unsupported && source == getDescriptorUpdateSourceType(res->descriptorType) ? res : nullptr;
++}
++
+ static void writeDescriptorSetBinding(
+ 	const MVKDescriptorSetLayout* layout,
+ 	const MVKDescriptorBinding* binding, const MVKDescriptorSet* set, id<MTLArgumentEncoder> enc,
+@@ -1784,7 +1835,9 @@ void mvkUpdateDescriptorSets(uint32_t numWrites, const VkWriteDescriptorSet* pDe
+ 			continue;
+ 		MVKDescriptorSet* set = reinterpret_cast<MVKDescriptorSet*>(write.dstSet);
+ 		const MVKDescriptorSetLayout* layout = set->layout;
+-		const MVKDescriptorBinding* binding = layout->getBinding(write.dstBinding);
++		const MVKDescriptorBinding* binding = getBindingForWrite(layout, set->variableDescriptorCount, write.dstBinding, write.descriptorType, write.dstArrayElement, write.descriptorCount);
++		if (!binding)
++			continue;
+ 		id<MTLArgumentEncoder> enc = nullptr;
+ 		if (layout->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
+ 			enc = set->argEnc->getEncoder();
+@@ -1802,8 +1855,11 @@ void mvkUpdateDescriptorSets(uint32_t numWrites, const VkWriteDescriptorSet* pDe
+ 		assert(srcSet->layout->argBufMode() == dstSet->layout->argBufMode());
+ 		const MVKDescriptorSetLayout* srcLayout = srcSet->layout;
+ 		const MVKDescriptorSetLayout* dstLayout = dstSet->layout;
+-		const MVKDescriptorBinding* srcBinding = srcLayout->getBinding(copy.srcBinding);
+-		const MVKDescriptorBinding* dstBinding = dstLayout->getBinding(copy.dstBinding);
++		const MVKDescriptorBinding* srcBinding = getBindingForRange(srcLayout, srcSet->variableDescriptorCount, copy.srcBinding, copy.srcArrayElement, copy.descriptorCount);
++		const MVKDescriptorBinding* dstBinding = getBindingForRange(dstLayout, dstSet->variableDescriptorCount, copy.dstBinding, copy.dstArrayElement, copy.descriptorCount);
++		if (!srcBinding || !dstBinding || srcBinding->descriptorType != dstBinding->descriptorType ||
++			srcBinding->cpuLayout != dstBinding->cpuLayout || srcBinding->gpuLayout != dstBinding->gpuLayout)
++			continue;
+ 		id<MTLArgumentEncoder> srcEnc = nullptr;
+ 		id<MTLArgumentEncoder> dstEnc = nullptr;
+ 		if (dstLayout->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
+@@ -1866,7 +1922,9 @@ void mvkUpdateDescriptorSetWithTemplate(VkDescriptorSet set, VkDescriptorUpdateT
+ 		const VkDescriptorUpdateTemplateEntry* pEntry = pTemplate->getEntry(i);
+ 		const char* pCurData = static_cast<const char*>(pData) + pEntry->offset;
+ 
+-		const MVKDescriptorBinding* binding = layout->getBinding(pEntry->dstBinding);
++		const MVKDescriptorBinding* binding = getBindingForWrite(layout, dstSet->variableDescriptorCount, pEntry->dstBinding, pEntry->descriptorType, pEntry->dstArrayElement, pEntry->descriptorCount);
++		if (!binding)
++			continue;
+ 		MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(pEntry->descriptorType);
+ 		writeDescriptorSetBinding(layout, binding, dstSet, enc, pCurData, type, pEntry->stride, pEntry->dstArrayElement, pEntry->descriptorCount);
+ 	}
+@@ -1882,7 +1940,9 @@ void mvkPushDescriptorSet(void* dst, MVKDescriptorSetLayout* layout, uint32_t wr
+ 		if (!src)
+ 			continue;
+ 
+-		const MVKDescriptorBinding* binding = layout->getBinding(write.dstBinding);
++		const MVKDescriptorBinding* binding = getBindingForWrite(layout, 0, write.dstBinding, write.descriptorType, write.dstArrayElement, write.descriptorCount);
++		if (!binding)
++			continue;
+ 		char* target = static_cast<char*>(dst) + binding->cpuOffset;
+ 		writeDescriptorSetCPUBufferDispatch(layout, *binding, target, src, stride, type, write.dstArrayElement, write.descriptorCount);
+ 	}
+@@ -1895,7 +1955,9 @@ void mvkPushDescriptorSetTemplate(void* dst, MVKDescriptorSetLayout* layout, MVK
+ 		const VkDescriptorUpdateTemplateEntry* pEntry = updateTemplate->getEntry(i);
+ 		const char* pCurData = static_cast<const char*>(pData) + pEntry->offset;
+ 
+-		const MVKDescriptorBinding* binding = layout->getBinding(pEntry->dstBinding);
++		const MVKDescriptorBinding* binding = getBindingForWrite(layout, 0, pEntry->dstBinding, pEntry->descriptorType, pEntry->dstArrayElement, pEntry->descriptorCount);
++		if (!binding)
++			continue;
+ 		MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(pEntry->descriptorType);
+ 		char* target = static_cast<char*>(dst) + binding->cpuOffset;
+ 		writeDescriptorSetCPUBufferDispatch(layout, *binding, target, pCurData, pEntry->stride, type, pEntry->dstArrayElement, pEntry->descriptorCount);
+@@ -2086,7 +2148,10 @@ VkResult MVKDescriptorPool::allocateDescriptorSets(const VkDescriptorSetAllocate
+ 		if (!mvkDSL->isPushDescriptorSetLayout()) {
+ 			if (MVKDescriptorSet* set = allocateDescriptorSet()) {
+ 				pDescriptorSets[dsIdx] = reinterpret_cast<VkDescriptorSet>(set);
+-				VkResult res = initDescriptorSet(mvkDSL, (pVarDescCounts ? pVarDescCounts[dsIdx] : 0), set);
++				auto bindings = mvkDSL->bindings();
++				bool isVariable = pVarDescCounts && bindings.size() && bindings.back().isVariable();
++				uint32_t varDescCount = isVariable ? std::min(pVarDescCounts[dsIdx], bindings.back().descriptorCount) : 0;
++				VkResult res = initDescriptorSet(mvkDSL, varDescCount, set);
+ 				if (res != VK_SUCCESS) {
+ 					// initDescriptorSet may partially fill the descriptor set if it fails, so free that too
+ 					freeDescriptorSets(dsIdx + 1, pDescriptorSets);
+@@ -2111,7 +2176,7 @@ static std::optional<std::pair<uint32_t, uint32_t>> allocate(bool freeAllowed, M
+ 	if (freeAllowed && freeList.freeSize() >= size)
+ 		if (auto alloc = freeList.get(size, size))
+ 			return alloc;
+-	if (bumpCur + size <= bumpEnd) {
++	if (size <= bumpEnd - bumpCur) {
+ 		auto res = std::pair<uint32_t, uint32_t>(bumpCur, size);
+ 		bumpCur += size;
+ 		return res;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+index 49717e1..9899c35 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+@@ -88,6 +88,7 @@ static constexpr uint32_t   kMVKMaxSwapchainImageCount = 3;
+ static constexpr uint32_t   kMVKMaxColorAttachmentCount = 8;
+ static constexpr uint32_t   kMVKMaxViewportScissorCount = 16;
+ static constexpr uint32_t   kMVKMaxDescriptorSetCount = SPIRV_CROSS_NAMESPACE::kMaxArgumentBuffers;
++static constexpr uint32_t   kMVKMaxPushConstantsSize = 4 * KIBI;
+ static constexpr uint32_t   kMVKMaxTextureCount = 128; // Maximum value across all GPUs in Metal feature set tables
+ static constexpr uint32_t   kMVKMaxBufferCount = 31;
+ static constexpr uint32_t   kMVKMaxSamplerCount = 16;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index d1ac03c..729d169 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -2931,7 +2931,7 @@ void MVKPhysicalDevice::initLimits() {
+ 		_properties.limits.maxUniformBufferRange = (64 * KIBI);
+ 	}
+ 	_properties.limits.maxStorageBufferRange = (uint32_t)min(_metalFeatures.maxMTLBufferSize, (VkDeviceSize)std::numeric_limits<uint32_t>::max());
+-	_properties.limits.maxPushConstantsSize = (4 * KIBI);
++	_properties.limits.maxPushConstantsSize = kMVKMaxPushConstantsSize;
+ 
+     _properties.limits.minMemoryMapAlignment = max(_metalFeatures.mtlBufferAlignment, (VkDeviceSize)64);	// Vulkan spec requires MIN of 64
+     _properties.limits.minUniformBufferOffsetAlignment = _metalFeatures.mtlBufferAlignment;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 91dc781..9616804 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -365,8 +365,15 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
+ 		dsl = emptyLayout;
+ 	}
+ 	auto setLayouts = ret->getDescriptorSetLayouts();
++	if (setLayouts.size() > kMVKMaxDescriptorSetCount) {
++		ret->setConfigurationResult(ret->reportError(VK_ERROR_INITIALIZATION_FAILED, "vkCreatePipelineLayout(): Too many descriptor sets."));
++	}
+ 
+ 	for (const VkPushConstantRange& range : MVKArrayRef(pCreateInfo->pPushConstantRanges, pCreateInfo->pushConstantRangeCount)) {
++		if (range.offset > kMVKMaxPushConstantsSize || range.size > kMVKMaxPushConstantsSize - range.offset) {
++			ret->setConfigurationResult(ret->reportError(VK_ERROR_INITIALIZATION_FAILED, "vkCreatePipelineLayout(): Push constant range is too large."));
++			continue;
++		}
+ 		ret->_pushConstantStages |= range.stageFlags;
+ 		ret->_pushConstantsLength = std::max(ret->_pushConstantsLength, range.offset + range.size);
+ 	}
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueryPool.h b/MoltenVK/MoltenVK/GPUObjects/MVKQueryPool.h
+index b724cbb..7531133 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueryPool.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueryPool.h
+@@ -92,6 +92,12 @@ public:
+     /** Called from the MVKCmdBeginQuery command when it is added to the command buffer */
+     virtual void beginQueryAddedTo(uint32_t query, MVKCommandBuffer* cmdBuffer) {};
+ 
++	/** Returns how many of the queryCount queries starting at firstQuery exist in this pool. */
++	uint32_t clampQueryCount(uint32_t firstQuery, uint32_t queryCount) const {
++		uint32_t poolCount = static_cast<uint32_t>(_availability.size());
++		return firstQuery < poolCount ? std::min(queryCount, poolCount - firstQuery) : 0;
++	}
++
+     /** Returns whether queryCount queries starting at firstQuery are available on the device. */
+     bool areQueriesDeviceAvailable(uint32_t firstQuery, uint32_t queryCount);
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueryPool.mm b/MoltenVK/MoltenVK/GPUObjects/MVKQueryPool.mm
+index 428a51f..8a057a3 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueryPool.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueryPool.mm
+@@ -77,6 +77,14 @@ VkResult MVKQueryPool::getResults(uint32_t firstQuery,
+ 								  VkDeviceSize stride,
+ 								  VkQueryResultFlags flags) {
+ 	if (_device->getConfigurationResult() != VK_SUCCESS) { return _device->getConfigurationResult(); }
++	if (queryCount == 0) { return VK_SUCCESS; }
++
++	size_t rsltSize = (_queryElementCount + mvkIsAnyFlagEnabled(flags, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)) *
++					  (mvkIsAnyFlagEnabled(flags, VK_QUERY_RESULT_64_BIT) ? sizeof(uint64_t) : sizeof(uint32_t));
++	if (clampQueryCount(firstQuery, queryCount) != queryCount || !pData || dataSize < rsltSize ||
++		(queryCount > 1 && stride > (dataSize - rsltSize) / (queryCount - 1))) {
++		return reportError(VK_ERROR_UNKNOWN, "vkGetQueryPoolResults(): The queries or their results are out of range.");
++	}
+ 
+ 	unique_lock<mutex> lock(_availabilityLock);
+ 
+diff --git a/MoltenVK/MoltenVK/Vulkan/vulkan.mm b/MoltenVK/MoltenVK/Vulkan/vulkan.mm
+index 7ebb729..ede13c5 100644
+--- a/MoltenVK/MoltenVK/Vulkan/vulkan.mm
++++ b/MoltenVK/MoltenVK/Vulkan/vulkan.mm
+@@ -2496,7 +2496,8 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkResetQueryPool(
+ 
+ 	MVKTraceVulkanCallStart();
+     auto* mvkQueryPool = (MVKQueryPool*)queryPool;
+-    mvkQueryPool->resetResults(firstQuery, queryCount, nullptr);
++    queryCount = mvkQueryPool->clampQueryCount(firstQuery, queryCount);
++    if (queryCount) { mvkQueryPool->resetResults(firstQuery, queryCount, nullptr); }
+ 	MVKTraceVulkanCallEnd();
+ }
+ 

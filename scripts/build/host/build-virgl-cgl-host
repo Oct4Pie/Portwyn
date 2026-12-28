@@ -1,0 +1,164 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+. "$project_dir/scripts/lib/build-lock"
+revision=a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e
+epoxy_revision=5014658f79e4d6872a1ad6754da9098ccd9d4fc5
+. "$project_dir/scripts/lib/public-build-env"
+. "$project_dir/scripts/lib/patched-source"
+default_source_dir="$project_dir/build/upstream/virglrenderer-cgl"
+source_dir=${PORTWYN_CGL_RENDERER_SOURCE_DIR:-"$default_source_dir"}
+build_dir=${PORTWYN_CGL_RENDERER_BUILD_DIR:-"$project_dir/build/build/virgl-cgl"}
+default_output_dir="$project_dir/build/runtime/virgl-cgl"
+output_dir=${PORTWYN_CGL_RENDERER_OUTPUT_DIR:-"$default_output_dir"}
+epoxy_source="$project_dir/build/upstream/libepoxy-utm"
+epoxy_build="$project_dir/build/build/epoxy-cgl"
+epoxy_output="$project_dir/build/runtime/epoxy-cgl"
+patch_declarations=$(python3 "$project_dir/tools/lib/patch_manifest.py" emit build-virgl-cgl-host)
+recipe=$(python3 "$project_dir/tools/build/graphics_provenance.py" recipe build-virgl-cgl-host)
+eval "$patch_declarations"
+qos_header="$project_dir/tools/portwyn_thread_qos.h"
+qos_header_sha256=f0f54e48b0c2740fa9553baa17f912381f2e99761824a4fee131eab05cc855cb
+test "$(uname -m)" = arm64 || { echo 'CGL host requires native ARM64' >&2; exit 1; }
+portwyn_check_macos_sdk || exit 1
+. "$project_dir/scripts/lib/host-meson"
+meson="$tool_dir/bin/meson"
+test "$("$meson" --version)" = 1.12.0 || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch" | awk '{print $1}')" = "$patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$clip_patch" | awk '{print $1}')" = "$clip_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$instance_patch" | awk '{print $1}')" = "$instance_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$tess_patch" | awk '{print $1}')" = "$tess_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$context_health_patch" | awk '{print $1}')" = "$context_health_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$shm_import_patch" | awk '{print $1}')" = "$shm_import_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$rgba_import_patch" | awk '{print $1}')" = "$rgba_import_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$lookup_patch" | awk '{print $1}')" = "$lookup_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$qos_patch" | awk '{print $1}')" = "$qos_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$object_key_patch" | awk '{print $1}')" = "$object_key_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$bind_lookup_patch" | awk '{print $1}')" = "$bind_lookup_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$record_failure_patch" | awk '{print $1}')" = "$record_failure_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$cache_feedback_patch" | awk '{print $1}')" = "$cache_feedback_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$metal_budget_patch" | awk '{print $1}')" = "$metal_budget_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$metal_headroom_patch" | awk '{print $1}')" = "$metal_headroom_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$metal_reserve_patch" | awk '{print $1}')" = "$metal_reserve_patch_sha256" || exit 1
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$import_pitch_patch" | awk '{print $1}')" = "$import_pitch_patch_sha256" || exit 1
+for record in $late_patches; do
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$project_dir/patches/virglrenderer/${record%%|*}" | awk '{print $1}')" = "${record#*|}" || exit 1
+done
+test "$(shasum -a 256 "$qos_header" | awk '{print $1}')" = "$qos_header_sha256" || exit 1
+mkdir -p "$project_dir/build/build" "$project_dir/build/upstream"
+mkdir "$build_dir.lock" 2>/dev/null || { echo 'CGL host build already active' >&2; exit 1; }
+trap 'rmdir "$build_dir.lock"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
+if test ! -d "$source_dir/.git"; then
+    git init -q "$source_dir"
+    git -C "$source_dir" remote add origin https://github.com/utmapp/virglrenderer.git
+    git -C "$source_dir" fetch --depth 1 origin "$revision"
+    git -C "$source_dir" checkout --detach FETCH_HEAD
+fi
+prepare_patched_source "$source_dir" "$revision" "$default_source_dir"
+# Applied after the CGL core patch, so not among the prerequisites.
+later=$(
+    for change in "$lookup_patch" "$qos_patch" "$object_key_patch" "$bind_lookup_patch" "$record_failure_patch" \
+        "$cache_feedback_patch" "$metal_budget_patch" "$metal_headroom_patch" "$metal_reserve_patch"; do
+        printf '%s\n' "${change##*/}"
+    done
+)
+late=$(for record in $late_patches; do printf '%s\n' "${record%%|*}"; done)
+# Git's default * also matches candidates/ below the series. Keep those
+# experiments out of the renderer and use the same list for the lock.
+prerequisites=
+for prerequisite in $(git -C "$project_dir" ls-files ':(glob)patches/virglrenderer/*.patch'); do
+    case " $(echo $later $late) " in
+        *" ${prerequisite##*/} "*) ;;
+        *) prerequisites="$prerequisites $prerequisite" ;;
+    esac
+done
+for prerequisite in $prerequisites; do
+    git -C "$source_dir" apply "$project_dir/$prerequisite"
+done
+git -C "$source_dir" apply "$patch"
+for change in $later; do
+    git -C "$source_dir" apply "$project_dir/patches/virglrenderer/$change"
+done
+for change in "$clip_patch" "$instance_patch" "$tess_patch" "$shm_import_patch" "$rgba_import_patch" \
+    "$import_pitch_patch"; do
+    git -C "$source_dir" apply "$change"
+done
+for change in $late; do
+    git -C "$source_dir" apply "$project_dir/patches/virglrenderer/$change"
+done
+cp "$qos_header" "$source_dir/src/portwyn_thread_qos.h"
+# Shared Venus patches include these, as in build-venus-host.
+for header in portwyn_device_loss.h portwyn_pipeline_cache.h portwyn_frame_timeline.h portwyn_compilation_policy.h \
+    portwyn_host_compilation_policy.h portwyn_vkr_decode.h; do
+    cp "$project_dir/tools/$header" "$source_dir/src/venus/$header"
+done
+record_patched_source "$source_dir"
+git -C "$source_dir" add -N src
+test "${PORTWYN_PREPARE_ONLY:-0}" = 0 || { echo 'inputs ready'; exit 0; }
+mkdir -p "$output_dir" "$epoxy_output"
+if test ! -d "$epoxy_source/.git"; then
+    git init -q "$epoxy_source"
+    git -C "$epoxy_source" remote add origin https://github.com/utmapp/libepoxy.git
+    git -C "$epoxy_source" fetch --depth 1 origin "$epoxy_revision"
+    git -C "$epoxy_source" checkout --detach FETCH_HEAD
+fi
+test "$(git -C "$epoxy_source" rev-parse HEAD)" = "$epoxy_revision" || exit 1
+test -z "$(git -C "$epoxy_source" status --porcelain)" || { echo 'epoxy source has local changes' >&2; exit 1; }
+export PATH="$project_dir/build/tools/meson/bin:$PATH"
+# The app's oldest supported macOS, for epoxy and the renderer.
+minimum_macos=26.0
+export MACOSX_DEPLOYMENT_TARGET="$minimum_macos"
+CFLAGS="$CFLAGS -mmacosx-version-min=$minimum_macos"
+OBJCFLAGS="$OBJCFLAGS -mmacosx-version-min=$minimum_macos"
+export LDFLAGS="${LDFLAGS:-} -mmacosx-version-min=$minimum_macos"
+if test -f "$epoxy_build/build.ninja"; then reconfigure=--reconfigure; else reconfigure=; fi
+"$meson" setup $reconfigure "$epoxy_build" "$epoxy_source" -Dc_args="$CFLAGS" --buildtype=release \
+    --prefix="$epoxy_output" -Degl=no -Dglx=no -Dx11=false -Dtests=false >"$output_dir/epoxy-configure.log" 2>&1
+"$meson" compile -C "$epoxy_build" -j "${PORTWYN_BUILD_JOBS:-4}" >"$output_dir/epoxy-build.log" 2>&1
+"$meson" install -C "$epoxy_build" >"$output_dir/epoxy-install.log" 2>&1
+export PKG_CONFIG_PATH="$epoxy_output/lib/pkgconfig"
+inputs="$output_dir/inputs.next"
+{
+    printf 'revision=%s\nepoxy_revision=%s\nsdk=%s\nminimum_macos=%s\nmeson=1.12.0\nplatforms=cgl\nbuildtype=release\nrecipe_sha256=%s\n' \
+        "$revision" "$epoxy_revision" "$portwyn_macos_sdk" "$minimum_macos" "$recipe"
+    python3 "$project_dir/tools/lib/patch_identity.py" "$0" "$patch" "$clip_patch" "$instance_patch" "$tess_patch" "$shm_import_patch" "$rgba_import_patch" "$project_dir/tools/portwyn_device_loss.h" "$project_dir/tools/portwyn_pipeline_cache.h" \
+        "$project_dir/tools/portwyn_frame_timeline.h" "$project_dir/tools/portwyn_compilation_policy.h" \
+        "$project_dir/tools/portwyn_host_compilation_policy.h" "$project_dir/tools/portwyn_vkr_decode.h"
+    for prerequisite in $prerequisites; do
+        python3 "$project_dir/tools/lib/patch_identity.py" "$project_dir/$prerequisite"
+    done
+    for change in $later; do
+        python3 "$project_dir/tools/lib/patch_identity.py" "$project_dir/patches/virglrenderer/$change"
+    done
+    python3 "$project_dir/tools/lib/patch_identity.py" "$qos_header" "$import_pitch_patch"
+    printf '%s\n' "$late_patches"
+    git -C "$source_dir" diff HEAD | shasum -a 256
+    xcrun clang --version
+} >"$inputs"
+if test -f "$output_dir/build.inputs"; then
+    cmp "$inputs" "$output_dir/build.inputs" || test "$output_dir" = "$default_output_dir" || {
+        echo 'CGL inputs changed; use a new named build for review' >&2; exit 1; }
+fi
+if test -f "$build_dir/build.ninja"; then reconfigure=--reconfigure; else reconfigure=; fi
+"$meson" setup $reconfigure "$build_dir" "$source_dir" --buildtype=release \
+    -Dc_args="$CFLAGS" -Dobjc_args="$OBJCFLAGS" \
+    -Dtests=false -Dvtest=false -Dcheck-gl-errors=false -Dvenus=true -Dneptune=true \
+    -Dvulkan-dload=true -Drender-server-mode=process -Dplatforms=[] >"$output_dir/configure.log" 2>&1
+"$meson" compile -C "$build_dir" -j "${PORTWYN_BUILD_JOBS:-4}" >"$output_dir/build.log" 2>&1
+for artifact in "$build_dir/src/libvirglrenderer.1.dylib" "$build_dir/server/virgl_render_server" "$epoxy_output/lib/libepoxy.0.dylib"; do
+    test "$(lipo -archs "$artifact")" = arm64 || exit 1
+done
+# The VMM's health ABI must be present in the built library, not merely in
+# the patched checkout. A stale CGL build previously reached a null import.
+for entry in virgl_renderer_is_context_alive virgl_renderer_is_render_server_alive; do
+    nm -gU "$build_dir/src/libvirglrenderer.1.dylib" | awk '{print $NF}' | grep -qx "_$entry" || {
+        echo "CGL renderer is missing required health entry point $entry" >&2
+        exit 1
+    }
+done
+cp "$inputs" "$output_dir/build.inputs"
+cp "$inputs" "$output_dir/build.lock"
+shasum -a 256 "$build_dir/src/libvirglrenderer.1.dylib" "$build_dir/server/virgl_render_server" "$epoxy_output/lib/libepoxy.0.dylib" >"$output_dir/artifacts.sha256"
+cat "$output_dir/build.lock" "$output_dir/artifacts.sha256"

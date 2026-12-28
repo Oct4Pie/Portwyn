@@ -1,0 +1,30 @@
+Subject: kk: round multiply-adds in Metal text like the shader converter
+
+GLSL's fma and matrix products are weak multiply-adds in NIR. The Metal text
+fused them and DXIL splits them, so the same vertex shader gave other positions
+in the two compilers, even as invariant. A second pass with an equal depth test
+lost a third of its pixels when only one of its pipelines needed the Metal text.
+
+Split them in both. Fusing in DXIL is no option: the
+converter lets Metal reorder every FMad.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0376.
+Upstream: main fuses them and has no shader converter path.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index 12f8208..43d0210 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -117,8 +117,9 @@ static const nir_shader_compiler_options kk_nir_options = {
+    .lower_fdph = true,
+    .has_fsub = true,
+    .has_isub = true,
+-   .float_mul_add16 = nir_float_muladd_support_has_ffma,
+-   .float_mul_add32 = nir_float_muladd_support_has_ffma,
++   /* Split the weak form like DXIL does, for the same positions in both. */
++   .float_mul_add16 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_prefers_split,
++   .float_mul_add32 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_prefers_split,
+    .lower_extract_word = true,
+    .lower_extract_byte = true,
+    .lower_insert_word = true,

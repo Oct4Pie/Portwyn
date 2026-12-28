@@ -1,0 +1,26 @@
+Subject: kk: make only storage images writable among sparse ones
+
+Images in R32 integer formats always got shader write and atomic usage. Metal
+gives wrong residency for sparse textures with it, and hangs the GPU when a
+shader that asks for residency reads one smaller than a tile. Sparse images now
+get it only with storage usage.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0343.
+Upstream: main has no sparse images. No request found.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -66,7 +66,10 @@ vk_image_usage_flags_to_mtl_texture_usage(VkImageUsageFlags usage_flags,
+    if (create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
+       usage |= MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW;
+ 
+-   if (supports_atomics) {
++   /* Metal gives wrong residency for sparse textures that shaders may write
++    * (struct kk_image_sparse), so only those the application writes are. */
++   if (supports_atomics && (!(create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
++                            (usage_flags & VK_IMAGE_USAGE_STORAGE_BIT))) {
+       usage |= MTL_TEXTURE_USAGE_SHADER_READ;
+       usage |= MTL_TEXTURE_USAGE_SHADER_WRITE;
+       usage |= MTL_TEXTURE_USAGE_SHADER_ATOMIC;

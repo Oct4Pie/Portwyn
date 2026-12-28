@@ -1,0 +1,338 @@
+Fetch geometry pipeline vertices with the bound stride and format.
+
+The object stage that runs before a geometry shader fetches the vertices
+itself. It assumed tightly packed floats: strides set while drawing and 8- and
+16-bit attributes read the wrong data. Also renames variables named after MSL
+types.
+
+From: David Grinberg (2026-10-25)
+Upstream: https://github.com/utmapp/MoltenVK/commit/e35d915cdcd66116dbe33fb40f089f266ab8517b
+and https://github.com/utmapp/SPIRV-Cross/commit/4e8ec51a807f76556406452a5156f502f4a4f7bb
+and https://github.com/utmapp/SPIRV-Cross/commit/84173e8d2ba913b65276062d90e8c19dcbc0136d,
+rebased over 0019.
+Assisted-by: LLM (upstream)
+Apache-2.0.
+
+The Portwyn cache archive marker becomes 4c4d0015 for this and the next patches.
+
+Base: MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 with Portwyn through 0062.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 19d0fc1..a052d40 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -1986,18 +1986,18 @@ static const char* get_vertex_loader_component_suffix(uint32_t elements)
+ 	}
+ }
+ 
+-static const char* get_normalization_string(MSLShaderVariableFormat type, bool normalized)
++static std::string normalize_vertex_load(MSLShaderVariableFormat type, bool normalized, const std::string &load)
+ {
+ 	if (!normalized)
+-		return "";
++		return load;
++
+ 	switch (type)
+ 	{
+-		case MSL_SHADER_VARIABLE_FORMAT_UINT16: return " * (1.f/65535.f)";
+-		case MSL_SHADER_VARIABLE_FORMAT_UINT8:  return " * (1.f/255.f)";
+-		// TODO: Proper positive sint normalization
+-		case MSL_SHADER_VARIABLE_FORMAT_INT16: return " * (1.f/32768.f)";
+-		case MSL_SHADER_VARIABLE_FORMAT_INT8:  return " * (1.f/128.f)";
+-		default: return "";
++		case MSL_SHADER_VARIABLE_FORMAT_UINT16: return load + " * (1.f/65535.f)";
++		case MSL_SHADER_VARIABLE_FORMAT_UINT8:  return load + " * (1.f/255.f)";
++		case MSL_SHADER_VARIABLE_FORMAT_INT16:  return "max(" + load + " * (1.f/32767.f), -1.f)";
++		case MSL_SHADER_VARIABLE_FORMAT_INT8:   return "max(" + load + " * (1.f/127.f), -1.f)";
++		default: return load;
+ 	}
+ }
+ 
+@@ -2005,8 +2005,8 @@ static const char *get_variable_format_string(MSLShaderVariableFormat format)
+ {
+ 	switch (format)
+ 	{
+-		case MSL_SHADER_VARIABLE_FORMAT_INT8: return "byte";
+-		case MSL_SHADER_VARIABLE_FORMAT_UINT8: return "ubyte";
++		case MSL_SHADER_VARIABLE_FORMAT_INT8: return "char";
++		case MSL_SHADER_VARIABLE_FORMAT_UINT8: return "uchar";
+ 		case MSL_SHADER_VARIABLE_FORMAT_INT16: return "short";
+ 		case MSL_SHADER_VARIABLE_FORMAT_UINT16: return "ushort";
+ 		case MSL_SHADER_VARIABLE_FORMAT_INT32: return "int";
+@@ -2084,6 +2084,7 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		statement("int32_t indexed;");
+ 		statement("int32_t indexSize;");
+ 		statement("int64_t indexBuffer;");
++		statement("uint32_t vertexStrides[31];");
+ 		statement("uint8_t topoStrip;");
+ 		statement("uint32_t vertexCount;");
+ 
+@@ -2270,20 +2271,47 @@ void CompilerMSL::emit_mesh_wrapper()
+ 
+ 			std::string type_name = get_variable_format_string(variable.format);
+ 			std::string component = type_name + get_vertex_loader_component_suffix(load_elements);
+-			std::string packed = variable.vecsize > 1 ? "packed_" : "";
+-			std::string load_string = "*(device " + packed + component + " *)(vb" + std::to_string(variable.binding) + " + " + std::to_string(variable.offset) + " + vertexIndex * " + std::to_string(variable.stride) + ")";
++			std::string packed = load_elements > 1 ? "packed_" : "";
++
++			std::string load_string =
++			    "*(device " + packed + component + " *)(vb" +
++			    std::to_string(variable.binding) + " + " +
++			    std::to_string(variable.offset) +
++			    " + vertexIndex * drawInfo->vertexStrides[" +
++			    std::to_string(variable.binding) + "])";
++
++			auto loaded_type = parent_type;
++			loaded_type.vecsize = load_elements;
++			loaded_type.columns = 1;
++
++			std::string loaded_type_str = type_to_glsl(loaded_type);
++			if (loaded_type_str != component)
++				load_string = loaded_type_str + "(" + load_string + ")";
++
++			if (parent_type.basetype == SPIRType::Float)
++				load_string = normalize_vertex_load(variable.format, variable.normalized, load_string);
++			else if (parent_type.basetype == SPIRType::Half && variable.normalized)
++			{
++				auto float_type = loaded_type;
++				float_type.basetype = SPIRType::Float;
++				float_type.width = 32;
++				load_string =
++				    loaded_type_str + "(" +
++				    normalize_vertex_load(
++				        variable.format, true,
++				        type_to_glsl(float_type) + "(" + load_string + ")") +
++				    ")";
++			}
++
+ 			if (load_elements != parent_type.vecsize)
+ 			{
+-				component = type_name + get_vertex_loader_component_suffix(parent_type.vecsize);
+-				load_string = component + "(" + load_string;
++				load_string = parent_type_str + "(" + load_string;
+ 				for (uint32_t i = load_elements; i < parent_type.vecsize; i++)
+ 					load_string += (i == 3) ? ", 1" : ", 0";
+ 				load_string += ")";
+ 			}
+ 
+-			if (parent_type_str != component)
+-				load_string = parent_type_str + "(" + load_string + ")";
+-			statement(to_name(var.self), " = ", load_string, get_normalization_string(variable.format, variable.normalized), ";");
++			statement(to_name(var.self), " = ", load_string, ";");
+ 		});
+ 
+ 		statement(type_to_glsl(out_var_type), " out = ", execution.name, "(");
+@@ -5965,6 +5993,10 @@ uint32_t CompilerMSL::ensure_correct_input_type(uint32_t type_id, uint32_t locat
+ {
+ 	auto &type = get<SPIRType>(type_id);
+ 
++	if (msl_options.for_mesh_pipeline &&
++	    get_execution_model() == ExecutionModelVertex)
++		return type_id;
++
+ 	uint32_t max_array_dimensions = strip_array ? 1 : 0;
+ 
+ 	// Struct and array types must match exactly.
+@@ -18618,6 +18650,10 @@ const std::unordered_set<std::string> &CompilerMSL::get_reserved_keyword_set()
+ 		"depthcube",
+ 		"depthcube_array",
+ 		"assert",
++		// MSL type names: a variable with one of these names hides the type for the rest of the
++		// scope (e.g. 'texture2d<float> sampler' followed by 'sampler samplerSmplr').
++		"sampler",
++		"array",
+ 		"VARIABLE_TRACEPOINT",
+ 		"STATIC_DATA_TRACEPOINT",
+ 		"STATIC_DATA_TRACEPOINT_V",
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index da62208..c55c3cc 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -164,10 +164,33 @@ struct DrawInfo {
+ 	int32_t indexed;
+ 	int32_t indexSize;
+ 	uint64_t indexBuffer;
++	uint32_t vertexStrides[kMVKMaxBufferCount];
+ 	uint8_t topoStrip;
+ 	uint32_t vertexCount;
+ };
+ 
++static_assert(kMVKMaxBufferCount == 31,
++              "DrawInfo.vertexStrides must match SPIRV-Cross");
++
++static void setGeometryVertexStrides(DrawInfo& drawInfo,
++                                     MVKCommandEncoder* cmdEncoder,
++                                     MVKGraphicsPipeline* pipeline) {
++	bool dynamicStride =
++		pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
++	const auto& vkState = cmdEncoder->getVkGraphics();
++
++	for (size_t vkIdx : pipeline->getVkVertexBuffers()) {
++		uint32_t mtlIdx =
++			pipeline->getMetalBufferIndexForVertexAttributeBinding((uint32_t)vkIdx);
++		if (mtlIdx >= kMVKMaxBufferCount) { continue; }
++
++		drawInfo.vertexStrides[mtlIdx] =
++			dynamicStride
++				? vkState._vertexBuffers[vkIdx].stride
++				: pipeline->getVkVertexBindingStride((uint32_t)vkIdx);
++	}
++}
++
+ static NSUInteger meshPrimitiveCount(VkPrimitiveTopology topology, NSUInteger count) {
+ 	switch (topology) {
+ 		case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return count;
+@@ -417,6 +440,7 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
+ 					}
+ 
+ 					drawInfo.vertexCount = _vertexCount;
++					setGeometryVertexStrides(drawInfo, cmdEncoder, pipeline);
+ 					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
+ 					auto threadCount = meshPrimitiveCount(cmdEncoder->getVkGraphics().getPrimitiveTopology(), _vertexCount);
+ 
+@@ -727,6 +751,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
+ 
+ 					[cmdEncoder->_mtlRenderEncoder useResource: ibb.mtlBuffer usage: MTLResourceUsageRead stages: MTLRenderStageObject];
+ 					drawInfo.vertexCount = _indexCount;
++					setGeometryVertexStrides(drawInfo, cmdEncoder, pipeline);
+ 					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
+ 					auto threadCount = meshPrimitiveCount(cmdEncoder->getVkGraphics().getPrimitiveTopology(), _indexCount);
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index d21d1c6..5572852 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3299,7 +3299,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Portwyn archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0014);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0015);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index 441b4ac..256b30a 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -326,6 +326,7 @@ public:
+ 	const MVKStaticBitSet<kMVKMaxBufferCount>& getMtlVertexBuffers() const { return _mtlVertexBuffers; }
+ 	/** Returns the stride for the given vertex buffer binding (only valid for static strides) */
+ 	uint32_t getVertexStride(uint32_t binding) const { return _vertexStrides[binding]; }
++	uint32_t getVkVertexBindingStride(uint32_t binding) const { return _vkVertexBindingStrides[binding]; }
+ 	const VkViewport* getViewports() const { return _viewports; }
+ 	const VkRect2D* getScissors() const { return _scissors; }
+ 	const MTLSamplePosition* getSampleLocations() const { return _sampleLocations; }
+@@ -415,6 +416,7 @@ protected:
+ 	MVKStaticBitSet<kMVKMaxBufferCount> _vkVertexBuffers;
+ 	MVKStaticBitSet<kMVKMaxBufferCount> _mtlVertexBuffers;
+ 	uint32_t _vertexStrides[kMVKMaxBufferCount] = {};
++	uint32_t _vkVertexBindingStrides[kMVKMaxBufferCount] = {};
+ 	MVKPipelineStageResourceInfo _stageResources[kMVKShaderStageFragment + 1] = {};
+ 
+ 	id<MTLComputePipelineState> _mtlTessVertexStageState = nil;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 9616804..b0d9fc3 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1362,6 +1362,7 @@ MTLMeshRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLMeshRenderPipelineDe
+             uint32_t vbIdx = getMetalBufferIndexForVertexAttributeBinding(pVKVB->binding);
+             _mtlVertexBuffers.set(vbIdx);
+             _vkVertexBuffers.set(pVKVB->binding);
++            _vkVertexBindingStrides[pVKVB->binding] = pVKVB->stride;
+         }
+     }
+ 
+@@ -1756,6 +1757,77 @@ bool MVKGraphicsPipeline::addVertexShaderToPipeline(MTLRenderPipelineDescriptor*
+ 	return verifyImplicitBuffers(kMVKShaderStageVertex);
+ }
+ 
++static MSLShaderVariableFormat mvkMSLMeshVertexMemoryFormat(MTLVertexFormat f) {
++	switch (f) {
++		case MTLVertexFormatUChar:
++		case MTLVertexFormatUChar2:
++		case MTLVertexFormatUChar3:
++		case MTLVertexFormatUChar4:
++		case MTLVertexFormatUCharNormalized:
++		case MTLVertexFormatUChar2Normalized:
++		case MTLVertexFormatUChar3Normalized:
++		case MTLVertexFormatUChar4Normalized:
++			return MSL_SHADER_VARIABLE_FORMAT_UINT8;
++
++		case MTLVertexFormatChar:
++		case MTLVertexFormatChar2:
++		case MTLVertexFormatChar3:
++		case MTLVertexFormatChar4:
++		case MTLVertexFormatCharNormalized:
++		case MTLVertexFormatChar2Normalized:
++		case MTLVertexFormatChar3Normalized:
++		case MTLVertexFormatChar4Normalized:
++			return MSL_SHADER_VARIABLE_FORMAT_INT8;
++
++		case MTLVertexFormatUShort:
++		case MTLVertexFormatUShort2:
++		case MTLVertexFormatUShort3:
++		case MTLVertexFormatUShort4:
++		case MTLVertexFormatUShortNormalized:
++		case MTLVertexFormatUShort2Normalized:
++		case MTLVertexFormatUShort3Normalized:
++		case MTLVertexFormatUShort4Normalized:
++			return MSL_SHADER_VARIABLE_FORMAT_UINT16;
++
++		case MTLVertexFormatShort:
++		case MTLVertexFormatShort2:
++		case MTLVertexFormatShort3:
++		case MTLVertexFormatShort4:
++		case MTLVertexFormatShortNormalized:
++		case MTLVertexFormatShort2Normalized:
++		case MTLVertexFormatShort3Normalized:
++		case MTLVertexFormatShort4Normalized:
++			return MSL_SHADER_VARIABLE_FORMAT_INT16;
++
++		case MTLVertexFormatHalf:
++		case MTLVertexFormatHalf2:
++		case MTLVertexFormatHalf3:
++		case MTLVertexFormatHalf4:
++			return MSL_SHADER_VARIABLE_FORMAT_HALF;
++
++		case MTLVertexFormatFloat:
++		case MTLVertexFormatFloat2:
++		case MTLVertexFormatFloat3:
++		case MTLVertexFormatFloat4:
++			return MSL_SHADER_VARIABLE_FORMAT_FLOAT;
++
++		case MTLVertexFormatUInt:
++		case MTLVertexFormatUInt2:
++		case MTLVertexFormatUInt3:
++		case MTLVertexFormatUInt4:
++			return MSL_SHADER_VARIABLE_FORMAT_UINT32;
++
++		case MTLVertexFormatInt:
++		case MTLVertexFormatInt2:
++		case MTLVertexFormatInt3:
++		case MTLVertexFormatInt4:
++			return MSL_SHADER_VARIABLE_FORMAT_INT32;
++
++		default:
++			return MSL_SHADER_VARIABLE_FORMAT_OTHER;
++	}
++}
++
+ struct MSLVertexFormatInfo {
+ 	uint8_t num_elements : 7;
+ 	bool normalized : 1;
+@@ -2761,6 +2833,14 @@ void MVKGraphicsPipeline::addVertexInputToShaderConversionConfig(SPIRVToMSLConve
+ 			}
+ 		}
+ 
++        if (shaderConfig.options.mslOptions.for_mesh_pipeline) {
++            auto memFmt = mvkMSLMeshVertexMemoryFormat(
++                getPixelFormats()->getMTLVertexFormat(pVKVA->format));
++            if (memFmt != MSL_SHADER_VARIABLE_FORMAT_OTHER) {
++                si.shaderVar.format = memFmt;
++            }
++        }
++
+         shaderConfig.shaderInputs.push_back(si);
+     }
+ }

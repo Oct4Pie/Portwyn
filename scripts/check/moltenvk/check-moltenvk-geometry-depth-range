@@ -1,0 +1,23 @@
+#!/bin/sh
+# Depth range of draws with and without a geometry shader. Offscreen, no timing.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+cd "$root"
+out=${1:?supply a fresh result directory}
+runtime=$(cd "${PORTWYN_MOLTENVK_RUNTIME_DIR:?supply the MoltenVK runtime directory}" && pwd)
+probe=tools/tests/probes/moltenvk/moltenvk_geometry_depth_range
+mkdir -p "$out"
+test ! -e "$out/probe"
+xcrun clang -std=c11 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+  -Ibuild/upstream/moltenvk-utm/External/Vulkan-Headers/include \
+  $probe.c -L"$runtime" -lMoltenVK -Wl,-rpath,"$runtime" -o "$out/probe"
+glslangValidator -V $probe.vert -o "$out/vertex.spv"
+glslangValidator -V $probe.geom -o "$out/geometry.spv"
+glslangValidator -V -DTEST_VIEWPORT=1 $probe.geom -o "$out/viewport.spv"
+printf '#version 450\nvoid main() {}\n' > "$out/empty.frag"
+glslangValidator -V "$out/empty.frag" -o "$out/fragment.spv"
+status=0
+DYLD_PRINT_LIBRARIES=1 "$out/probe" "$out/vertex.spv" "$out/geometry.spv" "$out/viewport.spv" \
+  "$out/fragment.spv" 2> "$out/dyld" || status=$?
+grep -F "$runtime/libMoltenVK.dylib" "$out/dyld" > /dev/null
+exit "$status"

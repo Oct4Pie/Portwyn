@@ -1,0 +1,121 @@
+Subject: [PATCH] vkd3d: trace queue values and completion consumers
+
+Base: 30b0eb9bc12dc9f40e1a33a2be8c87cf0846447b
+Isolated diagnostic only. Count physical submissions, ready neighbors
+and worker waits without enabling extra profiling semaphore waits.
+Use counts for attribution. Logging changes thread interleaving.
+
+Upstream:
+https://github.com/HansKristian-Work/vkd3d-proton/pull/2095
+https://github.com/HansKristian-Work/vkd3d-proton/pull/2226
+https://github.com/HansKristian-Work/vkd3d-proton/pull/2271
+https://github.com/HansKristian-Work/vkd3d-proton/pull/2272
+https://github.com/HansKristian-Work/vkd3d-proton/pull/2333
+https://github.com/HansKristian-Work/vkd3d-proton/pull/3312
+https://github.com/HansKristian-Work/vkd3d-proton/blob/f5210c14b390d2d8000f5d234a3e4d97b3e6d415/libs/vkd3d/command.c
+
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 2fa163c..af905a3 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -623,6 +623,7 @@ static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *wor
+     const struct d3d12_command_queue *queue;
+     VkSemaphoreWaitInfo wait_info;
+     uint64_t timeout = UINT64_MAX;
++    uint64_t start_ns, elapsed_ns;
+     VkResult vr;
+ 
+     /* The underlying vkd3d_queue could in theory spuriously change with out-of-band override on startup,
+@@ -649,7 +650,14 @@ static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *wor
+         if (VKD3D_CONFIG_FLAG_IS_SET(BREADCRUMBS) || VKD3D_CONFIG_FLAG_IS_SET(FAULT))
+             timeout = 5000000000ull;
+ 
++        start_ns = vkd3d_get_current_time_ns();
+         vr = VK_CALL(vkWaitSemaphores(device->vk_device, &wait_info, timeout));
++        elapsed_ns = vkd3d_get_current_time_ns() - start_ns;
++        INFO("PORTWYN_SUBMIT callback %p %p %"PRIu64" %s %d %"PRIu64"\n",
++                queue, fence->fence_info.vk_semaphore, fence->fence_info.vk_semaphore_value,
++                fence->fence_info.release_callback == vkd3d_waiting_fence_release_submission ? "retire" :
++                fence->fence_info.release_callback == vkd3d_waiting_fence_signal_fence ? "signal" : "other",
++                vr, elapsed_ns);
+ 
+         if (vr == VK_SUCCESS && fence->fence_info.vk_semaphore == queue->vkd3d_queue->submission_timeline)
+             vkd3d_queue_update_observed_cpu_timeline(queue->vkd3d_queue, fence->fence_info.vk_semaphore_value);
+@@ -24763,6 +24771,8 @@ static void d3d12_command_queue_push_fence_waits_to_worker(struct d3d12_command_
+     for (i = 0; i < command_queue->wait_fence_count; i++)
+     {
+         fence_wait = &command_queue->wait_fences[i];
++        INFO("PORTWYN_SUBMIT cross %p %p %"PRIu64"\n", command_queue,
++                fence_wait->vk_semaphore, fence_wait->vk_semaphore_value);
+         cookie = vkd3d_queue_timeline_trace_register_wait(&worker->device->queue_timeline_trace,
+                 &fence_wait->fence->ID3D12Fence_iface, fence_wait->virtual_value);
+ 
+@@ -24970,6 +24980,8 @@ static void d3d12_command_queue_flush_waiters(struct d3d12_command_queue *comman
+ 
+         if ((vr = VK_CALL(vkQueueSubmit2(vk_queue, 1, &submit_info, VK_NULL_HANDLE))))
+             ERR("Failed to submit semaphore waits, vr %d.\n", vr);
++        INFO("PORTWYN_SUBMIT flush %p %p %"PRIu64" %d %u\n", command_queue,
++                signal_semaphore.semaphore, signal_semaphore.value, vr, submit_info.waitSemaphoreInfoCount);
+ 
+         if (vr == VK_SUCCESS && (wait_flags & VKD3D_WAIT_SEMAPHORES_SERIALIZING))
+             command_queue->serializing_semaphore_signaled = false;
+@@ -25911,6 +25923,11 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+             ERR("Failed to submit queue(s), vr %d.\n", vr);
+         }
+ 
++        INFO("PORTWYN_SUBMIT execute %p %p %"PRIu64" %d %u %u %u %u %u %u %u\n", command_queue,
++                signal_semaphore_infos[0].semaphore, signal_semaphore_infos[0].value, vr, num_submits,
++                submit_desc[0].waitSemaphoreInfoCount, exec->num_command_allocators,
++                (unsigned int)is_first, (unsigned int)is_last, (unsigned int)fallback,
++                (unsigned int)stagger_submissions);
+         if (is_first)
+             d3d12_command_queue_finalize_waits(command_queue, vr);
+ 
+@@ -26534,6 +26551,7 @@ static void *d3d12_command_queue_submission_worker_main(void *userdata)
+     struct d3d12_command_queue *queue = userdata;
+     VkSemaphoreSubmitInfo transition_semaphore;
+     VkCommandBufferSubmitInfo transition_cmd;
++    unsigned int ready_execute;
+     VKD3D_UNUSED unsigned int i;
+     HRESULT hr;
+ 
+@@ -26556,7 +26574,9 @@ static void *d3d12_command_queue_submission_worker_main(void *userdata)
+         queue->submissions_count--;
+         submission = queue->submissions[0];
+         memmove(queue->submissions, queue->submissions + 1, queue->submissions_count * sizeof(submission));
++        ready_execute = queue->submissions_count && queue->submissions[0].type == VKD3D_SUBMISSION_EXECUTE;
+         pthread_mutex_unlock(&queue->queue_lock);
++        INFO("PORTWYN_SUBMIT job %p %u %u\n", queue, (unsigned int)submission.type, ready_execute);
+ 
+         if (submission.type != VKD3D_SUBMISSION_BIND_SPARSE)
+             d3d12_command_queue_flush_bind_sparse(queue);
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+index 4530073..e0b32c2 100644
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -522,6 +522,9 @@ static HRESULT vkd3d_memory_transfer_queue_flush_locked(struct vkd3d_memory_tran
+ 
+     vr = VK_CALL(vkQueueSubmit2(vk_queue, 1, &submit_info, VK_NULL_HANDLE));
+     vkd3d_queue_release(queue->vkd3d_queue);
++    INFO("PORTWYN_SUBMIT transfer %p %p %"PRIu64" %d %p %"PRIu64"\n", queue,
++            signal_semaphore_infos[1].semaphore, signal_semaphore_infos[1].value, vr,
++            signal_semaphore_infos[0].semaphore, signal_semaphore_infos[0].value);
+ 
+     VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
+ 
+diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
+index 2c6e9c7..1849384 100644
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -2721,6 +2721,9 @@ static bool dxgi_vk_swap_chain_submit_blit(struct dxgi_vk_swap_chain *chain, uin
+ 
+     vr = VK_CALL(vkQueueSubmit2(vk_queue, ARRAY_SIZE(submit_infos), submit_infos, VK_NULL_HANDLE));
+     vkd3d_queue_release(chain->queue->vkd3d_queue);
++    INFO("PORTWYN_SUBMIT present %p %p %"PRIu64" %d %p %"PRIu64"\n", chain->queue,
++            signal_semaphore_info[2].semaphore, signal_semaphore_info[2].value, vr,
++            signal_semaphore_info[1].semaphore, signal_semaphore_info[1].value);
+     VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
+ 
+     if (vr < 0)
+-- 
+Local diagnostic

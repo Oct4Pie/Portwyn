@@ -1,0 +1,169 @@
+Subject: [PATCH] vkr: specialize hash table search for 64-bit object IDs
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e
+Apply after Portwyn 0062. Share the probe loop and give the compiler
+the two callbacks at the Venus decode site. Keep object_mutex, the
+hash function, full key comparison, validation and removal unchanged.
+
+Upstream checked at b8fcefb946ad and UTM dd0652b13e58.
+!630 chose the fixed-size XXH32 hash. !1045 explains the lock.
+!1299 covers invalid handles. No equivalent specialization found.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/630
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1045
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1299
+
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -343,7 +343,7 @@
+    if (dec->trace_lookups)
+       ((struct vkr_cs_decoder *)dec)->lookup_count++;
+    const struct hash_entry *entry =
+-      _mesa_hash_table_search((struct hash_table *)dec->object_table, &id);
++      _mesa_hash_table_search_u64_key((struct hash_table *)dec->object_table, id);
+    obj = likely(entry) ? entry->data : NULL;
+    /* Keep failed asynchronous creates recognizable until destruction. Only
+     * that exact operation may consume the tombstone; using it is invalid.
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -12,9 +12,6 @@
+ 
+ #include "util/anon_file.h"
+ #include "venus-protocol/vn_protocol_renderer_dispatches.h"
+-
+-#define XXH_INLINE_ALL
+-#include "util/xxhash.h"
+ 
+ #include "vkr_acceleration_structure.h"
+ #include "vkr_buffer.h"
+@@ -699,18 +696,6 @@
+    free(ctx);
+ }
+ 
+-static uint32_t
+-vkr_hash_u64(const void *key)
+-{
+-   return XXH32(key, sizeof(uint64_t), 0);
+-}
+-
+-static bool
+-vkr_key_u64_equal(const void *key1, const void *key2)
+-{
+-   return *(const uint64_t *)key1 == *(const uint64_t *)key2;
+-}
+-
+ void
+ vkr_context_free_object(struct hash_entry *entry)
+ {
+@@ -785,7 +770,7 @@
+    if (mtx_init(&ctx->object_mutex, mtx_plain) != thrd_success)
+       goto err_ctx_object_mutex;
+ 
+-   ctx->object_table = _mesa_hash_table_create(NULL, vkr_hash_u64, vkr_key_u64_equal);
++   ctx->object_table = _mesa_hash_table_create(NULL, _mesa_hash_u64, _mesa_key_u64_equal);
+    if (!ctx->object_table)
+       goto err_ctx_object_table;
+ 
+--- a/src/mesa/util/hash_table.c
++++ b/src/mesa/util/hash_table.c
+@@ -305,8 +305,9 @@
+    ht->deleted_key = deleted_key;
+ }
+ 
+-static struct hash_entry *
+-hash_table_search(struct hash_table *ht, uint32_t hash, const void *key)
++static inline struct hash_entry *
++hash_table_search(struct hash_table *ht, uint32_t hash, const void *key,
++                  bool u64_key)
+ {
+    assert(!key_pointer_is_reserved(ht, key));
+ 
+@@ -322,7 +323,8 @@
+       if (entry_is_free(entry)) {
+          return NULL;
+       } else if (entry_is_present(ht, entry) && entry->hash == hash) {
+-         if (ht->key_equals_function(key, entry->key)) {
++         if (u64_key ? _mesa_key_u64_equal(key, entry->key)
++                     : ht->key_equals_function(key, entry->key)) {
+             return entry;
+          }
+       }
+@@ -345,15 +347,26 @@
+ _mesa_hash_table_search(struct hash_table *ht, const void *key)
+ {
+    assert(ht->key_hash_function);
+-   return hash_table_search(ht, ht->key_hash_function(key), key);
++   return hash_table_search(ht, ht->key_hash_function(key), key, false);
+ }
+ 
++/* Venus stores pointers to 64-bit IDs. Inline both callbacks while
++ * retaining the generic probe sequence, including deleted entries.
++ */
+ struct hash_entry *
++_mesa_hash_table_search_u64_key(struct hash_table *ht, uint64_t key)
++{
++   assert(ht->key_hash_function == _mesa_hash_u64);
++   assert(ht->key_equals_function == _mesa_key_u64_equal);
++   return hash_table_search(ht, _mesa_hash_u64(&key), &key, true);
++}
++
++struct hash_entry *
+ _mesa_hash_table_search_pre_hashed(struct hash_table *ht, uint32_t hash,
+                                   const void *key)
+ {
+    assert(ht->key_hash_function == NULL || hash == ht->key_hash_function(key));
+-   return hash_table_search(ht, hash, key);
++   return hash_table_search(ht, hash, key, false);
+ }
+ 
+ static struct hash_entry *
+@@ -655,6 +668,12 @@
+    return XXH32(key, 4, 0);
+ }
+ 
++uint32_t
++_mesa_hash_u64(const void *key)
++{
++   return XXH32(key, sizeof(uint64_t), 0);
++}
++
+ /** FNV-1a string hash implementation */
+ uint32_t
+ _mesa_hash_string(const void *_key)
+@@ -694,6 +713,12 @@
+ _mesa_key_u32_equal(const void *a, const void *b)
+ {
+    return *((const uint32_t *)a) == *((const uint32_t *)b);
++}
++
++bool
++_mesa_key_u64_equal(const void *a, const void *b)
++{
++   return *(const uint64_t *)a == *(const uint64_t *)b;
+ }
+ 
+ /**
+--- a/src/mesa/util/hash_table.h
++++ b/src/mesa/util/hash_table.h
+@@ -96,6 +96,8 @@
+ struct hash_entry *
+ _mesa_hash_table_search(struct hash_table *ht, const void *key);
+ struct hash_entry *
++_mesa_hash_table_search_u64_key(struct hash_table *ht, uint64_t key);
++struct hash_entry *
+ _mesa_hash_table_search_pre_hashed(struct hash_table *ht, uint32_t hash,
+                                   const void *key);
+ void _mesa_hash_table_remove(struct hash_table *ht,
+@@ -117,11 +119,13 @@
+ uint32_t _mesa_hash_int(const void *key);
+ uint32_t _mesa_hash_uint(const void *key);
+ uint32_t _mesa_hash_u32(const void *key);
++uint32_t _mesa_hash_u64(const void *key);
+ uint32_t _mesa_hash_string(const void *key);
+ uint32_t _mesa_hash_pointer(const void *pointer);
+ 
+ bool _mesa_key_int_equal(const void *a, const void *b);
+ bool _mesa_key_uint_equal(const void *a, const void *b);
+ bool _mesa_key_u32_equal(const void *a, const void *b);
++bool _mesa_key_u64_equal(const void *a, const void *b);
+ bool _mesa_key_string_equal(const void *a, const void *b);
+ bool _mesa_key_pointer_equal(const void *a, const void *b);

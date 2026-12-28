@@ -1,0 +1,746 @@
+#!/bin/sh
+# Build the native ARM64 host app; converter distribution policy permits one exact Apple universal dylib.
+# Linux runtime data remains a sealed versioned package. It can be included
+# explicitly for a self-contained local bundle or distributed separately.
+#   build-macos-app --check-libraries   only check the bundled libraries built beforehand
+set -eu
+
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
+# Timestamped phase lines: a build log must show where its time went.
+phase() { printf '== %s %s\n' "$(date +%T)" "$1"; }
+python3 "$project_dir/tools/build/build_checkout.py" "$project_dir"
+destination=${1:-"$project_dir/build/bundles/Portwyn.app"}
+identity=${PORTWYN_CODESIGN_IDENTITY:--}
+test_application_support_root=${PORTWYN_TEST_APPLICATION_SUPPORT_ROOT:-}
+test_cache_root=${PORTWYN_TEST_CACHE_ROOT:-}
+test_desktop_backend=${PORTWYN_TEST_DESKTOP_BACKEND:-}
+. "$project_dir/scripts/lib/cargo-cache-env"
+cargo_target_dir=$CARGO_TARGET_DIR
+virgl_dir=${PORTWYN_HOST_VIRGL_BUILD_ROOT:-"$project_dir/build/upstream/virglrenderer/build-portwyn"}
+moltenvk_dir=${PORTWYN_MOLTENVK_OUTPUT_DIR:-"$project_dir/build/runtime/moltenvk"}
+kosmickrisp_dir=${PORTWYN_KOSMICKRISP_OUTPUT_DIR:-"$project_dir/build/runtime/kosmickrisp"}
+export PORTWYN_KOSMICKRISP_OUTPUT_DIR="$kosmickrisp_dir"
+case "$virgl_dir" in
+    /*) ;;
+    *) echo 'PORTWYN_HOST_VIRGL_BUILD_ROOT must be an absolute build root (src/ and server/)' >&2; exit 2 ;;
+esac
+bundle_cgl=${PORTWYN_BUNDLE_CGL:-1}
+case "$bundle_cgl" in 0|1) ;; *) echo 'PORTWYN_BUNDLE_CGL must be 0 or 1' >&2; exit 2 ;; esac
+cgl_dir=${PORTWYN_CGL_RENDERER_BUILD_DIR:-"$project_dir/build/build/virgl-cgl"}
+cgl_runtime=${PORTWYN_CGL_RENDERER_OUTPUT_DIR:-"$project_dir/build/runtime/virgl-cgl"}
+cgl_bundle_vmm="$project_dir/build/build/cgl-bundle/portwyn-vmm"
+runtime_version=${PORTWYN_RUNTIME_VERSION:-$(tr -d '[:space:]' < "$project_dir/config/runtime-version")}
+runtime_package=${PORTWYN_RUNTIME_PACKAGE:-${PORTWYN_RUNTIME_VERIFY_PACKAGE:-"$project_dir/build/runtime-package/PortwynRuntime-$runtime_version.tar.zst"}}
+runtime_package_url=${PORTWYN_RUNTIME_PACKAGE_URL:-}
+embed_runtime=${PORTWYN_EMBED_RUNTIME_PACKAGE:-0}
+case "$embed_runtime" in 0|1) ;; *) echo 'PORTWYN_EMBED_RUNTIME_PACKAGE must be 0 or 1' >&2; exit 2 ;; esac
+runtime_requirement=${PORTWYN_RUNTIME_REQUIREMENT:-}
+if test -z "$runtime_requirement" && test -z "${PORTWYN_RUNTIME_PACKAGE:-}" && \
+    test -z "$runtime_package_url" && test -f "$project_dir/config/runtime-requirement-$runtime_version.json"; then
+    runtime_requirement="$project_dir/config/runtime-requirement-$runtime_version.json"
+fi
+if test -n "${PORTWYN_RUNTIME_VERIFY_PACKAGE:-}"; then
+    if test -z "$runtime_requirement" || test -n "${PORTWYN_RUNTIME_PACKAGE:-}"; then
+        echo 'PORTWYN_RUNTIME_VERIFY_PACKAGE requires a reviewed requirement and no package input' >&2
+        exit 2
+    fi
+    case "$runtime_package" in /*) ;; *)
+        echo 'PORTWYN_RUNTIME_VERIFY_PACKAGE must be absolute' >&2; exit 2 ;;
+    esac
+fi
+ext4_tools="$project_dir/build/runtime/ext4-tools"
+e2fsck="$ext4_tools/bin/e2fsck"
+e2image="$ext4_tools/bin/e2image"
+debugfs="$ext4_tools/dev-bin/debugfs"
+e2fsprogs_notice="$ext4_tools/licenses/e2fsprogs-NOTICE"
+ext4_tools_provenance="$ext4_tools/provenance.json"
+# Homebrew's GLib targets the build Mac's macOS; on macOS 27 it calls pipe2,
+# which macOS 26 lacks, so the VMM could not load there. Bundle the pinned
+# build for the oldest supported macOS in its place (scripts/build/host/build-glib-host).
+glib_host_library="$project_dir/build/runtime/glib-host/lib/libglib-2.0.0.dylib"
+slirp_host_root="$project_dir/build/runtime/slirp-host"
+pcre2_host_library="$project_dir/build/runtime/pcre2-host/lib/libpcre2-8.0.dylib"
+xz_host_library="$project_dir/build/runtime/xz-host/lib/liblzma.5.dylib"
+# Homebrew zstd 1.5.7_1, arm64_tahoe bottle
+# 628a4ef53428d0078e3d76d297171ce8d0294f5ec1de3f20305e08c4dd333565, poured
+# (install names relocated, ad hoc signed with 4 KiB pages). A different local
+# binary must be reviewed and pinned before it can enter a signed app. Name the
+# keg, not opt/zstd: Homebrew moves that link on upgrade, and its cleanup can
+# delete the old keg. A copy in build/host-tools/zstd-1.5.7_1 is used then;
+# PORTWYN_ZSTD_HOST_KEG names another.
+# zstd 1.6.0 changes the seed bytes even with the same compression flags.
+# Upgrade the CLI and dylib with the tools/build/runtime_seed.py release encoder.
+zstd_keg=${PORTWYN_ZSTD_HOST_KEG:-/opt/homebrew/Cellar/zstd/1.5.7_1}
+if [ -z "${PORTWYN_ZSTD_HOST_KEG:-}" ] && [ ! -d "$zstd_keg" ]; then
+    zstd_keg="$project_dir/build/host-tools/zstd-1.5.7_1"
+fi
+zstd_host_binary=${PORTWYN_ZSTD_HOST_BINARY:-"$zstd_keg/bin/zstd"}
+zstd_host_license=${PORTWYN_ZSTD_HOST_LICENSE:-"$zstd_keg/LICENSE"}
+zstd_host_library="$zstd_keg/lib/libzstd.1.dylib"
+zstd_host_sha256=0af7fa9c0ec14c10a401c6fc44b5d4a028642c70cfb96d9399b35db28f2bf637
+zstd_library_sha256=a28c3a5b6384aaa63d4a29d771b2cf318a2986d2f813d5c9abe106dc9742a6b7
+zstd_license_sha256=7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8
+# Homebrew lz4 1.11.1, arm64_sequoia bottle (macOS 15.0 minimum).
+# Extract lz4/1.11.1 as the keg below, including its formula and notices.
+# The bundle step relocates the library from the original bottle bytes.
+# https://ghcr.io/v2/homebrew/core/lz4/blobs/sha256:69c0c38e660f81b36bbd165a77d7619d2b8b6b175bf670a4840aaaaddd86a520
+lz4_keg=${PORTWYN_LZ4_HOST_KEG:-"$project_dir/build/host-tools/lz4-1.11.1"}
+lz4_host_library="$lz4_keg/lib/liblz4.1.dylib"
+lz4_library_sha256=e0d2795b9726af16dc382fe5e5060c4356b4b6c6e42ed7c0a13f488925a58364
+
+for command in cargo codesign cp ditto file find install_name_tool lipo mkdir mktemp mv otool rm sed sort awk tar python3 shasum stat tr; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required build command: $command" >&2
+        exit 1
+    }
+done
+# The small libraries the app holds and this build doesn't make.
+check_libraries() {
+    test -f "$glib_host_library" || {
+        echo "missing $glib_host_library; run scripts/build/host/build-glib-host" >&2; exit 1;
+    }
+    for artifact in "$e2fsck" "$e2image" "$debugfs" "$e2fsprogs_notice" "$ext4_tools_provenance" \
+        "$pcre2_host_library" "$xz_host_library" "$lz4_host_library"; do
+        test -s "$artifact" || { printf '%s\n' "missing pinned bundle artifact: $artifact" >&2; exit 1; }
+    done
+    test "$(shasum -a 256 "$lz4_host_library" | awk '{print $1}')" = "$lz4_library_sha256" || {
+        printf '%s\n' 'host lz4 library does not match the reviewed ARM64 artifact' >&2
+        exit 1
+    }
+    # Refuse ext4 tools built without the current overlay fixes.
+    python3 - "$ext4_tools_provenance" "$project_dir" <<'PY' || exit 1
+import hashlib, json, sys
+from pathlib import Path
+builder = json.loads(Path(sys.argv[1]).read_text())["builder"]
+root = Path(sys.argv[2])
+for key, path in (("sha256", "tools/build/build_ext4_tools.py"),
+                  ("lock_sha256", "config/ext4-tools-host.lock.toml"),
+                  ("overlay_io_sha256", "tools/build/ext4_overlay_io.c")):
+    if builder.get(key) != hashlib.sha256((root / path).read_bytes()).hexdigest():
+        sys.exit(f"ext4-tools are stale for {path}; run tools/build/build_ext4_tools.py")
+PY
+    python3 - "$slirp_host_root" "$project_dir/scripts/build/host/build-slirp-host" "$glib_host_library" <<'PY' || exit 1
+import hashlib, json, sys
+from pathlib import Path
+
+output, builder, glib = map(Path, sys.argv[1:])
+try:
+    lock = json.loads((output / 'build.lock').read_text())
+    for field, path in (
+        ('builder_sha256', builder),
+        ('library_sha256', output / 'lib/libslirp.0.dylib'),
+        ('glib_library_sha256', glib),
+    ):
+        if lock[field] != hashlib.sha256(path.read_bytes()).hexdigest():
+            raise ValueError(f'{field} mismatch')
+except (OSError, ValueError, KeyError, TypeError) as error:
+    sys.exit(f'Run scripts/build/host/build-slirp-host first ({error})')
+PY
+    # The notices need these locks too. Incomplete notices are allowed only in a test app.
+    test "${PORTWYN_ALLOW_INCOMPLETE_NOTICES:-0}" = 1 || python3 -B - "$project_dir" glib libslirp pcre2 xz <<'PY' || exit 1
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+from tools.build.third_party_notices import rebuilt_library
+rebuilds = json.loads((root / "config/third-party-notices.json").read_text())["homebrew_rebuilds"]
+for name in sys.argv[2:]:
+    try:
+        rebuilt_library(root, rebuilds[name])
+    except (OSError, ValueError) as error:
+        sys.exit(f"{name}: {error}; run {rebuilds[name]['builder']}")
+PY
+}
+if test "${1:-}" = --check-libraries; then check_libraries; exit 0; fi
+test ! -e "$destination" || {
+    printf '%s\n' "refusing to overwrite existing app bundle: $destination" >&2
+    exit 1
+}
+if test -n "$test_application_support_root" && test "${test_application_support_root#/}" = "$test_application_support_root"; then
+    printf '%s\n' 'PORTWYN_TEST_APPLICATION_SUPPORT_ROOT must be an absolute path' >&2
+    exit 1
+fi
+if test -n "$test_cache_root" && test "${test_cache_root#/}" = "$test_cache_root"; then
+    printf '%s\n' 'PORTWYN_TEST_CACHE_ROOT must be an absolute path' >&2
+    exit 1
+fi
+if test -n "$test_desktop_backend"; then
+    case "$test_desktop_backend" in
+        labwc|x11) ;;
+        *) printf '%s\n' 'PORTWYN_TEST_DESKTOP_BACKEND must be labwc or x11' >&2; exit 2 ;;
+    esac
+    if test -z "$test_application_support_root"; then
+        printf '%s\n' 'PORTWYN_TEST_DESKTOP_BACKEND requires an isolated test application support root' >&2
+        exit 2
+    fi
+fi
+# Host-only builds can use a reviewed download lock, with its matching local
+# package required above for graphics provenance. No Linux build tree is needed.
+set -- --version "$runtime_version"
+if test -n "$runtime_requirement"; then
+    if test -n "${PORTWYN_RUNTIME_PACKAGE:-}" || test -n "$runtime_package_url"; then
+        printf '%s\n' 'choose PORTWYN_RUNTIME_REQUIREMENT or PACKAGE/URL, not both' >&2
+        exit 2
+    fi
+    set -- "$@" --record "$runtime_requirement"
+else
+    set -- "$@" --package "$runtime_package"
+    if test -n "$runtime_package_url"; then set -- "$@" --url "$runtime_package_url"; fi
+fi
+# Session summaries upload only to an endpoint fixed at build time. An unset
+# value builds an app that never uploads; an empty one must not compile in "".
+telemetry_endpoint=${PORTWYN_TELEMETRY_ENDPOINT:-}
+case "$telemetry_endpoint" in
+    '') unset PORTWYN_TELEMETRY_ENDPOINT ;;
+    *[!A-Za-z0-9./:_-]*)
+        echo 'PORTWYN_TELEMETRY_ENDPOINT has characters a plain URL never needs' >&2; exit 2 ;;
+    https://*/v1/events) export PORTWYN_TELEMETRY_ENDPOINT="$telemetry_endpoint" ;;
+    *) echo 'PORTWYN_TELEMETRY_ENDPOINT must be an https:// URL ending in /v1/events' >&2; exit 2 ;;
+esac
+echo "Session summary endpoint: ${telemetry_endpoint:-none (this app never uploads)}"
+release_build=${PORTWYN_RELEASE_BUILD:-0}
+build_features=portwyn-vmm/venus
+if test "${PORTWYN_BUILD_DEVELOPER_TOOLS:-0}" = 1; then
+    if test "$release_build" = 1; then
+        echo 'Release bundles cannot include developer tools' >&2
+        exit 2
+    fi
+    build_features="$build_features,portwyn-app/developer-tools"
+fi
+if test "$release_build" = 1; then set -- "$@" --release; fi
+if test -n "${PORTWYN_RUNTIME_DELTA_PACKAGE:-}"; then
+    set -- "$@" --delta-package "$PORTWYN_RUNTIME_DELTA_PACKAGE"
+fi
+runtime_requirement_json=$(python3 "$project_dir/tools/build/runtime_requirement.py" "$@")
+if test "$embed_runtime" = 1 && test -n "$runtime_requirement"; then
+    echo 'Embedding requires an explicit runtime package, not a requirement-only build' >&2
+    exit 2
+fi
+if test "$release_build" = 1; then
+    release_url=$(printf '%s' "$runtime_requirement_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["package_url"])')
+    python3 "$project_dir/tools/runtime_release_gate.py" release-config \
+        --version "$runtime_version" --url "$release_url" \
+        --codesign-identity "$identity" \
+        --test-application-support-root "$test_application_support_root" \
+        --test-cache-root "$test_cache_root"
+fi
+
+python3 "$project_dir/tools/build/build_checkout.py" --revision "$project_dir" >/dev/null
+# Check the bytes and every required patch before spending time on Cargo or
+# staging a bundle, but after the cheap release-configuration guards above.
+# Legacy locks are accepted only when they prove the complete
+# current patch set; recording a stale lock is not a freshness check.
+graphics_records=$(mktemp -d /tmp/portwyn-graphics-bundle.XXXXXX)
+trap 'rm -rf "$graphics_records"' EXIT
+trap 'exit 1' HUP INT TERM
+set -- host --virgl "$virgl_dir" --moltenvk "$moltenvk_dir" \
+    --kosmickrisp "$kosmickrisp_dir" --output "$graphics_records/host.json"
+if test "$bundle_cgl" = 1; then set -- "$@" --cgl "$cgl_runtime"; fi
+phase "checking graphics provenance"
+python3 "$project_dir/tools/build/graphics_provenance.py" "$@"
+# Reject old/partial MSC outputs instead of silently omitting their converter.
+bundle_msc=$(python3 "$project_dir/tools/msc/msc_bundle.py" enabled --driver "$kosmickrisp_dir")
+# Pin the manifest from the exact package in the signed app's requirement.
+printf '%s\n' "$runtime_requirement_json" > "$graphics_records/runtime-requirement.json"
+python3 "$project_dir/tools/runtime_release_gate.py" package "$runtime_package" \
+    --version "$runtime_version" --requirement "$graphics_records/runtime-requirement.json" \
+    > "$graphics_records/requirement-package.json"
+runtime_requirement_json=$(python3 - "$graphics_records/requirement-package.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as stream:
+    package = json.load(stream)
+record = package["requirement"]
+record["manifest_sha256"] = package["members"]["manifest.json"]["sha256"]
+print(json.dumps(record, indent=2, sort_keys=True))
+PY
+)
+python3 "$project_dir/tools/build/graphics_provenance.py" package \
+    --package "$runtime_package" --output "$graphics_records/guest.json"
+for artifact in \
+    "$project_dir/config/macos/Portwyn-Info.plist" \
+    "$project_dir/config/macos/Portwyn.icns" \
+    "$project_dir/config/macos/PortwynVMMService-Info.plist" \
+    "$project_dir/config/graphics-catalogue.toml" \
+    "$project_dir/config/portwyn-vmm.entitlements" \
+    "$virgl_dir/server/virgl_render_server" \
+    "$virgl_dir/src/libvirglrenderer.1.dylib" \
+    "$project_dir/build/runtime/epoxy/lib/libepoxy.0.dylib" \
+    "$moltenvk_dir/libMoltenVK.dylib" \
+    "$project_dir/build/runtime/dxmt/lib/libdxmt-native.dylib" \
+    "$kosmickrisp_dir/lib/libvulkan_kosmickrisp.dylib" \
+    "$kosmickrisp_dir/lib/libSPIRV-Tools.dylib" \
+    "$kosmickrisp_dir/loader/lib/libvulkan.1.dylib" \
+    "$kosmickrisp_dir/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
+    "$zstd_host_binary" "$zstd_host_library" "$zstd_host_license"; do
+    test -s "$artifact" || {
+        printf '%s\n' "missing pinned bundle artifact: $artifact" >&2
+        exit 1
+    }
+done
+test "$(shasum -a 256 "$zstd_host_binary" | awk '{print $1}')" = "$zstd_host_sha256" || {
+    printf '%s\n' 'host zstd binary does not match the reviewed ARM64 artifact' >&2
+    exit 1
+}
+test "$(shasum -a 256 "$zstd_host_library" | awk '{print $1}')" = "$zstd_library_sha256" || {
+    printf '%s\n' 'host zstd library does not match the reviewed ARM64 artifact' >&2
+    exit 1
+}
+test "$(shasum -a 256 "$zstd_host_license" | awk '{print $1}')" = "$zstd_license_sha256" || {
+    printf '%s\n' 'host zstd license does not match the reviewed artifact' >&2
+    exit 1
+}
+check_libraries
+
+phase "compiling"
+export PORTWYN_SLIRP_PREFIX="$slirp_host_root"
+if test "$bundle_cgl" = 1; then
+    test -f "$cgl_runtime/build.lock" && test -f "$cgl_runtime/artifacts.sha256" || {
+        echo 'Run scripts/build/host/build-virgl-cgl-host first, or set PORTWYN_BUNDLE_CGL=0 to build without Apple OpenGL' >&2; exit 1;
+    }
+    (cd "$project_dir" && shasum -a 256 -c "$cgl_runtime/artifacts.sha256")
+    PORTWYN_VIRGL_LIB_DIR="$cgl_dir/src" cargo build --locked --release \
+        -p portwyn-vmm --features virgl-cgl
+    mkdir -p "$(dirname -- "$cgl_bundle_vmm")"
+    cp "$cargo_target_dir/release/portwyn-vmm" "$cgl_bundle_vmm"
+fi
+PORTWYN_VIRGL_LIB_DIR="$virgl_dir/src" \
+    cargo build --locked --release -p portwyn-app -p portwyn-vmm -p portwyn-xpc \
+    -p portwyn-render-sandbox --features "$build_features"
+phase "staging bundle"
+
+app_binary="$cargo_target_dir/release/Portwyn"
+vmm_binary="$cargo_target_dir/release/portwyn-vmm"
+vmm_service_binary="$cargo_target_dir/release/portwyn-vmm-service"
+app_helper_binary="$cargo_target_dir/release/portwyn-app-helper"
+test -x "$app_binary" && test -x "$vmm_binary" && test -x "$vmm_service_binary" || {
+    printf '%s\n' 'release build did not produce Portwyn, portwyn-vmm, and the VMM XPC service' >&2
+    exit 1
+}
+
+mkdir -p "$(dirname -- "$destination")"
+temporary=$(mktemp -d "$(dirname -- "$destination")/.portwyn-app.XXXXXX")
+cleanup() { rm -rf "$temporary" "$graphics_records"; }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+bundle="$temporary/Portwyn.app"
+contents="$bundle/Contents"
+macos="$contents/MacOS"
+frameworks="$contents/Frameworks"
+resources="$contents/Resources"
+xpc_services="$contents/XPCServices"
+vmm_service_bundle="$xpc_services/PortwynVMMService.xpc"
+# Each guest app in App windows runs as a copy of this app.
+app_helper_bundle="$contents/Helpers/Portwyn App.app"
+mkdir -p "$macos" "$frameworks" "$resources/config" \
+    "$app_helper_bundle/Contents/MacOS" "$app_helper_bundle/Contents/Resources" \
+    "$resources/ext4-tools/bin" "$resources/ext4-tools/licenses" \
+    "$resources/runtime-tools/licenses" "$resources/licenses/portwyn" \
+    "$resources/kosmickrisp/icd.d" \
+    "$vmm_service_bundle/Contents/MacOS"
+
+cp "$project_dir/LICENSE" "$project_dir/LICENSE-MIT" "$project_dir/LICENSE-APACHE" \
+    "$resources/licenses/portwyn/"
+cp "$project_dir/config/macos/Portwyn-Info.plist" "$contents/Info.plist"
+if test -n "${PORTWYN_UPDATE_CONFIG:-}"; then
+    python3 "$project_dir/tools/release/github_release.py" validate-update-config "$PORTWYN_UPDATE_CONFIG"
+    cp "$PORTWYN_UPDATE_CONFIG" "$resources/config/app-updates.json"
+    # Finder's Get Info shows the full release version, e.g. 0.1.0-alpha.1.
+    # Updates compare the signed config, and CFBundleVersion stays numeric.
+    update_version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["current_version"])' "$PORTWYN_UPDATE_CONFIG")
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $update_version" "$contents/Info.plist"
+fi
+cp "$project_dir/config/macos/Portwyn.icns" "$resources/Portwyn.icns"
+if test -n "$test_application_support_root"; then
+    /usr/libexec/PlistBuddy -c "Add :PortwynTestApplicationSupportRoot string $test_application_support_root" "$contents/Info.plist"
+    if test -z "$test_cache_root"; then
+        test_cache_root="$test_application_support_root/cache"
+    fi
+fi
+if test -n "$test_cache_root"; then
+    /usr/libexec/PlistBuddy -c "Add :PortwynTestCacheRoot string $test_cache_root" "$contents/Info.plist"
+fi
+if test -n "$test_desktop_backend"; then
+    /usr/libexec/PlistBuddy -c "Add :PortwynTestDesktopBackend string $test_desktop_backend" "$contents/Info.plist"
+fi
+cp "$app_binary" "$macos/Portwyn"
+cp "$vmm_binary" "$macos/portwyn-vmm"
+install -m 755 "$zstd_host_binary" "$macos/zstd"
+cp "$virgl_dir/server/virgl_render_server" "$macos/virgl_render_server"
+cp "$cargo_target_dir/release/portwyn-render-sandbox" "$macos/portwyn-render-sandbox"
+if test "$bundle_msc" = 1; then
+    cp "$kosmickrisp_dir/bin/portwyn-msc-compile-worker" "$macos/portwyn-msc-compile-worker"
+fi
+if test "$bundle_cgl" = 1; then
+    mkdir -p "$frameworks/virgl-cgl"
+    cp "$cgl_bundle_vmm" "$macos/portwyn-vmm-cgl"
+    cp "$cgl_dir/server/virgl_render_server" "$macos/virgl_render_server-cgl"
+    cp -L "$cgl_dir/src/libvirglrenderer.1.dylib" "$frameworks/virgl-cgl/"
+    cgl_epoxy="$project_dir/build/runtime/epoxy-cgl/lib/libepoxy.0.dylib"
+    # A preserved build cache may be reached through a different checkout.
+    # Accept its canonical path only for the same hash-verified pinned dylib.
+    cgl_epoxy_resolved=$(python3 - "$cgl_epoxy" "$cgl_runtime/artifacts.sha256" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import sys
+
+library = Path(sys.argv[1]).resolve(strict=True)
+records = {}
+for line in Path(sys.argv[2]).read_text().splitlines():
+    digest, path = line.split("  ", 1)
+    records[Path(path).resolve(strict=True)] = digest
+with library.open("rb") as stream:
+    if hashlib.file_digest(stream, "sha256").hexdigest() != records.get(library):
+        raise SystemExit("CGL epoxy does not match the pinned artifact")
+print(library)
+PYTHON
+)
+    cgl_epoxy_id=$(/usr/bin/otool -D "$cgl_epoxy" | /usr/bin/sed -n '2p')
+    case "$cgl_epoxy_id" in
+        "$cgl_epoxy"|"$cgl_epoxy_resolved") ;;
+        *) echo 'CGL epoxy install name does not match its pinned library' >&2; exit 1 ;;
+    esac
+    cp -L "$cgl_epoxy" "$frameworks/virgl-cgl/"
+    install_name_tool -id '@rpath/virgl-cgl/libvirglrenderer.1.dylib' "$frameworks/virgl-cgl/libvirglrenderer.1.dylib"
+    install_name_tool -id '@rpath/virgl-cgl/libepoxy.0.dylib' "$frameworks/virgl-cgl/libepoxy.0.dylib"
+    for artifact in "$macos/portwyn-vmm-cgl" "$macos/virgl_render_server-cgl" "$frameworks/virgl-cgl"/*.dylib; do
+        install_name_tool -change '@rpath/libvirglrenderer.1.dylib' '@rpath/virgl-cgl/libvirglrenderer.1.dylib' "$artifact"
+        install_name_tool -change "$cgl_epoxy" '@rpath/virgl-cgl/libepoxy.0.dylib' "$artifact"
+        if test "$cgl_epoxy_id" != "$cgl_epoxy"; then
+            install_name_tool -change "$cgl_epoxy_id" '@rpath/virgl-cgl/libepoxy.0.dylib' "$artifact"
+        fi
+    done
+fi
+cp "$project_dir/config/macos/PortwynVMMService-Info.plist" "$vmm_service_bundle/Contents/Info.plist"
+cp "$vmm_service_binary" "$vmm_service_bundle/Contents/MacOS/portwyn-vmm-service"
+cp "$project_dir/config/macos/PortwynAppHelper-Info.plist" "$app_helper_bundle/Contents/Info.plist"
+cp "$app_helper_binary" "$app_helper_bundle/Contents/MacOS/portwyn-app-helper"
+cp "$project_dir/config/macos/Portwyn.icns" "$app_helper_bundle/Contents/Resources/AppIcon.icns"
+python3 "$project_dir/tools/lib/public_material.py" catalogue \
+    "$project_dir/config/graphics-catalogue.toml" "$project_dir/config/graphics-catalogue-product.toml" --check
+cp "$project_dir/config/graphics-catalogue-product.toml" "$resources/config/graphics-catalogue.toml"
+# Heroic downloads on first use; the guest image carries the same pin.
+cp "$project_dir/config/heroic.json" "$resources/config/heroic.json"
+if test -n "${PORTWYN_LINUX_GAMES_REQUIREMENT:-}"; then
+    cp "$PORTWYN_LINUX_GAMES_REQUIREMENT" "$resources/config/linux-games.json"
+    # The package's hash and sizes stay pinned when its public release URL
+    # becomes known. Never bake a guessed repository into the source tree.
+    if test -n "${PORTWYN_LINUX_GAMES_URL:-}"; then
+        python3 - "$resources/config/linux-games.json" "$PORTWYN_LINUX_GAMES_URL" <<'PY'
+from pathlib import Path
+import json, sys
+path = Path(sys.argv[1])
+assert sys.argv[2].startswith('https://'), 'Linux Games requires an HTTPS release URL'
+data = json.loads(path.read_text())
+data['url'] = sys.argv[2]
+path.write_text(json.dumps(data, indent=2) + '\n')
+PY
+    fi
+fi
+cp "$graphics_records/host.json" "$resources/config/host-graphics-provenance.json"
+cp "$graphics_records/guest.json" "$resources/config/guest-graphics-provenance.json"
+if test -n "${PORTWYN_PRERELEASE_SETTINGS_POLICY:-}"; then
+    python3 -m json.tool "$PORTWYN_PRERELEASE_SETTINGS_POLICY" >/dev/null
+    cp "$PORTWYN_PRERELEASE_SETTINGS_POLICY" "$resources/config/prerelease-settings.json"
+fi
+printf '%s\n' "$runtime_requirement_json" > "$resources/config/runtime-requirement.json"
+# The seed's file index lets this app update an installed runtime in place
+# without unpacking the seed image (about 5 GB a small Mac may not have). It
+# is made once per seed and reused; a build with only a requirement record and
+# no local package ships without it and updates the old way.
+if test -f "$runtime_package"; then
+    phase "seed index"
+    python3 "$project_dir/tools/build/runtime_seed_index.py" --package "$runtime_package" \
+        --output "$resources/config/runtime-seed-index.json.zst" \
+        --tool "$cargo_target_dir/release/portwyn-seed-index" --zstd "$zstd_host_binary" \
+        --debugfs "$debugfs" --e2fsck "$e2fsck"
+else
+    printf '%s\n' 'No local runtime package: this app ships without a seed index' >&2
+fi
+if test "$embed_runtime" = 1; then
+    cp "$runtime_package" "$resources/runtime-package.tar.zst"
+fi
+python3 - "$project_dir" "$resources/config/host-build-provenance.json" "$bundle_cgl" "$virgl_dir" "$moltenvk_dir" "$kosmickrisp_dir" "$cgl_runtime" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+names = [
+    'build/runtime/glib-host/build.lock',
+    'build/runtime/pcre2-host/build.lock',
+    'build/runtime/slirp-host/build.lock',
+    'build/runtime/xz-host/build.lock',
+    'build/runtime/moltenvk/build.inputs',
+    'build/runtime/dxmt/build.lock',
+    'build/runtime/kosmickrisp/build.lock',
+    'build/runtime/kosmickrisp/loader/build.lock',
+    'build/runtime/epoxy/build.lock',
+    'build/upstream/virglrenderer/build-portwyn/portwyn-artifacts.lock',
+    'build/upstream/virglrenderer/build-portwyn/portwyn-dependency.inputs',
+]
+if sys.argv[3] == '1':
+    names += ['build/runtime/virgl-cgl/build.lock']
+records = {}
+for name in names:
+    path = root / name
+    for prefix, selected in (
+        ('build/upstream/virglrenderer/build-portwyn', sys.argv[4]),
+        ('build/runtime/moltenvk', sys.argv[5]),
+        ('build/runtime/kosmickrisp', sys.argv[6]),
+        ('build/runtime/virgl-cgl', sys.argv[7]),
+    ):
+        if name.startswith(prefix + '/'):
+            path = Path(selected) / name[len(prefix) + 1:]
+            break
+    data = path.read_bytes()
+    selected_name = name.removeprefix('build/runtime/').removeprefix('build/upstream/')
+    records[selected_name] = {'sha256': hashlib.sha256(data).hexdigest(),
+                     'size': len(data)}
+Path(sys.argv[2]).write_text(json.dumps({'schema_version': 1, 'build_metadata': records},
+                                    indent=2, sort_keys=True) + '\n')
+PY
+if test -n "$test_desktop_backend"; then
+    printf '%s\n' '{"file_format_version":"1.0.0","ICD":{"library_path":"../../Frameworks/libMoltenVK.dylib","api_version":"1.4.0"}}' > "$resources/config/test-moltenvk-icd.json"
+fi
+cp "$kosmickrisp_dir/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
+    "$resources/kosmickrisp/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+# The staged manifest names its neighboring build-tree library. In a signed
+# bundle it must name the relocated Frameworks copy, without an absolute path
+# or an opportunity to fall back to MoltenVK.
+sed -i '' 's|"../lib/libvulkan_kosmickrisp.dylib"|"../../../Frameworks/libvulkan_kosmickrisp.dylib"|' \
+    "$resources/kosmickrisp/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+grep -Fq '"../../../Frameworks/libvulkan_kosmickrisp.dylib"' \
+    "$resources/kosmickrisp/icd.d/kosmickrisp_mesa_icd.aarch64.json" || {
+    printf '%s\n' 'KosmicKrisp ICD manifest was not relocated for the bundle' >&2
+    exit 1
+}
+cp "$e2fsck" "$resources/ext4-tools/bin/e2fsck"
+cp "$e2image" "$resources/ext4-tools/bin/e2image"
+cp "$debugfs" "$resources/ext4-tools/bin/debugfs"
+cp "$e2fsprogs_notice" "$resources/ext4-tools/licenses/e2fsprogs-NOTICE"
+cp "$ext4_tools_provenance" "$resources/ext4-tools/provenance.json"
+cp "$zstd_host_license" "$resources/runtime-tools/licenses/zstd-LICENSE"
+printf '{"tool":"zstd","version":"1.5.7_1","source_binary_sha256":"%s","library_sha256":"%s","license_sha256":"%s"}\n' \
+    "$zstd_host_sha256" "$zstd_library_sha256" "$zstd_license_sha256" \
+    > "$resources/runtime-tools/zstd-provenance.json"
+
+# Each line maps every observed install name to its one bundle-relative name.
+# Only explicitly selected libraries can enter the bundle.
+aliases="$temporary/dependency-aliases"
+: > "$aliases"
+copy_library() {
+    source=$1
+    test -f "$source" || { printf '%s\n' "missing dynamic library: $source" >&2; exit 1; }
+    name=$(basename -- "$source")
+    target="$frameworks/$name"
+    test -e "$target" && return
+    cp -L "$source" "$target"
+    printf '%s|@rpath/%s\n' "$source" "$name" >> "$aliases"
+    install_id=$(/usr/bin/otool -D "$source" 2>/dev/null | /usr/bin/sed -n '2p' || true)
+    if test -n "$install_id"; then
+        printf '%s|@rpath/%s\n' "$install_id" "$name" >> "$aliases"
+        install_name_tool -id "@rpath/$name" "$target"
+    fi
+}
+for source in \
+    "$glib_host_library" \
+    "$slirp_host_root/lib/libslirp.0.dylib" \
+    "$pcre2_host_library" \
+    "$xz_host_library" \
+    "$zstd_host_library" \
+    "$lz4_host_library" \
+    "$virgl_dir/src/libvirglrenderer.1.dylib" \
+    "$project_dir/build/runtime/epoxy/lib/libepoxy.0.dylib" \
+    "$moltenvk_dir/libMoltenVK.dylib" \
+    "$project_dir/build/runtime/dxmt/lib/libdxmt-native.dylib" \
+    "$kosmickrisp_dir/lib/libvulkan_kosmickrisp.dylib" \
+    "$kosmickrisp_dir/lib/libSPIRV-Tools.dylib" \
+    "$kosmickrisp_dir/loader/lib/libvulkan.1.dylib"; do
+    copy_library "$source"
+done
+
+find -L "$contents" -type f -print | while IFS= read -r artifact; do
+    /usr/bin/lipo -archs "$artifact" >/dev/null 2>&1 || continue
+    /usr/bin/otool -L "$artifact" | /usr/bin/sed -n '2,$s/^[[:space:]]*\(.*\) (compatibility version .*)$/\1/p' | while IFS= read -r dependency; do
+        selected=$(awk -F '|' -v name="$dependency" '$1 == name {print $2; exit}' "$aliases")
+        if test -n "$selected"; then
+            test "$dependency" = "$selected" || install_name_tool -change "$dependency" "$selected" "$artifact"
+            continue
+        fi
+        case "$dependency" in
+            @*|/System/Library/*|/usr/lib/*) ;;
+            /opt/homebrew/opt/glib/lib/libglib-2.0.0.dylib|/opt/homebrew/Cellar/glib/*/lib/libglib-2.0.0.dylib)
+                install_name_tool -change "$dependency" '@rpath/libglib-2.0.0.dylib' "$artifact"
+                ;;
+            /opt/homebrew/opt/lz4/lib/liblz4.1.dylib|/opt/homebrew/Cellar/lz4/*/lib/liblz4.1.dylib)
+                install_name_tool -change "$dependency" '@rpath/liblz4.1.dylib' "$artifact"
+                ;;
+            /opt/homebrew/opt/xz/lib/liblzma.5.dylib|/opt/homebrew/Cellar/xz/*/lib/liblzma.5.dylib)
+                install_name_tool -change "$dependency" '@rpath/liblzma.5.dylib' "$artifact"
+                ;;
+            *)
+                printf '%s\n' "unpinned dependency in $artifact: $dependency" >&2
+                exit 1
+                ;;
+        esac
+    done
+done
+
+add_rpath() {
+    artifact=$1
+    rpath=$2
+    if ! /usr/bin/otool -l "$artifact" | /usr/bin/awk '
+        /LC_RPATH/ { seen=1; next }
+        seen && /path / { if ($2 == target) found=1; seen=0 }
+        END { exit(found ? 0 : 1) }
+    ' target="$rpath"; then
+        install_name_tool -add_rpath "$rpath" "$artifact"
+    fi
+}
+for artifact in "$macos/Portwyn" "$macos/portwyn-vmm" "$macos/virgl_render_server" "$macos/zstd" "$macos/portwyn-vmm-cgl" "$macos/virgl_render_server-cgl"; do
+    test -f "$artifact" || continue
+    add_rpath "$artifact" '@executable_path/../Frameworks'
+done
+for artifact in "$frameworks"/*.dylib "$frameworks/virgl-cgl"/*.dylib; do
+    test -f "$artifact" || continue
+    add_rpath "$artifact" '@loader_path'
+done
+
+# A checkout/Homebrew rpath would make a seemingly valid bundle depend on its
+# build machine even after every LC_LOAD_DYLIB was relocated. Strip every
+# non-system absolute rpath from every bundled Mach-O, not only the executables:
+# a copied dylib's @rpath dependency participates in dyld's search chain too.
+find -L "$contents" -type f -print | while IFS= read -r artifact; do
+    /usr/bin/lipo -archs "$artifact" >/dev/null 2>&1 || continue
+    /usr/bin/otool -l "$artifact" | /usr/bin/awk '
+        /LC_RPATH/ { seen=1; next }
+        seen && /path / { print $2; seen=0 }
+    ' | while IFS= read -r rpath; do
+        case "$rpath" in
+            @*|/System/*|/usr/lib/*) ;;
+            /*) install_name_tool -delete_rpath "$rpath" "$artifact" ;;
+            *)
+                printf '%s\n' "unsafe relative rpath in $artifact: $rpath" >&2
+                exit 1
+                ;;
+        esac
+    done
+done
+
+# Verify the final load search paths as an explicit self-containment gate. This
+# catches future copied libraries that reintroduce a checkout, Homebrew, or
+# other host-specific search directory without relying on a live lsof audit.
+find -L "$contents" -type f -print | while IFS= read -r artifact; do
+    /usr/bin/lipo -archs "$artifact" >/dev/null 2>&1 || continue
+    /usr/bin/otool -l "$artifact" | /usr/bin/awk '
+        /LC_RPATH/ { seen=1; next }
+        seen && /path / { print $2; seen=0 }
+    ' | while IFS= read -r rpath; do
+        case "$rpath" in
+            @*|/System/*|/usr/lib/*) ;;
+            *)
+                printf '%s\n' "unsafe bundled rpath in $artifact: $rpath" >&2
+                exit 1
+                ;;
+        esac
+    done
+done
+
+# converter distribution policy requires byte-for-byte preservation, including Apple's existing
+# signature and load commands. Copy only after all install_name_tool passes.
+# msc_bundle.py accepts only the pinned file and ships its licence/notices.
+if test "$bundle_msc" = 1; then
+    python3 "$project_dir/tools/msc/msc_bundle.py" stage-app \
+        --driver "$kosmickrisp_dir" --app "$bundle" >/dev/null
+fi
+phase "collecting notices"
+set -- python3 -B "$project_dir/tools/build/third_party_notices.py" \
+    --project "$project_dir" --output "$resources/third-party/notices"
+if test -n "${PORTWYN_KOSMICKRISP_SOURCE_DIR:-}"; then
+    set -- "$@" --source-root "kosmickrisp=$PORTWYN_KOSMICKRISP_SOURCE_DIR"
+fi
+case "${PORTWYN_ALLOW_INCOMPLETE_NOTICES:-0}" in
+    0) ;;
+    1)
+        test "$release_build" != 1 || {
+            echo 'Release builds require complete notices' >&2; exit 2;
+        }
+        case "$destination" in "$project_dir"/build/results/*) ;; *)
+            echo 'Incomplete notices require an isolated results bundle' >&2; exit 2 ;;
+        esac
+        set -- "$@" --allow-incomplete
+        ;;
+    *) echo 'PORTWYN_ALLOW_INCOMPLETE_NOTICES must be 0 or 1' >&2; exit 2 ;;
+esac
+"$@" host --bundle "$bundle" \
+    --source-cache "${PORTWYN_NOTICE_SOURCE_CACHE:-$project_dir/build/results/third-party-notice-sources}" \
+    --fetch-homebrew-sources
+for record in "$resources/config/host-graphics-provenance.json" "$resources/config/guest-graphics-provenance.json" "$resources/ext4-tools/provenance.json"; do
+    python3 "$project_dir/tools/lib/public_material.py" provenance "$record" "$record"
+done
+# The macOS linker can retain absolute object-file paths in debug information
+# even when compiler source paths are remapped. Keep function symbols; remove
+# debug information before signing. Apple's pinned converter stays
+# byte-for-byte unchanged, including its own signature.
+find "$contents" -type f -print | while IFS= read -r artifact; do
+    /usr/bin/lipo -archs "$artifact" >/dev/null 2>&1 || continue
+    if test "$bundle_msc" = 1 && test "$artifact" = "$frameworks/libmetalirconverter.dylib"; then
+        continue
+    fi
+    # Source bottles/frameworks may be read-only. Change only their real
+    # staged copies, never a symlink target outside the bundle.
+    chmod u+w "$artifact"
+    /usr/bin/strip -S "$artifact"
+done
+phase "host audit"
+cargo run --locked --release -p portwyn-cli -- host audit "$contents"
+sign_artifact() {
+    artifact=$1
+    shift
+    if test "$identity" = -; then
+        codesign --force --sign "$identity" "$@" "$artifact" >/dev/null
+    else
+        # Developer ID distribution requires the hardened runtime. codesign
+        # supplies a secure timestamp by default for Developer ID identities.
+        codesign --force --options runtime --timestamp --sign "$identity" "$@" "$artifact" >/dev/null
+    fi
+}
+find -L "$contents" -type f -print | while IFS= read -r artifact; do
+    /usr/bin/lipo -archs "$artifact" >/dev/null 2>&1 || continue
+    if test "$bundle_msc" = 1 && test "$artifact" = "$frameworks/libmetalirconverter.dylib"; then
+        # Revalidate the exact file before skipping our own signing identity.
+        python3 "$project_dir/tools/msc/msc_bundle.py" verify-library "$artifact" >/dev/null
+        continue
+    fi
+    if test "$artifact" = "$macos/portwyn-vmm" || test "$artifact" = "$macos/portwyn-vmm-cgl"; then
+        sign_artifact "$artifact" --entitlements "$project_dir/config/portwyn-vmm.entitlements"
+    else
+        sign_artifact "$artifact"
+    fi
+done
+# Seal framework bundles after their versioned binaries, then the XPC and app.
+find "$frameworks" -type d -name '*.framework' -print | sort -r | while IFS= read -r framework; do
+    sign_artifact "$framework"
+done
+sign_artifact "$vmm_service_bundle"
+sign_artifact "$app_helper_bundle"
+sign_artifact "$bundle"
+phase "verifying signatures"
+codesign --verify --deep --strict --verbose=2 "$bundle"
+if test "$identity" != -; then
+    python3 "$project_dir/tools/release/macos_distribution.py" audit "$bundle"
+fi
+if test "$bundle_msc" = 1; then
+    # Outer signing must leave Apple's bytes and signature unchanged.
+    python3 "$project_dir/tools/msc/msc_bundle.py" verify --layout app --root "$bundle" >/dev/null
+fi
+phase "bundle release gate"
+python3 "$project_dir/tools/runtime_release_gate.py" bundle "$bundle" >/dev/null
+phase "bundle complete"
+mv "$bundle" "$destination"
+trap - EXIT HUP INT TERM
+rm -rf "$temporary" "$graphics_records"
+printf '%s\n' "created native ARM64 app bundle (converter distribution policy converter exception if enabled): $destination"

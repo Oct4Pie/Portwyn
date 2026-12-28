@@ -1,0 +1,239 @@
+Subject: vkr: include Vulkan pipeline cache feedback in completion events
+
+Base: virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0065.
+Upstream: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/909
+Upstream: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1706
+Reference: https://docs.vulkan.org/refpages/latest/refpages/source/VkPipelineCreationFeedbackFlagBits.html
+
+Use core or EXT pipeline creation feedback for graphics and compute
+pipelines using an application cache. Enable EXT on older host devices
+that advertise it. Reuse existing feedback without changing guest results.
+Report only complete, valid samples in the existing Portwyn event. A miss
+doesn't imply compilation, as the driver may still reuse internal state.
+
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 460d785..980efaf 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -336,6 +336,9 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    ext_count += physical_dev->KHR_external_memory_fd;
+    ext_count += physical_dev->EXT_external_memory_dma_buf;
+    ext_count += physical_dev->KHR_external_fence_fd;
++   const bool add_feedback = physical_dev->api_version < VK_API_VERSION_1_3 &&
++                             physical_dev->EXT_pipeline_creation_feedback;
++   ext_count += add_feedback;
+    if (ext_count > args->pCreateInfo->enabledExtensionCount || drop_emulated) {
+       exts = malloc(sizeof(*exts) * ext_count);
+       if (!exts) {
+@@ -345,10 +348,13 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+ 
+       ext_count = 0;
+       bool has_external_memory_host = false;
++      bool has_feedback = false;
+       for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++) {
+          const char *name = args->pCreateInfo->ppEnabledExtensionNames[i];
+          if (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+             has_external_memory_host = true;
++         if (!strcmp(name, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME))
++            has_feedback = true;
+ 
+          if (physical_dev->is_dma_buf_emulated &&
+              (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) ||
+@@ -374,6 +380,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+          exts[ext_count++] = "VK_EXT_external_memory_dma_buf";
+       if (physical_dev->KHR_external_fence_fd)
+          exts[ext_count++] = "VK_KHR_external_fence_fd";
++      if (add_feedback && !has_feedback)
++         exts[ext_count++] = VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME;
+ 
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = ext_count;
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 51f9aae..fd0013b 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -286,6 +286,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+          physical_dev->EXT_image_drm_format_modifier = true;
+       else if (!strcmp(props->extensionName, "VK_EXT_queue_family_foreign"))
+          physical_dev->EXT_queue_family_foreign = true;
++      else if (!strcmp(props->extensionName, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME))
++         physical_dev->EXT_pipeline_creation_feedback = true;
+       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host"))
+          physical_dev->EXT_external_memory_host = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_portability_subset"))
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index 89f17d5..d1471c8 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -26,6 +26,7 @@ struct vkr_physical_device {
+    bool KHR_portability_subset;
+    bool EXT_image_drm_format_modifier;
+    bool EXT_queue_family_foreign;
++   bool EXT_pipeline_creation_feedback;
+ 
+    bool KHR_external_fence_fd;
+ 
+diff --git a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+index 09859a6..1eeb75b 100644
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -23,9 +23,66 @@ vkr_pipeline_clock(void)
+    return (uint64_t)now.tv_sec * 1000000000ull + now.tv_nsec;
+ }
+ 
++struct vkr_cache_feedback {
++   const void **chain;
++   VkPipelineCreationFeedbackCreateInfo info;
++   VkPipelineCreationFeedback value;
++};
++
++static struct vkr_cache_feedback *
++vkr_cache_feedback_begin(struct vkr_device *dev, VkPipelineCache cache, uint32_t count,
++                         struct vkr_cache_feedback *single)
++{
++   if (!cache || !count || (dev->physical_device->api_version < VK_API_VERSION_1_3 &&
++                            !dev->physical_device->EXT_pipeline_creation_feedback))
++      return NULL;
++   return count == 1 ? single : calloc(count, sizeof(*single));
++}
++
++/* The decoder owns these temporary chains. Restore them before encoding
++ * the reply and don't add a duplicate if the caller requested feedback. */
++static void
++vkr_cache_feedback_attach(struct vkr_cache_feedback *item, const void **chain)
++{
++   for (const VkBaseInStructure *p = *chain; p; p = p->pNext) {
++      if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
++         const VkPipelineCreationFeedbackCreateInfo *guest = (const void *)p;
++         item->info.pPipelineCreationFeedback = guest->pPipelineCreationFeedback;
++         return;
++      }
++   }
++   item->chain = chain;
++   item->info = (VkPipelineCreationFeedbackCreateInfo) {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
++      .pNext = *chain,
++      .pPipelineCreationFeedback = &item->value,
++   };
++   *chain = &item->info;
++}
++
++static int64_t
++vkr_cache_feedback_end(struct vkr_cache_feedback *items, uint32_t count, VkResult result)
++{
++   if (!items)
++      return -1;
++   bool valid = result == VK_SUCCESS;
++   int64_t hits = 0;
++   for (uint32_t i = 0; i < count; i++) {
++      if (items[i].chain)
++         *items[i].chain = items[i].info.pNext;
++      const VkPipelineCreationFeedback *feedback = items[i].info.pPipelineCreationFeedback;
++      VkPipelineCreationFeedbackFlags flags = valid && feedback ? feedback->flags : 0;
++      valid &= (flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0;
++      hits += (flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
++   }
++   if (count != 1)
++      free(items);
++   return valid ? hits : -1;
++}
++
+ static uint64_t
+ vkr_pipeline_event(struct vn_dispatch_context *dispatch, uint64_t operation, uint32_t count,
+-                   bool begin, uint64_t host_ns, VkResult result)
++                   bool begin, uint64_t host_ns, VkResult result, int64_t cache_hits)
+ {
+    struct vkr_context *ctx = dispatch->data;
+    const struct vkr_cs_decoder *dec = (const struct vkr_cs_decoder *)dispatch->decoder;
+@@ -38,13 +95,16 @@ vkr_pipeline_event(struct vn_dispatch_context *dispatch, uint64_t operation, uin
+    static atomic_uint_fast64_t next_operation = 1;
+    if (begin)
+       operation = atomic_fetch_add(&next_operation, 1);
++   char cache[48] = "";
++   if (cache_hits >= 0)
++      snprintf(cache, sizeof(cache), ",\"cache_hits\":%" PRId64, cache_hits);
+    char line[512];
+    int size = snprintf(line, sizeof(line),
+       "PORTWYN_PIPELINE_EVENT:{\"context\":%u,\"worker\":%u,\"operation\":%" PRIu64
+       ",\"count\":%u,\"begin\":%s,\"host_ns\":%" PRIu64 ",\"result\":%d"
+-      ",\"ring\":%" PRIu64 ",\"thread\":%" PRIu64 ",\"timestamp_ns\":%" PRIu64 "}\n",
++      ",\"ring\":%" PRIu64 ",\"thread\":%" PRIu64 ",\"timestamp_ns\":%" PRIu64 "%s}\n",
+       ctx->ctx_id, (unsigned)getpid(), operation, count,
+-      begin ? "true" : "false", host_ns, result, dec->portwyn_ring_id, thread, vkr_pipeline_clock());
++      begin ? "true" : "false", host_ns, result, dec->portwyn_ring_id, thread, vkr_pipeline_clock(), cache);
+    if (size > 0 && size < (int)sizeof(line)) {
+       ssize_t written;
+       do {
+@@ -230,18 +290,27 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
+     * Register each non-null handle and return the original result to the guest.
+     */
+    const bool keep_failed = !(((struct vkr_cs_decoder *)dispatch->decoder)->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT);
+-   uint64_t operation = vkr_pipeline_event(dispatch, 0, arr.count, true, 0, VK_SUCCESS);
++   uint64_t operation = vkr_pipeline_event(dispatch, 0, arr.count, true, 0, VK_SUCCESS, -1);
+    struct vkr_pipeline_cache persistent = { .base.handle.pipeline_cache = dev->portwyn_cache };
+    uint64_t read_started = timing ? vkr_pipeline_clock() : 0;
+    pthread_rwlock_rdlock(&dev->portwyn_cache_lock);
+    uint64_t read_wait_ns = timing ? vkr_pipeline_clock() - read_started : 0;
+    if (!args->pipelineCache && dev->portwyn_cache)
+       args->pipelineCache = (VkPipelineCache)&persistent;
++   struct vkr_cache_feedback single = {0};
++   struct vkr_cache_feedback *feedback =
++      vkr_cache_feedback_begin(dev, args->pipelineCache, arr.count, &single);
++   if (feedback) {
++      VkGraphicsPipelineCreateInfo *infos = (void *)args->pCreateInfos;
++      for (uint32_t i = 0; i < arr.count; i++)
++         vkr_cache_feedback_attach(&feedback[i], &infos[i].pNext);
++   }
+    uint64_t started = vkr_pipeline_clock();
+    vkr_graphics_pipeline_create_driver_handles(ctx, args, &arr);
+    uint64_t host_ns = vkr_pipeline_clock() - started;
+    pthread_rwlock_unlock(&dev->portwyn_cache_lock);
+-   vkr_pipeline_event(dispatch, operation, arr.count, false, host_ns, args->ret);
++   int64_t hits = vkr_cache_feedback_end(feedback, arr.count, args->ret);
++   vkr_pipeline_event(dispatch, operation, arr.count, false, host_ns, args->ret, hits);
+    uint64_t checkpoint_started = timing ? vkr_pipeline_clock() : 0;
+    atomic_fetch_add_explicit(&dev->portwyn_cache_dirty, 1, memory_order_relaxed);
+    portwyn_cache_schedule(dev, args->pipelineCache);
+@@ -281,18 +350,27 @@ vkr_dispatch_vkCreateComputePipelines(struct vn_dispatch_context *dispatch,
+     * Register each non-null handle and return the original result to the guest.
+     */
+    const bool keep_failed = !(((struct vkr_cs_decoder *)dispatch->decoder)->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT);
+-   uint64_t operation = vkr_pipeline_event(dispatch, 0, arr.count, true, 0, VK_SUCCESS);
++   uint64_t operation = vkr_pipeline_event(dispatch, 0, arr.count, true, 0, VK_SUCCESS, -1);
+    struct vkr_pipeline_cache persistent = { .base.handle.pipeline_cache = dev->portwyn_cache };
+    uint64_t read_started = timing ? vkr_pipeline_clock() : 0;
+    pthread_rwlock_rdlock(&dev->portwyn_cache_lock);
+    uint64_t read_wait_ns = timing ? vkr_pipeline_clock() - read_started : 0;
+    if (!args->pipelineCache && dev->portwyn_cache)
+       args->pipelineCache = (VkPipelineCache)&persistent;
++   struct vkr_cache_feedback single = {0};
++   struct vkr_cache_feedback *feedback =
++      vkr_cache_feedback_begin(dev, args->pipelineCache, arr.count, &single);
++   if (feedback) {
++      VkComputePipelineCreateInfo *infos = (void *)args->pCreateInfos;
++      for (uint32_t i = 0; i < arr.count; i++)
++         vkr_cache_feedback_attach(&feedback[i], &infos[i].pNext);
++   }
+    uint64_t started = vkr_pipeline_clock();
+    vkr_compute_pipeline_create_driver_handles(ctx, args, &arr);
+    uint64_t host_ns = vkr_pipeline_clock() - started;
+    pthread_rwlock_unlock(&dev->portwyn_cache_lock);
+-   vkr_pipeline_event(dispatch, operation, arr.count, false, host_ns, args->ret);
++   int64_t hits = vkr_cache_feedback_end(feedback, arr.count, args->ret);
++   vkr_pipeline_event(dispatch, operation, arr.count, false, host_ns, args->ret, hits);
+    const char *trace = getenv("PORTWYN_VKR_COMPUTE_TRACE");
+    if (trace && !strcmp(trace, "1")) {
+       for (uint32_t i = 0; i < arr.count; i++) {
+@@ -347,10 +425,10 @@ vkr_dispatch_vkCreateRayTracingPipelinesKHR(
+     * Register each non-null handle and return the original result to the guest.
+     */
+    const bool keep_failed = !(((struct vkr_cs_decoder *)dispatch->decoder)->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT);
+-   uint64_t operation = vkr_pipeline_event(dispatch, 0, arr.count, true, 0, VK_SUCCESS);
++   uint64_t operation = vkr_pipeline_event(dispatch, 0, arr.count, true, 0, VK_SUCCESS, -1);
+    uint64_t started = vkr_pipeline_clock();
+    vkr_ray_tracing_pipeline_create_driver_handles(ctx, args, &arr);
+-   vkr_pipeline_event(dispatch, operation, arr.count, false, vkr_pipeline_clock() - started, args->ret);
++   vkr_pipeline_event(dispatch, operation, arr.count, false, vkr_pipeline_clock() - started, args->ret, -1);
+    if (args->ret != VK_SUCCESS) {
+       for (uint32_t i = 0; i < arr.count; i++) {
+          const struct vkr_object *obj = arr.objects[i];

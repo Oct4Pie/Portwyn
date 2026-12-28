@@ -1,0 +1,48 @@
+Subject: Write FPCR only when the rounding mode changes
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0044
+Upstream: no report or fix found
+
+The write stalls the pipeline. Also, loading the x87 control word cleared or
+set flush-to-zero, which only MXCSR has.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index 137c99c..7fc6b76 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -139,6 +139,7 @@ DEF_OP(SetRoundingMode) {
+   lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 30);
+ 
+   mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
++  mov(ARMEmitter::Size::i64Bit, TMP3, TMP1);
+ 
+   // vixl simulator doesn't support anything beyond ties-to-even rounding
+   if (CTX->Config.DisableVixlIndirectCalls) [[likely]] {
+@@ -146,17 +147,23 @@ DEF_OP(SetRoundingMode) {
+     bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 22, 2);
+   }
+ 
+-  // Insert the FTZ flag
+-  lsr(ARMEmitter::Size::i64Bit, TMP2, Src, 2);
+-  bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 24, 1);
++  // Only MXCSR has FTZ. The x87 control word must leave it alone.
++  if (Op->SetDAZ) {
++    lsr(ARMEmitter::Size::i64Bit, TMP2, Src, 2);
++    bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 24, 1);
++  }
+ 
+   if (Op->SetDAZ && HostSupportsAFP) {
+     // Extract DAZ from MXCSR and insert to in FPCR.FIZ
+     bfxil(ARMEmitter::Size::i64Bit, TMP1, MXCSR, 6, 1);
+   }
+ 
+-  // Now save the new FPCR
++  // Writing FPCR stalls the pipeline. NZCV is live here.
++  ARMEmitter::ForwardLabel Unchanged;
++  eor(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP3);
++  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Unchanged);
+   msr(ARMEmitter::SystemRegister::FPCR, TMP1);
++  (void)Bind(&Unchanged);
+ }
+ 
+ DEF_OP(PushRoundingMode) {

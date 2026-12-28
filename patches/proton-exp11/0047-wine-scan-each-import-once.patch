@@ -1,0 +1,70 @@
+Subject: ntdll: Look up each import name once in the D3D route scan
+
+Base: ValveSoftware/wine 4c5e47d409a8, after proton/0010
+Upstream: local code
+
+Every importer of a DLL looked it up again through the wineserver.
+
+diff --git a/dlls/ntdll/portwyn_d3d_routes.h b/dlls/ntdll/portwyn_d3d_routes.h
+index dffd1b4..6fe9eb8 100644
+--- a/dlls/ntdll/portwyn_d3d_routes.h
++++ b/dlls/ntdll/portwyn_d3d_routes.h
+@@ -2,7 +2,7 @@
+  * No DLL entrypoints or imports are executed by the classification pass. */
+ static WCHAR portwyn_route[1024];
+ static unsigned int portwyn_apis;
+-static WCHAR *portwyn_seen[2048];
++static WCHAR *portwyn_seen[4096];  /* import names and full paths */
+ static unsigned int portwyn_seen_count;
+ 
+ static void portwyn_set_env( const WCHAR *name, const WCHAR *value, const char *unix_name,
+@@ -29,6 +29,24 @@ static const WCHAR *portwyn_choose_route( unsigned int apis, const WCHAR *route1
+     return route11;
+ }
+ 
++/* Returns FALSE if the string is already in the list. */
++static BOOL portwyn_add_seen( const WCHAR *str )
++{
++    WCHAR *copy;
++    unsigned int i;
++
++    for (i = 0; i < portwyn_seen_count; i++) if (!_wcsicmp( str, portwyn_seen[i] )) return FALSE;
++    if (portwyn_seen_count == ARRAY_SIZE(portwyn_seen))
++    {
++        MESSAGE("PORTWYN_PROCESS_ROUTE_REJECTED:reason=import-closure-limit\n");
++        NtTerminateProcess(GetCurrentProcess(), STATUS_INVALID_IMAGE_FORMAT);
++    }
++    if (!(copy = RtlAllocateHeap(GetProcessHeap(), 0, (wcslen(str) + 1) * sizeof(WCHAR))))
++        NtTerminateProcess(GetCurrentProcess(), STATUS_NO_MEMORY);
++    portwyn_seen[portwyn_seen_count++] = wcscpy( copy, str );
++    return TRUE;
++}
++
+ static BOOL portwyn_graphics_name( const WCHAR *name )
+ {
+     return !_wcsicmp( name, L"dxgi.dll" ) || !_wcsicmp( name, L"d3d11.dll" ) ||
+@@ -67,7 +85,9 @@ static void portwyn_scan_name( const char *name, unsigned int depth )
+     /* Translator implementation imports aren't application API requests. */
+     if (portwyn_graphics_name(dll) || !_wcsicmp(dll, L"d3d12.dll") ||
+         !_wcsicmp(dll, L"d3d12core.dll")) return;
+-    if (depth >= 64 || portwyn_seen_count == ARRAY_SIZE(portwyn_seen))
++    /* The search path is the same for every importer, so look up each name once. */
++    if (!portwyn_add_seen(dll)) return;
++    if (depth >= 64)
+     {
+         MESSAGE("PORTWYN_PROCESS_ROUTE_REJECTED:reason=import-closure-limit\n");
+         NtTerminateProcess(GetCurrentProcess(), STATUS_INVALID_IMAGE_FORMAT);
+@@ -84,12 +104,7 @@ static void portwyn_scan_name( const char *name, unsigned int depth )
+     }
+     if (!status && nt_name.Buffer)
+     {
+-        for (i = 0; i < portwyn_seen_count; i++)
+-            if (!_wcsicmp(nt_name.Buffer, portwyn_seen[i])) goto done;
+-        if (!(portwyn_seen[portwyn_seen_count] = RtlAllocateHeap(GetProcessHeap(), 0,
+-                                                          nt_name.Length + sizeof(WCHAR))))
+-            NtTerminateProcess(GetCurrentProcess(), STATUS_NO_MEMORY);
+-        wcscpy(portwyn_seen[portwyn_seen_count++], nt_name.Buffer);
++        if (!portwyn_add_seen(nt_name.Buffer)) goto done;
+         if (wm) portwyn_scan_image(wm->ldr.DllBase, TRUE, depth + 1);
+         else
+         {

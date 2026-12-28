@@ -1,0 +1,686 @@
+Subject: vkr: check host copy and query result sizes
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0071.
+CVE-2026-130505. Upstream has no fix.
+https://bugzilla.redhat.com/show_bug.cgi?id=2574262
+
+The guest sends the size of the data and the region or query range
+separately, and the driver trusts the second. Work out the bytes the driver
+will touch and fail the context when the guest sent fewer. Skip image to
+image copies that leave either image.
+
+diff --git a/src/venus/vkr_host_copy.c b/src/venus/vkr_host_copy.c
+index cd5a3173a80f..7bd48e9a5e6c 100644
+--- a/src/venus/vkr_host_copy.c
++++ b/src/venus/vkr_host_copy.c
+@@ -9,6 +9,75 @@
+ 
+ #include "vkr_context.h"
+ #include "vkr_device.h"
++#include "vkr_image.h"
++
++/* The guest sends the size of the data and the region to copy separately. */
++static bool
++vkr_host_copy_validate(struct vkr_context *ctx,
++                       struct vkr_device *dev,
++                       const struct vkr_image *img,
++                       VkHostImageCopyFlags flags,
++                       const struct vkr_host_copy_region *region,
++                       const void *data,
++                       size_t data_size)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   uint64_t size = 0;
++   bool valid = img && data && vkr_host_copy_get_size(&img->info, region, &size) &&
++                size <= data_size;
++
++   /* Memcpy copies use the driver's own layout for whole subresources. */
++   if (valid && (flags & VK_HOST_IMAGE_COPY_MEMCPY)) {
++      const VkImageSubresourceLayers *sub = &region->subresource;
++      const uint32_t layer_count = sub->layerCount == VK_REMAINING_ARRAY_LAYERS
++                                      ? img->info.array_layers - sub->baseArrayLayer
++                                      : sub->layerCount;
++      size = 0;
++      for (uint32_t i = 0; i < layer_count; i++) {
++         const VkImageSubresource2 subres = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2,
++            .imageSubresource = {
++               .aspectMask = sub->aspectMask,
++               .mipLevel = sub->mipLevel,
++               .arrayLayer = sub->baseArrayLayer + i,
++            },
++         };
++         VkSubresourceHostMemcpySize memcpy_size = {
++            .sType = VK_STRUCTURE_TYPE_SUBRESOURCE_HOST_MEMCPY_SIZE,
++         };
++         VkSubresourceLayout2 layout = {
++            .sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2,
++            .pNext = &memcpy_size,
++         };
++         vk->GetImageSubresourceLayout2(dev->base.handle.device, img->base.handle.image,
++                                        &subres, &layout);
++         size += memcpy_size.size;
++      }
++      valid = size <= data_size;
++   }
++
++   if (!valid) {
++      vkr_log("host copy of format %d needs %" PRIu64 " bytes, the guest sent %zu",
++              img ? img->info.format : 0, size, data ? data_size : 0);
++      vkr_context_set_fatal(ctx);
++   }
++   return valid;
++}
++
++static bool
++vkr_image_region_get_size(const struct vkr_image *img,
++                          const VkImageSubresourceLayers *subresource,
++                          const VkOffset3D *offset,
++                          const VkExtent3D *extent,
++                          uint64_t *size)
++{
++   const struct vkr_host_copy_region region = {
++      .subresource = *subresource,
++      .offset = *offset,
++      .extent = *extent,
++   };
++   return img && vkr_host_copy_get_size(&img->info, &region, size);
++}
+ 
+ static void
+ vkr_dispatch_vkCopyImageToImage(UNUSED struct vn_dispatch_context *dispatch,
+@@ -17,6 +86,26 @@ vkr_dispatch_vkCopyImageToImage(UNUSED struct vn_dispatch_context *dispatch,
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const VkCopyImageToImageInfo *info = args->pCopyImageToImageInfo;
++   const struct vkr_image *src = vkr_image_from_handle(info->srcImage);
++   const struct vkr_image *dst = vkr_image_from_handle(info->dstImage);
++   for (uint32_t i = 0; i < info->regionCount; i++) {
++      const VkImageCopy2 *region = &info->pRegions[i];
++      uint64_t src_size, dst_size;
++      /* The driver copies through memory it sizes for the source and uses the same
++       * extent on both sides.
++       */
++      if (!vkr_image_region_get_size(src, &region->srcSubresource, &region->srcOffset,
++                                     &region->extent, &src_size) ||
++          !vkr_image_region_get_size(dst, &region->dstSubresource, &region->dstOffset,
++                                     &region->extent, &dst_size) ||
++          dst_size > src_size) {
++         vkr_log("skipped a host image copy with an invalid region");
++         args->ret = VK_ERROR_UNKNOWN;
++         return;
++      }
++   }
++
+    vn_replace_vkCopyImageToImage_args_handle(args);
+    args->ret = vk->CopyImageToImage(args->device, args->pCopyImageToImageInfo);
+ }
+@@ -34,15 +123,26 @@ vkr_dispatch_vkTransitionImageLayout(UNUSED struct vn_dispatch_context *dispatch
+ }
+ 
+ static void
+-vkr_dispatch_vkCopyImageToMemoryMESA(UNUSED struct vn_dispatch_context *dispatch,
++vkr_dispatch_vkCopyImageToMemoryMESA(struct vn_dispatch_context *dispatch,
+                                      struct vn_command_vkCopyImageToMemoryMESA *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const VkCopyImageToMemoryInfoMESA *info = args->pCopyImageToMemoryInfo;
++   const struct vkr_host_copy_region region = {
++      .row_length = info->memoryRowLength,
++      .image_height = info->memoryImageHeight,
++      .subresource = info->imageSubresource,
++      .offset = info->imageOffset,
++      .extent = info->imageExtent,
++   };
++   if (!vkr_host_copy_validate(dispatch->data, dev, vkr_image_from_handle(info->srcImage),
++                               info->flags, &region, args->pData, args->dataSize))
++      return;
++
+    vn_replace_vkCopyImageToMemoryMESA_args_handle(args);
+ 
+-   const VkCopyImageToMemoryInfoMESA *info = args->pCopyImageToMemoryInfo;
+    const VkImageToMemoryCopy local_region = {
+       .sType = VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY,
+       .pHostPointer = args->pData,
+@@ -64,16 +164,34 @@ vkr_dispatch_vkCopyImageToMemoryMESA(UNUSED struct vn_dispatch_context *dispatch
+ }
+ 
+ static void
+-vkr_dispatch_vkCopyMemoryToImageMESA(UNUSED struct vn_dispatch_context *dispatch,
++vkr_dispatch_vkCopyMemoryToImageMESA(struct vn_dispatch_context *dispatch,
+                                      struct vn_command_vkCopyMemoryToImageMESA *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+-   vn_replace_vkCopyMemoryToImageMESA_args_handle(args);
+-
+    const VkCopyMemoryToImageInfoMESA *info = args->pCopyMemoryToImageInfo;
+    const VkMemoryToImageCopyMESA *regions = info->pRegions;
++   const struct vkr_image *img = vkr_image_from_handle(info->dstImage);
++
++   if (info->regionCount && !regions) {
++      vkr_context_set_fatal(dispatch->data);
++      return;
++   }
++   for (uint32_t i = 0; i < info->regionCount; i++) {
++      const struct vkr_host_copy_region region = {
++         .row_length = regions[i].memoryRowLength,
++         .image_height = regions[i].memoryImageHeight,
++         .subresource = regions[i].imageSubresource,
++         .offset = regions[i].imageOffset,
++         .extent = regions[i].imageExtent,
++      };
++      if (!vkr_host_copy_validate(dispatch->data, dev, img, info->flags, &region,
++                                  regions[i].pData, regions[i].dataSize))
++         return;
++   }
++
++   vn_replace_vkCopyMemoryToImageMESA_args_handle(args);
+ 
+    STACK_ARRAY(VkMemoryToImageCopy, local_regions, info->regionCount);
+ 
+diff --git a/src/venus/vkr_host_copy_size.h b/src/venus/vkr_host_copy_size.h
+new file mode 100644
+index 000000000000..02375b2bf302
+--- /dev/null
++++ b/src/venus/vkr_host_copy_size.h
+@@ -0,0 +1,343 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef VKR_HOST_COPY_SIZE_H
++#define VKR_HOST_COPY_SIZE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "util/compiler.h"
++#include "util/macros.h"
++#include "venus-protocol/vulkan_core.h"
++
++/* What a host copy needs to know about an image. */
++struct vkr_image_info {
++   VkImageType type;
++   VkFormat format;
++   VkExtent3D extent;
++   uint32_t mip_levels;
++   uint32_t array_layers;
++};
++
++struct vkr_host_copy_region {
++   uint32_t row_length;
++   uint32_t image_height;
++   VkImageSubresourceLayers subresource;
++   VkOffset3D offset;
++   VkExtent3D extent;
++};
++
++struct vkr_format_block {
++   uint8_t size;
++   uint8_t width;
++   uint8_t height;
++};
++
++struct vkr_format_range {
++   VkFormat first;
++   VkFormat last;
++   struct vkr_format_block block;
++};
++
++static const struct vkr_format_range vkr_color_formats[] = {
++   { VK_FORMAT_R4G4_UNORM_PACK8, VK_FORMAT_R4G4_UNORM_PACK8, { 1, 1, 1 } },
++   { VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_A1R5G5B5_UNORM_PACK16, { 2, 1, 1 } },
++   { VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SRGB, { 1, 1, 1 } },
++   { VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SRGB, { 2, 1, 1 } },
++   { VK_FORMAT_R8G8B8_UNORM, VK_FORMAT_B8G8R8_SRGB, { 3, 1, 1 } },
++   { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_SINT_PACK32, { 4, 1, 1 } },
++   { VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SFLOAT, { 2, 1, 1 } },
++   { VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SFLOAT, { 4, 1, 1 } },
++   { VK_FORMAT_R16G16B16_UNORM, VK_FORMAT_R16G16B16_SFLOAT, { 6, 1, 1 } },
++   { VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, { 8, 1, 1 } },
++   { VK_FORMAT_R32_UINT, VK_FORMAT_R32_SFLOAT, { 4, 1, 1 } },
++   { VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SFLOAT, { 8, 1, 1 } },
++   { VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32_SFLOAT, { 12, 1, 1 } },
++   { VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SFLOAT, { 16, 1, 1 } },
++   { VK_FORMAT_R64_UINT, VK_FORMAT_R64_SFLOAT, { 8, 1, 1 } },
++   { VK_FORMAT_R64G64_UINT, VK_FORMAT_R64G64_SFLOAT, { 16, 1, 1 } },
++   { VK_FORMAT_R64G64B64_UINT, VK_FORMAT_R64G64B64_SFLOAT, { 24, 1, 1 } },
++   { VK_FORMAT_R64G64B64A64_UINT, VK_FORMAT_R64G64B64A64_SFLOAT, { 32, 1, 1 } },
++   { VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, { 4, 1, 1 } },
++   { VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK, { 8, 4, 4 } },
++   { VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC3_SRGB_BLOCK, { 16, 4, 4 } },
++   { VK_FORMAT_BC4_UNORM_BLOCK, VK_FORMAT_BC4_SNORM_BLOCK, { 8, 4, 4 } },
++   { VK_FORMAT_BC5_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK, { 16, 4, 4 } },
++   { VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK, { 8, 4, 4 } },
++   { VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
++     VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, { 16, 4, 4 } },
++   { VK_FORMAT_EAC_R11_UNORM_BLOCK, VK_FORMAT_EAC_R11_SNORM_BLOCK, { 8, 4, 4 } },
++   { VK_FORMAT_EAC_R11G11_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK, { 16, 4, 4 } },
++   { VK_FORMAT_ASTC_5x4_UNORM_BLOCK, VK_FORMAT_ASTC_5x4_SRGB_BLOCK, { 16, 5, 4 } },
++   { VK_FORMAT_ASTC_5x5_UNORM_BLOCK, VK_FORMAT_ASTC_5x5_SRGB_BLOCK, { 16, 5, 5 } },
++   { VK_FORMAT_ASTC_6x5_UNORM_BLOCK, VK_FORMAT_ASTC_6x5_SRGB_BLOCK, { 16, 6, 5 } },
++   { VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SRGB_BLOCK, { 16, 6, 6 } },
++   { VK_FORMAT_ASTC_8x5_UNORM_BLOCK, VK_FORMAT_ASTC_8x5_SRGB_BLOCK, { 16, 8, 5 } },
++   { VK_FORMAT_ASTC_8x6_UNORM_BLOCK, VK_FORMAT_ASTC_8x6_SRGB_BLOCK, { 16, 8, 6 } },
++   { VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_FORMAT_ASTC_8x8_SRGB_BLOCK, { 16, 8, 8 } },
++   { VK_FORMAT_ASTC_10x5_UNORM_BLOCK, VK_FORMAT_ASTC_10x5_SRGB_BLOCK, { 16, 10, 5 } },
++   { VK_FORMAT_ASTC_10x6_UNORM_BLOCK, VK_FORMAT_ASTC_10x6_SRGB_BLOCK, { 16, 10, 6 } },
++   { VK_FORMAT_ASTC_10x8_UNORM_BLOCK, VK_FORMAT_ASTC_10x8_SRGB_BLOCK, { 16, 10, 8 } },
++   { VK_FORMAT_ASTC_10x10_UNORM_BLOCK, VK_FORMAT_ASTC_10x10_SRGB_BLOCK, { 16, 10, 10 } },
++   { VK_FORMAT_ASTC_12x10_UNORM_BLOCK, VK_FORMAT_ASTC_12x10_SRGB_BLOCK, { 16, 12, 10 } },
++   { VK_FORMAT_ASTC_12x12_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK, { 16, 12, 12 } },
++   { VK_FORMAT_PVRTC1_2BPP_UNORM_BLOCK_IMG,
++     VK_FORMAT_PVRTC1_2BPP_UNORM_BLOCK_IMG, { 8, 8, 4 } },
++   { VK_FORMAT_PVRTC1_4BPP_UNORM_BLOCK_IMG,
++     VK_FORMAT_PVRTC1_4BPP_UNORM_BLOCK_IMG, { 8, 4, 4 } },
++   { VK_FORMAT_PVRTC2_2BPP_UNORM_BLOCK_IMG,
++     VK_FORMAT_PVRTC2_2BPP_UNORM_BLOCK_IMG, { 8, 8, 4 } },
++   { VK_FORMAT_PVRTC2_4BPP_UNORM_BLOCK_IMG,
++     VK_FORMAT_PVRTC2_4BPP_UNORM_BLOCK_IMG, { 8, 4, 4 } },
++   { VK_FORMAT_PVRTC1_2BPP_SRGB_BLOCK_IMG,
++     VK_FORMAT_PVRTC1_2BPP_SRGB_BLOCK_IMG, { 8, 8, 4 } },
++   { VK_FORMAT_PVRTC1_4BPP_SRGB_BLOCK_IMG,
++     VK_FORMAT_PVRTC1_4BPP_SRGB_BLOCK_IMG, { 8, 4, 4 } },
++   { VK_FORMAT_PVRTC2_2BPP_SRGB_BLOCK_IMG,
++     VK_FORMAT_PVRTC2_2BPP_SRGB_BLOCK_IMG, { 8, 8, 4 } },
++   { VK_FORMAT_PVRTC2_4BPP_SRGB_BLOCK_IMG,
++     VK_FORMAT_PVRTC2_4BPP_SRGB_BLOCK_IMG, { 8, 4, 4 } },
++   { VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, { 16, 4, 4 } },
++   { VK_FORMAT_ASTC_5x4_SFLOAT_BLOCK, VK_FORMAT_ASTC_5x4_SFLOAT_BLOCK, { 16, 5, 4 } },
++   { VK_FORMAT_ASTC_5x5_SFLOAT_BLOCK, VK_FORMAT_ASTC_5x5_SFLOAT_BLOCK, { 16, 5, 5 } },
++   { VK_FORMAT_ASTC_6x5_SFLOAT_BLOCK, VK_FORMAT_ASTC_6x5_SFLOAT_BLOCK, { 16, 6, 5 } },
++   { VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK, VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK, { 16, 6, 6 } },
++   { VK_FORMAT_ASTC_8x5_SFLOAT_BLOCK, VK_FORMAT_ASTC_8x5_SFLOAT_BLOCK, { 16, 8, 5 } },
++   { VK_FORMAT_ASTC_8x6_SFLOAT_BLOCK, VK_FORMAT_ASTC_8x6_SFLOAT_BLOCK, { 16, 8, 6 } },
++   { VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK, VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK, { 16, 8, 8 } },
++   { VK_FORMAT_ASTC_10x5_SFLOAT_BLOCK, VK_FORMAT_ASTC_10x5_SFLOAT_BLOCK, { 16, 10, 5 } },
++   { VK_FORMAT_ASTC_10x6_SFLOAT_BLOCK, VK_FORMAT_ASTC_10x6_SFLOAT_BLOCK, { 16, 10, 6 } },
++   { VK_FORMAT_ASTC_10x8_SFLOAT_BLOCK, VK_FORMAT_ASTC_10x8_SFLOAT_BLOCK, { 16, 10, 8 } },
++   { VK_FORMAT_ASTC_10x10_SFLOAT_BLOCK,
++     VK_FORMAT_ASTC_10x10_SFLOAT_BLOCK, { 16, 10, 10 } },
++   { VK_FORMAT_ASTC_12x10_SFLOAT_BLOCK,
++     VK_FORMAT_ASTC_12x10_SFLOAT_BLOCK, { 16, 12, 10 } },
++   { VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK,
++     VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK, { 16, 12, 12 } },
++   { VK_FORMAT_G8B8G8R8_422_UNORM, VK_FORMAT_B8G8R8G8_422_UNORM, { 4, 2, 1 } },
++   { VK_FORMAT_R10X6_UNORM_PACK16, VK_FORMAT_R10X6_UNORM_PACK16, { 2, 1, 1 } },
++   { VK_FORMAT_R10X6G10X6_UNORM_2PACK16,
++     VK_FORMAT_R10X6G10X6_UNORM_2PACK16, { 4, 1, 1 } },
++   { VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16,
++     VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16, { 8, 1, 1 } },
++   { VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16,
++     VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16, { 8, 2, 1 } },
++   { VK_FORMAT_R12X4_UNORM_PACK16, VK_FORMAT_R12X4_UNORM_PACK16, { 2, 1, 1 } },
++   { VK_FORMAT_R12X4G12X4_UNORM_2PACK16,
++     VK_FORMAT_R12X4G12X4_UNORM_2PACK16, { 4, 1, 1 } },
++   { VK_FORMAT_R12X4G12X4B12X4A12X4_UNORM_4PACK16,
++     VK_FORMAT_R12X4G12X4B12X4A12X4_UNORM_4PACK16, { 8, 1, 1 } },
++   { VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16,
++     VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16, { 8, 2, 1 } },
++   { VK_FORMAT_G16B16G16R16_422_UNORM, VK_FORMAT_B16G16R16G16_422_UNORM, { 8, 2, 1 } },
++   { VK_FORMAT_A4R4G4B4_UNORM_PACK16, VK_FORMAT_A4B4G4R4_UNORM_PACK16, { 2, 1, 1 } },
++   { VK_FORMAT_R8_BOOL_ARM, VK_FORMAT_R8_BOOL_ARM, { 1, 1, 1 } },
++   { VK_FORMAT_R16_SFLOAT_FPENCODING_BFLOAT16_ARM,
++     VK_FORMAT_R16_SFLOAT_FPENCODING_BFLOAT16_ARM, { 2, 1, 1 } },
++   { VK_FORMAT_R8_SFLOAT_FPENCODING_FLOAT8E4M3_ARM,
++     VK_FORMAT_R8_SFLOAT_FPENCODING_FLOAT8E5M2_ARM, { 1, 1, 1 } },
++   { VK_FORMAT_R16G16_SFIXED5_NV, VK_FORMAT_R16G16_SFIXED5_NV, { 4, 1, 1 } },
++   { VK_FORMAT_A1B5G5R5_UNORM_PACK16, VK_FORMAT_A1B5G5R5_UNORM_PACK16, { 2, 1, 1 } },
++   { VK_FORMAT_A8_UNORM, VK_FORMAT_A8_UNORM, { 1, 1, 1 } },
++   { VK_FORMAT_R10X6_UINT_PACK16_ARM, VK_FORMAT_R10X6_UINT_PACK16_ARM, { 2, 1, 1 } },
++   { VK_FORMAT_R10X6G10X6_UINT_2PACK16_ARM,
++     VK_FORMAT_R10X6G10X6_UINT_2PACK16_ARM, { 4, 1, 1 } },
++   { VK_FORMAT_R10X6G10X6B10X6A10X6_UINT_4PACK16_ARM,
++     VK_FORMAT_R10X6G10X6B10X6A10X6_UINT_4PACK16_ARM, { 8, 1, 1 } },
++   { VK_FORMAT_R12X4_UINT_PACK16_ARM, VK_FORMAT_R12X4_UINT_PACK16_ARM, { 2, 1, 1 } },
++   { VK_FORMAT_R12X4G12X4_UINT_2PACK16_ARM,
++     VK_FORMAT_R12X4G12X4_UINT_2PACK16_ARM, { 4, 1, 1 } },
++   { VK_FORMAT_R12X4G12X4B12X4A12X4_UINT_4PACK16_ARM,
++     VK_FORMAT_R12X4G12X4B12X4A12X4_UINT_4PACK16_ARM, { 8, 1, 1 } },
++   { VK_FORMAT_R14X2_UINT_PACK16_ARM, VK_FORMAT_R14X2_UINT_PACK16_ARM, { 2, 1, 1 } },
++   { VK_FORMAT_R14X2G14X2_UINT_2PACK16_ARM,
++     VK_FORMAT_R14X2G14X2_UINT_2PACK16_ARM, { 4, 1, 1 } },
++   { VK_FORMAT_R14X2G14X2B14X2A14X2_UINT_4PACK16_ARM,
++     VK_FORMAT_R14X2G14X2B14X2A14X2_UINT_4PACK16_ARM, { 8, 1, 1 } },
++   { VK_FORMAT_R14X2_UNORM_PACK16_ARM, VK_FORMAT_R14X2_UNORM_PACK16_ARM, { 2, 1, 1 } },
++   { VK_FORMAT_R14X2G14X2_UNORM_2PACK16_ARM,
++     VK_FORMAT_R14X2G14X2_UNORM_2PACK16_ARM, { 4, 1, 1 } },
++   { VK_FORMAT_R14X2G14X2B14X2A14X2_UNORM_4PACK16_ARM,
++     VK_FORMAT_R14X2G14X2B14X2A14X2_UNORM_4PACK16_ARM, { 8, 1, 1 } },
++};
++
++/* The size is that of one sample. In two-plane formats the second plane has two. */
++struct vkr_planar_format {
++   VkFormat format;
++   uint8_t planes;
++   uint8_t size;
++   uint8_t width_div;
++   uint8_t height_div;
++};
++
++static const struct vkr_planar_format vkr_planar_formats[] = {
++   { VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM, 3, 1, 2, 2 },
++   { VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, 2, 1, 2, 2 },
++   { VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM, 3, 1, 2, 1 },
++   { VK_FORMAT_G8_B8R8_2PLANE_422_UNORM, 2, 1, 2, 1 },
++   { VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM, 3, 1, 1, 1 },
++   { VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16, 3, 2, 2, 2 },
++   { VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, 2, 2, 2, 2 },
++   { VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16, 3, 2, 2, 1 },
++   { VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16, 2, 2, 2, 1 },
++   { VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16, 3, 2, 1, 1 },
++   { VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16, 3, 2, 2, 2 },
++   { VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16, 2, 2, 2, 2 },
++   { VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16, 3, 2, 2, 1 },
++   { VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16, 2, 2, 2, 1 },
++   { VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16, 3, 2, 1, 1 },
++   { VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM, 3, 2, 2, 2 },
++   { VK_FORMAT_G16_B16R16_2PLANE_420_UNORM, 2, 2, 2, 2 },
++   { VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM, 3, 2, 2, 1 },
++   { VK_FORMAT_G16_B16R16_2PLANE_422_UNORM, 2, 2, 2, 1 },
++   { VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM, 3, 2, 1, 1 },
++   { VK_FORMAT_G8_B8R8_2PLANE_444_UNORM, 2, 1, 1, 1 },
++   { VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16, 2, 2, 1, 1 },
++   { VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16, 2, 2, 1, 1 },
++   { VK_FORMAT_G16_B16R16_2PLANE_444_UNORM, 2, 2, 1, 1 },
++   { VK_FORMAT_G14X2_B14X2R14X2_2PLANE_420_UNORM_3PACK16_ARM, 2, 2, 2, 2 },
++   { VK_FORMAT_G14X2_B14X2R14X2_2PLANE_422_UNORM_3PACK16_ARM, 2, 2, 2, 1 },
++};
++
++/* Block of the copied aspect, and how much smaller its plane is than the image. */
++static inline bool
++vkr_format_get_copy_block(VkFormat format,
++                          VkImageAspectFlags aspect,
++                          struct vkr_format_block *block,
++                          VkExtent2D *plane_div)
++{
++   *plane_div = (VkExtent2D){ 1, 1 };
++
++   uint8_t depth_size = 0;
++   bool stencil = false;
++   switch (format) {
++   case VK_FORMAT_D16_UNORM_S8_UINT:
++      stencil = true;
++      FALLTHROUGH;
++   case VK_FORMAT_D16_UNORM:
++      depth_size = 2;
++      break;
++   case VK_FORMAT_D24_UNORM_S8_UINT:
++   case VK_FORMAT_D32_SFLOAT_S8_UINT:
++      stencil = true;
++      FALLTHROUGH;
++   case VK_FORMAT_X8_D24_UNORM_PACK32:
++   case VK_FORMAT_D32_SFLOAT:
++      depth_size = 4;
++      break;
++   case VK_FORMAT_S8_UINT:
++      stencil = true;
++      break;
++   default:
++      break;
++   }
++   if (depth_size || stencil) {
++      if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT && depth_size)
++         *block = (struct vkr_format_block){ depth_size, 1, 1 };
++      else if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT && stencil)
++         *block = (struct vkr_format_block){ 1, 1, 1 };
++      else
++         return false;
++      return true;
++   }
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(vkr_planar_formats); i++) {
++      const struct vkr_planar_format *planar = &vkr_planar_formats[i];
++      if (planar->format != format)
++         continue;
++
++      if (aspect == VK_IMAGE_ASPECT_PLANE_0_BIT) {
++         *block = (struct vkr_format_block){ planar->size, 1, 1 };
++         return true;
++      }
++      if (aspect != VK_IMAGE_ASPECT_PLANE_1_BIT &&
++          (aspect != VK_IMAGE_ASPECT_PLANE_2_BIT || planar->planes != 3))
++         return false;
++      *block = (struct vkr_format_block){
++         planar->planes == 2 ? 2 * planar->size : planar->size, 1, 1
++      };
++      *plane_div = (VkExtent2D){ planar->width_div, planar->height_div };
++      return true;
++   }
++
++   if (aspect != VK_IMAGE_ASPECT_COLOR_BIT)
++      return false;
++   for (uint32_t i = 0; i < ARRAY_SIZE(vkr_color_formats); i++) {
++      if (format >= vkr_color_formats[i].first && format <= vkr_color_formats[i].last) {
++         *block = vkr_color_formats[i].block;
++         return true;
++      }
++   }
++   return false;
++}
++
++static inline bool
++vkr_host_copy_axis_fits(int32_t offset, uint32_t extent, uint32_t size, uint32_t block)
++{
++   const uint64_t limit = DIV_ROUND_UP((uint64_t)size, block) * block;
++   return offset >= 0 && extent && (uint64_t)offset + extent <= limit;
++}
++
++/* Get the bytes of host memory from the first to the last block of a region. Returns
++ * false when the region is outside the image or its format is unknown.
++ */
++static inline bool
++vkr_host_copy_get_size(const struct vkr_image_info *image,
++                       const struct vkr_host_copy_region *region,
++                       uint64_t *out_size)
++{
++   const VkImageSubresourceLayers *sub = &region->subresource;
++   if (sub->mipLevel >= image->mip_levels || sub->mipLevel >= 32 ||
++       sub->baseArrayLayer >= image->array_layers)
++      return false;
++
++   const uint32_t max_layers = image->array_layers - sub->baseArrayLayer;
++   const uint32_t layers =
++      sub->layerCount == VK_REMAINING_ARRAY_LAYERS ? max_layers : sub->layerCount;
++   if (!layers || layers > max_layers)
++      return false;
++
++   struct vkr_format_block block;
++   VkExtent2D div;
++   if (!vkr_format_get_copy_block(image->format, sub->aspectMask, &block, &div))
++      return false;
++
++   const uint32_t width = DIV_ROUND_UP(MAX2(image->extent.width >> sub->mipLevel, 1), div.width);
++   const uint32_t height =
++      DIV_ROUND_UP(MAX2(image->extent.height >> sub->mipLevel, 1), div.height);
++   const uint32_t depth =
++      image->type == VK_IMAGE_TYPE_3D ? MAX2(image->extent.depth >> sub->mipLevel, 1) : 1;
++   if (!vkr_host_copy_axis_fits(region->offset.x, region->extent.width, width, block.width) ||
++       !vkr_host_copy_axis_fits(region->offset.y, region->extent.height, height,
++                                block.height) ||
++       !vkr_host_copy_axis_fits(region->offset.z, region->extent.depth, depth, 1))
++      return false;
++
++   if ((region->row_length && region->row_length < region->extent.width) ||
++       (region->image_height && region->image_height < region->extent.height))
++      return false;
++
++   const uint64_t row_length = region->row_length ? region->row_length : region->extent.width;
++   const uint64_t image_height =
++      region->image_height ? region->image_height : region->extent.height;
++   const uint64_t row_pitch = DIV_ROUND_UP(row_length, block.width) * block.size;
++   const uint64_t rows = DIV_ROUND_UP(image_height, block.height);
++   const uint64_t last_row = DIV_ROUND_UP((uint64_t)region->extent.height, block.height) - 1;
++   const uint64_t last_row_size =
++      DIV_ROUND_UP((uint64_t)region->extent.width, block.width) * block.size;
++   const uint64_t slices = (uint64_t)region->extent.depth * layers;
++
++   uint64_t slice_pitch, size;
++   if (__builtin_mul_overflow(row_pitch, rows, &slice_pitch) ||
++       __builtin_mul_overflow(slice_pitch, slices - 1, &size) ||
++       __builtin_add_overflow(size, row_pitch * last_row + last_row_size, &size))
++      return false;
++
++   *out_size = size;
++   return true;
++}
++
++#endif /* VKR_HOST_COPY_SIZE_H */
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index c9d996434572..029caf946e70 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -93,7 +93,17 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+     * situation because the app does not consider the memory external.
+     */
+ 
+-   vkr_image_create_and_add(dispatch->data, args);
++   struct vkr_image *img = vkr_image_create_and_add(dispatch->data, args);
++   if (img) {
++      const VkImageCreateInfo *info = args->pCreateInfo;
++      img->info = (struct vkr_image_info){
++         .type = info->imageType,
++         .format = info->format,
++         .extent = info->extent,
++         .mip_levels = info->mipLevels,
++         .array_layers = info->arrayLayers,
++      };
++   }
+ }
+ 
+ static void
+diff --git a/src/venus/vkr_image.h b/src/venus/vkr_image.h
+index 70a980023cbb..fb16ded5a0bf 100644
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -7,9 +7,12 @@
+ #define VKR_IMAGE_H
+ 
+ #include "vkr_common.h"
++#include "vkr_host_copy_size.h"
+ 
+ struct vkr_image {
+    struct vkr_object base;
++
++   struct vkr_image_info info;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+ 
+diff --git a/src/venus/vkr_query_pool.c b/src/venus/vkr_query_pool.c
+index 618683371e0d..d5d919a6adc1 100644
+--- a/src/venus/vkr_query_pool.c
++++ b/src/venus/vkr_query_pool.c
+@@ -7,6 +7,51 @@
+ 
+ #include "vkr_query_pool_gen.h"
+ 
++static uint32_t
++vkr_query_get_value_count(const VkQueryPoolCreateInfo *info)
++{
++   switch (info->queryType) {
++   case VK_QUERY_TYPE_OCCLUSION:
++   case VK_QUERY_TYPE_TIMESTAMP:
++   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
++   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
++      return 1;
++   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
++      return 2;
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
++      return util_bitcount(info->pipelineStatistics);
++   default:
++      return 0;
++   }
++}
++
++/* The guest sends the size of the results and the queries to read separately. */
++static bool
++vkr_query_results_fit(const struct vkr_query_pool *pool,
++                      const struct vn_command_vkGetQueryPoolResults *args)
++{
++   if (!pool || !args->pData || !pool->value_count ||
++       args->firstQuery >= pool->query_count ||
++       args->queryCount > pool->query_count - args->firstQuery)
++      return false;
++   if (!args->queryCount)
++      return true;
++
++   const uint32_t values =
++      pool->value_count + !!(args->flags & (VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
++                                            VK_QUERY_RESULT_WITH_STATUS_BIT_KHR));
++   const uint32_t value_size = args->flags & VK_QUERY_RESULT_64_BIT ? 8 : 4;
++
++   uint64_t size;
++   return !__builtin_mul_overflow(args->stride, (uint64_t)args->queryCount - 1, &size) &&
++          !__builtin_add_overflow(size, (uint64_t)values * value_size, &size) &&
++          size <= args->dataSize;
++}
++
+ /* Venus creates query pools asynchronously: when the driver refuses one, the guest still
+  * holds its id and the first command buffer resetting, beginning or copying it is a fatal
+  * CS error ("failed to look up object N of type 12") that kills the application's GPU
+@@ -16,11 +61,17 @@ static void
+ vkr_dispatch_vkCreateQueryPool(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCreateQueryPool *args)
+ {
+-   if (vkr_query_pool_create_and_add(dispatch->data, args) || !args->pCreateInfo ||
+-       !args->pQueryPool)
++   struct vkr_query_pool *pool = vkr_query_pool_create_and_add(dispatch->data, args);
++   if (!args->pCreateInfo || !args->pQueryPool)
+       return;
+ 
+    const VkQueryPoolCreateInfo *info = args->pCreateInfo;
++   if (pool) {
++      pool->value_count = vkr_query_get_value_count(info);
++      pool->query_count = info->queryCount;
++      return;
++   }
++
+    vkr_log("vkCreateQueryPool failed on the host (VkResult %d): query pool %" PRIu64
+            " (type %d, %u queries, statistics 0x%x, flags 0x%x%s) is unknown, commands using "
+            "it are CS errors",
+@@ -38,12 +89,19 @@ vkr_dispatch_vkDestroyQueryPool(struct vn_dispatch_context *dispatch,
+ }
+ 
+ static void
+-vkr_dispatch_vkGetQueryPoolResults(UNUSED struct vn_dispatch_context *dispatch,
++vkr_dispatch_vkGetQueryPoolResults(struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkGetQueryPoolResults *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (!vkr_query_results_fit(vkr_query_pool_from_handle(args->queryPool), args)) {
++      vkr_log("query results of %u queries don't fit in %zu bytes", args->queryCount,
++              args->dataSize);
++      vkr_context_set_fatal(dispatch->data);
++      return;
++   }
++
+    vn_replace_vkGetQueryPoolResults_args_handle(args);
+    args->ret = vk->GetQueryPoolResults(args->device, args->queryPool, args->firstQuery,
+                                        args->queryCount, args->dataSize, args->pData,
+diff --git a/src/venus/vkr_query_pool.h b/src/venus/vkr_query_pool.h
+index 6bee13d70425..0fb097886574 100644
+--- a/src/venus/vkr_query_pool.h
++++ b/src/venus/vkr_query_pool.h
+@@ -10,6 +10,10 @@
+ 
+ struct vkr_query_pool {
+    struct vkr_object base;
++
++   uint32_t query_count;
++   /* Values per query, 0 when unknown. */
++   uint32_t value_count;
+ };
+ VKR_DEFINE_OBJECT_CAST(query_pool, VK_OBJECT_TYPE_QUERY_POOL, VkQueryPool)
+ 

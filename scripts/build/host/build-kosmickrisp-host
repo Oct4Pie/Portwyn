@@ -1,0 +1,1815 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/../../.." && pwd)
+. "$project_dir/scripts/lib/build-lock"
+. "$project_dir/scripts/lib/public-build-env"
+source_dir=${PORTWYN_KOSMICKRISP_SOURCE_DIR:-"$project_dir/build/upstream/mesa-kosmickrisp-main"}
+output_dir=${PORTWYN_KOSMICKRISP_OUTPUT_DIR:-"$project_dir/build/runtime/kosmickrisp"}
+upstream_pin_control=0
+packed_draw_candidate=0
+vertex_stride_candidate=0
+case "${1:-}" in
+    '') ;;
+    --upstream-pin-control)
+        test "$#" = 1 && test -n "${PORTWYN_KOSMICKRISP_OUTPUT_DIR:-}" &&
+            test "$output_dir" != "$project_dir/build/runtime/kosmickrisp" || exit 2
+        test -z "${PORTWYN_KOSMICKRISP_MSC_SDK:-}" || {
+            echo 'The pristine upstream control has no MSC patches.' >&2; exit 2;
+        }
+        upstream_pin_control=1 ;;
+    --packed-draw-candidate)
+        test "$#" = 1 && test -n "${PORTWYN_KOSMICKRISP_MSC_SDK:-}" || {
+            echo 'The packed draw candidate needs the pinned Metal Shader Converter SDK.' >&2; exit 2;
+        }
+        packed_draw_candidate=1 ;;
+    --vertex-stride-candidate)
+        test "$#" = 1 && test -n "${PORTWYN_KOSMICKRISP_MSC_SDK:-}" &&
+            test "$output_dir" != "$project_dir/build/runtime/kosmickrisp" || {
+            echo 'The vertex stride candidate needs the pinned converter SDK and an isolated output directory.' >&2
+            exit 2
+        }
+        vertex_stride_candidate=1 ;;
+    *) echo 'usage: build-kosmickrisp-host [--upstream-pin-control | --packed-draw-candidate | --vertex-stride-candidate]' >&2; exit 2 ;;
+esac
+loader_dir="$output_dir/loader"
+export PORTWYN_VULKAN_LOADER_OUTPUT_DIR="$loader_dir"
+mesa_revision=f5cb8ee032adabef599ae892ec4e42d796b84da9
+patch_declarations=$(python3 "$project_dir/tools/lib/patch_manifest.py" emit build-kosmickrisp-host)
+recipe=$(python3 "$project_dir/tools/build/graphics_provenance.py" recipe build-kosmickrisp-host)
+eval "$patch_declarations"
+# Every new input defaults to codegen until explicitly reviewed.
+# codegen-class: tools/kk_compile_qos.h diagnostic
+# codegen-class: tools/kk_draw_skip.h diagnostic
+# codegen-class: tools/kk_msc_audit.h diagnostic
+# codegen-class: tools/kk_msc_futures.h codegen
+# codegen-class: tools/kk_pipeline_future.h diagnostic
+# codegen-class: tools/portwyn_frame_timeline.h diagnostic
+# codegen-class: tools/portwyn_metal4_cache.h codegen
+# codegen-class: tools/portwyn_metal4_capture.h diagnostic
+# codegen-class: tools/portwyn_metal4_source_disk.h diagnostic
+# codegen-class: tools/portwyn_metal4_flexible.h codegen
+# codegen-class: tools/msc_compile_worker.c codegen
+index_unroll_test=${PORTWYN_KOSMICKRISP_TEST_SKIP_INDEX_UNROLL:-0}
+# codegen-class: tools/portwyn_gpu_trigger.h diagnostic
+gpu_trigger_header="$project_dir/tools/portwyn_gpu_trigger.h"
+gpu_trigger_header_sha256=d87c903af13fa97603c0fdd31bbbc78627eb585de4f62593587a1f726fac575e
+gpu_trigger_test=${PORTWYN_KOSMICKRISP_TEST_GPU_TRIGGER:-0}
+msc_sdk=${PORTWYN_KOSMICKRISP_MSC_SDK:-}
+msc_worker_source="$project_dir/tools/msc_compile_worker.c"
+msc_worker_semantic_sha256=493185d6af158dd5f664b55a894b26495d20bdd6bc8a38a8cc2d253464586fce
+msc_worker_source_sha256=c34d8b71c4958205616dbbb8f4ac482ad2cf24cc64f85a7b8855e756d1c8ca9b
+msc_audit_source="$project_dir/tools/kk_msc_audit.h"
+msc_audit_source_sha256=41dbd4c4a4ba6b84511c1c805824825769239bcdbb6db25c68e638579dbc32e8
+pipeline_future_source="$project_dir/tools/kk_pipeline_future.h"
+pipeline_future_source_sha256=6934a62ff6a8f23f6d3bfb4e162ed5df9f8fad75d6e64b11712a0f8fb270ac76
+msc_futures_source="$project_dir/tools/kk_msc_futures.h"
+msc_futures_source_sha256=9aa5b070ae1d57e7d5ae7c2946c8a933b0aac2ea9a1a4a8a040ca2b6dc39c2f3
+draw_skip_source="$project_dir/tools/kk_draw_skip.h"
+draw_skip_source_sha256=f1a3dd29cd800fc866b071a643313f379798085d404ec4175a5773b6aa45765a
+compile_qos_source="$project_dir/tools/kk_compile_qos.h"
+compile_qos_source_sha256=254d655fe44cb5017b5df76eb7cc1cff796cf5d14ad74c1361a16705919e9352
+msc_bundler="$project_dir/tools/msc/msc_bundle.py"
+msc_bundler_sha256=5215b924d44ce79258f4afae05f65b85cd6c969020d04f136cddfd41b19dc8d4
+msc_bundle_notice="$project_dir/docs/third-party/metal-shader-converter/NOTICE"
+msc_bundle_notice_sha256=c98329861ba813ab3fe4be19bece9269ad78ec958cf748e722260fdbe28d0d7f
+msc_sdk_verifier="$project_dir/tools/msc/msc_sdk.py"
+msc_sdk_verifier_sha256=b3ae0c23b8d56e9c439550af3f5982a5b9720b5539bef78d30d18fc1367c5008
+msc_sdk_manifest="$project_dir/config/metal-shader-converter.json"
+msc_sdk_manifest_sha256=f58472711f37c631efa17f075fc93eea7a425ad012024e2e502dfdf218ae97a2
+if test -n "$msc_sdk"; then
+    case "$source_dir" in "$project_dir"/build/results/*/source) ;; *) echo 'MSC requires a separate build/results/*/source' >&2; exit 2;; esac
+    case "$output_dir" in "$project_dir"/build/results/*/driver) ;; *) echo 'MSC requires a separate build/results/*/driver' >&2; exit 2;; esac
+    test "$(shasum -a 256 "$msc_sdk_verifier" | awk '{print $1}')" = "$msc_sdk_verifier_sha256"
+    test "$(shasum -a 256 "$msc_sdk_manifest" | awk '{print $1}')" = "$msc_sdk_manifest_sha256"
+    test "$(shasum -a 256 "$msc_bundler" | awk '{print $1}')" = "$msc_bundler_sha256"
+    test "$(shasum -a 256 "$msc_bundle_notice" | awk '{print $1}')" = "$msc_bundle_notice_sha256"
+    # Staging preserves an existing distribution; choose a fresh output root.
+    test "${PORTWYN_PREPARE_ONLY:-0}" != 0 || for payload in "$output_dir/msc-bundle.json" "$output_dir/lib/libmetalirconverter.dylib" "$output_dir/licenses/metal-shader-converter"; do
+        if test -e "$payload" || test -L "$payload"; then
+            printf '%s\n' "MSC distribution already exists; use a new output directory: $payload" >&2
+            exit 2
+        fi
+    done
+    msc_sdk=$(python3 "$msc_sdk_verifier" path --sdk "$msc_sdk")
+fi
+metal_cache_header="$project_dir/tools/portwyn_metal4_cache.h"
+metal_cache_header_sha256=c7db376d386bd423b86ee53a216763be3a0854bc10ea0fa70ef6b7929be1e0b5
+metal_source_header="$project_dir/tools/portwyn_metal4_source_disk.h"
+metal_source_header_sha256=95c9c48feb73752ef8a4a781e056321f917faa968dcfdc3fe54234e6acec29df
+metal_capture_header="$project_dir/tools/portwyn_metal4_capture.h"
+metal_capture_header_sha256=64e898eb20615537317b4dd4a4c886ffb1489e65237ecebb962f473c35c56c43
+metal_flexible_header="$project_dir/tools/portwyn_metal4_flexible.h"
+metal_flexible_header_sha256=eae9670372a3c665304f70090812b5771e4275438937bee322e5d8b4435cebed
+linear_attachments=${PORTWYN_KOSMICKRISP_LINEAR_ATTACHMENTS:-0}
+case "$linear_attachments" in 0|1) ;; *) echo 'PORTWYN_KOSMICKRISP_LINEAR_ATTACHMENTS must be 0 or 1' >&2; exit 2 ;; esac
+if test "$linear_attachments" = 1 && test "$output_dir" = "$project_dir/build/runtime/kosmickrisp"; then
+    echo 'linear attachment candidate requires an explicit isolated output directory' >&2
+    exit 2
+fi
+expected_changed_files='docs/drivers/kosmickrisp.rst
+docs/drivers/kosmickrisp/workarounds.rst
+docs/features.txt
+src/compiler/nir/nir_divergence_analysis.c
+src/compiler/nir/nir_intrinsics.py
+src/compiler/nir/nir_lower_blend.c
+src/kosmickrisp/bridge/portwyn_metal4_cache.h
+src/kosmickrisp/bridge/portwyn_metal4_flexible.h
+src/kosmickrisp/bridge/portwyn_metal4_capture.h
+src/kosmickrisp/bridge/portwyn_metal4_source_disk.h
+src/kosmickrisp/bridge/mtl_command_queue.h
+src/kosmickrisp/bridge/mtl_command_queue.m
+src/kosmickrisp/bridge/mtl_compiler.h
+src/kosmickrisp/bridge/mtl_compiler.m
+src/kosmickrisp/bridge/mtl_device.h
+src/kosmickrisp/bridge/mtl_device.m
+src/kosmickrisp/bridge/mtl_encoder.h
+src/kosmickrisp/bridge/mtl_encoder.m
+src/kosmickrisp/bridge/mtl_heap.h
+src/kosmickrisp/bridge/mtl_heap.m
+src/kosmickrisp/bridge/mtl_texture.h
+src/kosmickrisp/bridge/mtl_texture.m
+src/kosmickrisp/bridge/mtl_types.h
+src/kosmickrisp/bridge/stubs/mtl_command_queue.c
+src/kosmickrisp/bridge/stubs/mtl_compiler.c
+src/kosmickrisp/bridge/stubs/mtl_device.c
+src/kosmickrisp/bridge/stubs/mtl_encoder.c
+src/kosmickrisp/bridge/stubs/mtl_heap.c
+src/kosmickrisp/bridge/stubs/mtl_texture.c
+src/kosmickrisp/bridge/vk_to_mtl_map.c
+src/kosmickrisp/compiler/msl_iomap.c
+src/kosmickrisp/compiler/msl_private.h
+src/kosmickrisp/compiler/msl_type_inference.c
+src/kosmickrisp/compiler/nir_to_msl.c
+src/kosmickrisp/compiler/nir_to_msl.h
+src/kosmickrisp/libkk/kk_draws.cl
+src/kosmickrisp/libkk/kk_geometry.cl
+src/kosmickrisp/libkk/kk_query.cl
+src/kosmickrisp/libkk/kk_query.h
+src/kosmickrisp/libkk/meson.build
+src/kosmickrisp/libkk/precompile_libkk.py
+src/kosmickrisp/vulkan/kk_bo.c
+src/kosmickrisp/vulkan/kk_bo.h
+src/kosmickrisp/vulkan/kk_buffer.c
+src/kosmickrisp/vulkan/kk_buffer.h
+src/kosmickrisp/vulkan/kk_buffer_view.c
+src/kosmickrisp/vulkan/kk_buffer_view.h
+src/kosmickrisp/vulkan/kk_cmd_buffer.c
+src/kosmickrisp/vulkan/kk_cmd_buffer.h
+src/kosmickrisp/vulkan/kk_cmd_draw.c
+src/kosmickrisp/vulkan/kk_cmd_pool.c
+src/kosmickrisp/vulkan/kk_cmd_pool.h
+src/kosmickrisp/vulkan/kk_debug.c
+src/kosmickrisp/vulkan/kk_debug.h
+src/kosmickrisp/vulkan/kk_descriptor_set.c
+src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+src/kosmickrisp/vulkan/kk_descriptor_types.h
+src/kosmickrisp/vulkan/kk_device.c
+src/kosmickrisp/vulkan/kk_device.h
+src/kosmickrisp/vulkan/kk_device_lib.c
+src/kosmickrisp/vulkan/kk_device_memory.c
+src/kosmickrisp/vulkan/kk_device_memory.h
+src/kosmickrisp/vulkan/kk_image.c
+src/kosmickrisp/vulkan/kk_image.h
+src/kosmickrisp/vulkan/kk_image_layout.c
+src/kosmickrisp/vulkan/kk_image_view.c
+src/kosmickrisp/vulkan/kk_image_view.h
+src/kosmickrisp/vulkan/kk_nir_lower_custom_border.c
+src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+src/kosmickrisp/vulkan/kk_nir_lower_sampler_minmax.c
+src/kosmickrisp/vulkan/kk_nir_polygon_point.c
+src/kosmickrisp/vulkan/kk_nir_polygon_point.h
+src/kosmickrisp/vulkan/kk_nir_polygon_point_test.c
+src/kosmickrisp/vulkan/kk_physical_device.c
+src/kosmickrisp/vulkan/kk_physical_device.h
+src/kosmickrisp/vulkan/kk_private.h
+src/kosmickrisp/vulkan/kk_query_pool.c
+src/kosmickrisp/vulkan/kk_query_pool.h
+src/kosmickrisp/vulkan/kk_query_table.c
+src/kosmickrisp/vulkan/kk_query_table.h
+src/kosmickrisp/vulkan/kk_queue.c
+src/kosmickrisp/vulkan/kk_queue.h
+src/kosmickrisp/vulkan/kk_sampler.c
+src/kosmickrisp/vulkan/kk_sampler.h
+src/kosmickrisp/vulkan/kk_shader.c
+src/kosmickrisp/vulkan/kk_shader.h
+src/kosmickrisp/vulkan/kk_shader_gpl.h
+src/kosmickrisp/vulkan/kk_sparse.c
+src/kosmickrisp/vulkan/kk_sparse.h
+src/kosmickrisp/vulkan/kk_sync.c
+src/kosmickrisp/vulkan/kk_sync.h
+src/kosmickrisp/vulkan/kk_wsi.c
+src/kosmickrisp/vulkan/meson.build
+src/poly/cl/geometry.cl
+src/poly/cl/tessellator.h
+src/poly/geometry.h
+src/poly/nir/poly_nir_lower_gs.c
+src/poly/tessellator.h
+src/vulkan/runtime/vk_device.c
+src/vulkan/runtime/vk_pipeline.c
+src/vulkan/runtime/vk_queue.c
+src/vulkan/runtime/vk_queue.h
+src/vulkan/runtime/vk_shader.h
+src/vulkan/wsi/wsi_common_metal.c'
+toolchain_dir=${PORTWYN_KOSMICKRISP_TOOLCHAIN_DIR:-"$project_dir/build/toolchains/kosmickrisp-test"}
+llvm_prefix=/opt/homebrew/opt/llvm
+# Built for the app's oldest supported macOS by scripts/build/host/build-spirv-tools-host;
+# the driver links its library and the build uses its spirv-as.
+spirv_tools_prefix="$project_dir/build/runtime/spirv-tools-host"
+minimum_macos=26.0
+jobs=${PORTWYN_BUILD_JOBS:-2}
+case "$jobs" in ''|*[!0-9]*|0) echo 'PORTWYN_BUILD_JOBS must be a positive integer' >&2; exit 2;; esac
+# NIR validation is compiled out of release builds. Keep an explicit diagnostic
+# build mode so real-game compiler failures can identify the first invalid pass.
+build_type=${PORTWYN_KOSMICKRISP_BUILD_TYPE:-release}
+case "$build_type" in
+    release|debugoptimized) ;;
+    *) echo 'PORTWYN_KOSMICKRISP_BUILD_TYPE must be release or debugoptimized' >&2; exit 2 ;;
+esac
+
+test "$(uname -m)" = arm64 || { printf '%s\n' 'KosmicKrisp requires an ARM64 macOS host' >&2; exit 1; }
+command -v git >/dev/null 2>&1 || { printf '%s\n' 'missing required command: git' >&2; exit 1; }
+
+checkout() {
+    directory=$1
+    repository=$2
+    revision=$3
+    if test ! -d "$directory/.git"; then
+        mkdir -p "$directory"
+        git -C "$directory" init -q
+        git -C "$directory" remote add origin "$repository"
+        git -C "$directory" fetch --depth 1 origin "$revision"
+        git -C "$directory" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+    fi
+    test "$(git -C "$directory" rev-parse HEAD)" = "$revision" || { printf '%s\n' "unexpected revision in $directory; refusing to reset it" >&2; exit 1; }
+    if test -n "$(git -C "$directory" status --porcelain --untracked-files=no)"; then
+        printf '%s\n' "modified dependency source: $directory" >&2
+        exit 1
+    fi
+}
+
+case "${PORTWYN_KOSMICKRISP_REUSE_LOADER:-0}" in
+    0) "$project_dir/scripts/build/host/build-vulkan-loader-host" ;;
+    1)
+        grep -qx 'vulkan_loader_revision=5f157b62e333c63260d05d81bf66faa216ab0fb8' "$loader_dir/build.lock"
+        grep -qx 'vulkan_headers_revision=e3b1eec08173d6b825cd3ac88c885a63b621504a' "$loader_dir/build.lock"
+        (cd "$loader_dir" && shasum -a 256 -c artifacts.sha256)
+        ;;
+    *) echo 'PORTWYN_KOSMICKRISP_REUSE_LOADER must be 0 or 1' >&2; exit 2 ;;
+esac
+case "${PORTWYN_KOSMICKRISP_REUSE_TOOLCHAIN:-0}" in
+    0) "$project_dir/scripts/build/host/build-kosmickrisp-toolchain" ;;
+    1)
+        test -f "$toolchain_dir/build.lock"
+        requirements_sha256=$(shasum -a 256 "$project_dir/tools/containers/requirements-kosmickrisp-host.txt" | awk '{print $1}')
+        grep -qx "requirements_sha256=$requirements_sha256" "$toolchain_dir/build.lock"
+        grep -qx 'spirv_llvm_translator_revision=c808623558686b7b285cabfa71542a93a5390f55' "$toolchain_dir/build.lock"
+        test "$("$toolchain_dir/python/bin/python3" --version 2>&1)" = 'Python 3.14.9'
+        test "$("$llvm_prefix/bin/llvm-config" --version)" = 23.1.7
+        grep -qx 'python=Python 3.14.9' "$toolchain_dir/build.lock"
+        grep -qx 'llvm=23.1.7' "$toolchain_dir/build.lock"
+        grep -qx 'minimum_macos=26.0' "$toolchain_dir/build.lock"
+        ;;
+    *) echo 'PORTWYN_KOSMICKRISP_REUSE_TOOLCHAIN must be 0 or 1' >&2; exit 2 ;;
+esac
+checkout "$source_dir" https://gitlab.freedesktop.org/mesa/mesa.git "$mesa_revision"
+for patch_record in "$patch1|$patch1_sha256" "$patch20|$patch20_sha256" "$patch21|$patch21_sha256" "$patch3|$patch3_sha256" "$patch4|$patch4_sha256" "$patch5|$patch5_sha256" "$patch6|$patch6_sha256" "$patch7|$patch7_sha256" "$patch8|$patch8_sha256" "$patch10|$patch10_sha256" "$patch11|$patch11_sha256" "$patch12|$patch12_sha256" "$patch13|$patch13_sha256" "$patch15|$patch15_sha256" "$patch50|$patch50_sha256" "$patch51|$patch51_sha256" "$patch52|$patch52_sha256" "$patch53|$patch53_sha256" "$patch54|$patch54_sha256" "$patch55|$patch55_sha256" "$patch56|$patch56_sha256" "$patch57|$patch57_sha256" "$patch58|$patch58_sha256" "$patch59|$patch59_sha256" "$patch30|$patch30_sha256" "$patch31|$patch31_sha256" "$patch32|$patch32_sha256"; do
+    patch_path=${patch_record%%|*}
+    expected_sha256=${patch_record#*|}
+    test -f "$patch_path" || { printf '%s\n' "missing KosmicKrisp patch: $patch_path" >&2; exit 1; }
+    actual_patch_sha256=$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch_path" | awk '{print $1}')
+    test "$actual_patch_sha256" = "$expected_sha256" || {
+        printf '%s\n' "KosmicKrisp patch checksum mismatch for $patch_path: $actual_patch_sha256" >&2
+        exit 1
+    }
+done
+
+# The development toolchain is pinned below so the build does not inherit an
+# accidental Meson/Python/pkg-config mix from the caller's shell.  These tools
+# are build-only inputs; the staged driver remains relocatable and app-local.
+test -x "$toolchain_dir/python/bin/python3" || { printf '%s\n' "missing pinned Python: $toolchain_dir/python/bin/python3" >&2; exit 1; }
+test -x "$toolchain_dir/python/bin/meson" || { printf '%s\n' "missing pinned Meson: $toolchain_dir/python/bin/meson" >&2; exit 1; }
+test -x "$toolchain_dir/python/bin/ninja" || { printf '%s\n' "missing pinned Ninja: $toolchain_dir/python/bin/ninja" >&2; exit 1; }
+test -x "$llvm_prefix/bin/llvm-config" || { printf '%s\n' "missing pinned LLVM: $llvm_prefix/bin/llvm-config" >&2; exit 1; }
+test -x "$spirv_tools_prefix/bin/spirv-as" || { printf '%s\n' "missing pinned SPIR-V Tools: $spirv_tools_prefix/bin/spirv-as" >&2; exit 1; }
+export PATH="$toolchain_dir/python/bin:$toolchain_dir/spirv-llvm-translator/bin:$llvm_prefix/bin:$spirv_tools_prefix/bin:$PATH"
+export PKG_CONFIG_PATH="$spirv_tools_prefix/lib/pkgconfig:$loader_dir/lib/pkgconfig:$toolchain_dir/spirv-llvm-translator/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export MACOSX_DEPLOYMENT_TARGET="$minimum_macos"
+CFLAGS="${CFLAGS:-} -mmacosx-version-min=$minimum_macos"
+CXXFLAGS="${CXXFLAGS:-} -mmacosx-version-min=$minimum_macos"
+OBJCFLAGS="${OBJCFLAGS:-} -mmacosx-version-min=$minimum_macos"
+export LDFLAGS="${LDFLAGS:-} -mmacosx-version-min=$minimum_macos"
+
+build_source_dir=$(mktemp -d "$project_dir/build/upstream/kosmickrisp-build-source.XXXXXX")
+build_dir=$(mktemp -d "$project_dir/build/upstream/kosmickrisp-build.XXXXXX")
+stage_dir=$(mktemp -d "$project_dir/build/runtime/kosmickrisp-stage.XXXXXX")
+cleanup() {
+    git -C "$source_dir" worktree remove --force "$build_source_dir" >/dev/null 2>&1 || true
+    rm -rf "$build_dir" "$stage_dir"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+git -C "$source_dir" worktree add --detach "$build_source_dir" "$mesa_revision" >/dev/null
+if test "$upstream_pin_control" = 0; then
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$ycbcr_lookup_patch" | awk '{print $1}')" = "$ycbcr_lookup_patch_sha256"
+git -C "$build_source_dir" apply --check "$ycbcr_lookup_patch"
+git -C "$build_source_dir" apply "$ycbcr_lookup_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$finish_barrier_patch" | awk '{print $1}')" = "$finish_barrier_patch_sha256"
+git -C "$build_source_dir" apply --check "$finish_barrier_patch"
+git -C "$build_source_dir" apply "$finish_barrier_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/vulkan/kk_shader.c src/util/u_queue.c | LC_ALL=C sort -u)
+git -C "$build_source_dir" apply --check "$codegen_patch"
+git -C "$build_source_dir" apply "$codegen_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/vulkan/kk_instance.c | LC_ALL=C sort -u)
+for patch_path in "$patch1" "$patch20" "$patch21" "$patch3" "$patch4" "$patch5" "$patch6" "$patch7" "$patch8" "$patch10" "$patch11" "$patch12" "$patch13" "$patch15" "$patch50" "$patch51" "$patch52" "$patch53" "$patch54" "$patch55" "$patch56" "$patch57" "$patch58" "$patch59" "$patch30" "$patch31" "$patch32"; do
+    git -C "$build_source_dir" apply --check "$patch_path"
+    git -C "$build_source_dir" apply "$patch_path"
+done
+git -C "$build_source_dir" diff --check
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch34" | awk '{print $1}')" = "$patch34_sha256" || {
+    printf '%s\n' 'KosmicKrisp large BO reuse patch checksum mismatch' >&2
+    exit 1
+}
+git -C "$build_source_dir" apply --check "$patch34"
+git -C "$build_source_dir" apply "$patch34"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch35" | awk '{print $1}')" = "$patch35_sha256" || {
+    printf '%s\n' 'KosmicKrisp semaphore dependency patch checksum mismatch' >&2
+    exit 1
+}
+git -C "$build_source_dir" apply --check "$patch35"
+git -C "$build_source_dir" apply "$patch35"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch36" | awk '{print $1}')" = "$patch36_sha256" || {
+    printf '%s\n' 'KosmicKrisp empty-submit residency patch checksum mismatch' >&2
+    exit 1
+}
+git -C "$build_source_dir" apply --check "$patch36"
+git -C "$build_source_dir" apply "$patch36"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch39" | awk '{print $1}')" = "$patch39_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch39"
+git -C "$build_source_dir" apply "$patch39"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch40" | awk '{print $1}')" = "$patch40_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch40"
+git -C "$build_source_dir" apply "$patch40"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$native_integer_subgroups_patch" | awk '{print $1}')" = "$native_integer_subgroups_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$native_integer_subgroups_patch"
+git -C "$build_source_dir" apply "$native_integer_subgroups_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/compiler/msl_nir_lower_subgroups.c | LC_ALL=C sort -u)
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch41" | awk '{print $1}')" = "$patch41_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch41"
+git -C "$build_source_dir" apply "$patch41"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch42" | awk '{print $1}')" = "$patch42_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch42"
+git -C "$build_source_dir" apply "$patch42"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch43" | awk '{print $1}')" = "$patch43_sha256" || exit 1
+test "$(shasum -a 256 "$metal_cache_header" | awk '{print $1}')" = "$metal_cache_header_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch43"
+git -C "$build_source_dir" apply "$patch43"
+cp "$metal_cache_header" "$build_source_dir/src/kosmickrisp/bridge/portwyn_metal4_cache.h"
+test "$(shasum -a 256 "$metal_source_header" | awk '{print $1}')" = "$metal_source_header_sha256" || exit 1
+cp "$metal_source_header" "$build_source_dir/src/kosmickrisp/bridge/portwyn_metal4_source_disk.h"
+test "$(shasum -a 256 "$metal_capture_header" | awk '{print $1}')" = "$metal_capture_header_sha256" || exit 1
+cp "$metal_capture_header" "$build_source_dir/src/kosmickrisp/bridge/portwyn_metal4_capture.h"
+test "$(shasum -a 256 "$metal_flexible_header" | awk '{print $1}')" = "$metal_flexible_header_sha256" || exit 1
+cp "$metal_flexible_header" "$build_source_dir/src/kosmickrisp/bridge/portwyn_metal4_flexible.h"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch44" | awk '{print $1}')" = "$patch44_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch44"
+git -C "$build_source_dir" apply "$patch44"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch45" | awk '{print $1}')" = "$patch45_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch45"
+git -C "$build_source_dir" apply "$patch45"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch46" | awk '{print $1}')" = "$patch46_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch46"
+git -C "$build_source_dir" apply "$patch46"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch47" | awk '{print $1}')" = "$patch47_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch47"
+git -C "$build_source_dir" apply "$patch47"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch48" | awk '{print $1}')" = "$patch48_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch48"
+git -C "$build_source_dir" apply "$patch48"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch49" | awk '{print $1}')" = "$patch49_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch49"
+git -C "$build_source_dir" apply "$patch49"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch60" | awk '{print $1}')" = "$patch60_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch60"
+git -C "$build_source_dir" apply "$patch60"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch61" | awk '{print $1}')" = "$patch61_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch61"
+git -C "$build_source_dir" apply "$patch61"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch62" | awk '{print $1}')" = "$patch62_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch62"
+git -C "$build_source_dir" apply "$patch62"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch63" | awk '{print $1}')" = "$patch63_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch63"
+git -C "$build_source_dir" apply "$patch63"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch64" | awk '{print $1}')" = "$patch64_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch64"
+git -C "$build_source_dir" apply "$patch64"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch65" | awk '{print $1}')" = "$patch65_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch65"
+git -C "$build_source_dir" apply "$patch65"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch66" | awk '{print $1}')" = "$patch66_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch66"
+git -C "$build_source_dir" apply "$patch66"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch67" | awk '{print $1}')" = "$patch67_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch67"
+git -C "$build_source_dir" apply "$patch67"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch69" | awk '{print $1}')" = "$patch69_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch69"
+git -C "$build_source_dir" apply "$patch69"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$metal_texture_failure_patch" | awk '{print $1}')" = "$metal_texture_failure_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$metal_texture_failure_patch"
+git -C "$build_source_dir" apply "$metal_texture_failure_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch70" | awk '{print $1}')" = "$patch70_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch70"
+git -C "$build_source_dir" apply "$patch70"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch72" | awk '{print $1}')" = "$patch72_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch72"
+git -C "$build_source_dir" apply "$patch72"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch73" | awk '{print $1}')" = "$patch73_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch73"
+git -C "$build_source_dir" apply "$patch73"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch74" | awk '{print $1}')" = "$patch74_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch74"
+git -C "$build_source_dir" apply "$patch74"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch77" | awk '{print $1}')" = "$patch77_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch77"
+git -C "$build_source_dir" apply "$patch77"
+# Fixed internal kernels use build-time Metal IR for both compiler paths.
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$internal_metallib_patch" | awk '{print $1}')" = "$internal_metallib_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$internal_metallib_patch"
+git -C "$build_source_dir" apply "$internal_metallib_patch"
+if test "$linear_attachments" = 1; then
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch37" | awk '{print $1}')" = "$patch37_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$patch37"
+    git -C "$build_source_dir" apply "$patch37"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch38" | awk '{print $1}')" = "$patch38_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$patch38"
+    git -C "$build_source_dir" apply "$patch38"
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+        src/kosmickrisp/vulkan/kk_image_layout.c \
+        src/kosmickrisp/vulkan/kk_image_view.h \
+        src/kosmickrisp/vulkan/kk_descriptor_set.c \
+        src/kosmickrisp/vulkan/kk_descriptor_types.h \
+        src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c | LC_ALL=C sort -u)
+fi
+# Two mip-tail fixes merged upstream after the pin.
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch71" | awk '{print $1}')" = "$patch71_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch71"
+git -C "$build_source_dir" apply "$patch71"
+if test -n "$msc_sdk"; then
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_patch" | awk '{print $1}')" = "$msc_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_patch"
+    git -C "$build_source_dir" apply "$msc_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_graphics_patch" | awk '{print $1}')" = "$msc_graphics_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_graphics_patch"
+    git -C "$build_source_dir" apply "$msc_graphics_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_descriptor_patch" | awk '{print $1}')" = "$msc_descriptor_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_descriptor_patch"
+    git -C "$build_source_dir" apply "$msc_descriptor_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_cache_patch" | awk '{print $1}')" = "$msc_cache_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_cache_patch"
+    git -C "$build_source_dir" apply "$msc_cache_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_graphics_io_patch" | awk '{print $1}')" = "$msc_graphics_io_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_graphics_io_patch"
+    git -C "$build_source_dir" apply "$msc_graphics_io_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_vertex_patch" | awk '{print $1}')" = "$msc_vertex_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_vertex_patch"
+    git -C "$build_source_dir" apply "$msc_vertex_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_sparse_patch" | awk '{print $1}')" = "$msc_sparse_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_sparse_patch"
+    git -C "$build_source_dir" apply "$msc_sparse_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_address_patch" | awk '{print $1}')" = "$msc_address_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_address_patch"
+    git -C "$build_source_dir" apply "$msc_address_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_pointer_patch" | awk '{print $1}')" = "$msc_pointer_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_pointer_patch"
+    git -C "$build_source_dir" apply "$msc_pointer_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_coherence_patch" | awk '{print $1}')" = "$msc_coherence_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_coherence_patch"
+    git -C "$build_source_dir" apply "$msc_coherence_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_address_vector_patch" | awk '{print $1}')" = "$msc_address_vector_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_address_vector_patch"
+    git -C "$build_source_dir" apply "$msc_address_vector_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_vertex_width_patch" | awk '{print $1}')" = "$msc_vertex_width_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_vertex_width_patch"
+    git -C "$build_source_dir" apply "$msc_vertex_width_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_address_search_patch" | awk '{print $1}')" = "$msc_address_search_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_address_search_patch"
+    git -C "$build_source_dir" apply "$msc_address_search_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_sparse_status_patch" | awk '{print $1}')" = "$msc_sparse_status_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_sparse_status_patch"
+    git -C "$build_source_dir" apply "$msc_sparse_status_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_clip_admission_patch" | awk '{print $1}')" = "$msc_clip_admission_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_clip_admission_patch"
+    git -C "$build_source_dir" apply "$msc_clip_admission_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_packed_vertex_patch" | awk '{print $1}')" = "$msc_packed_vertex_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_packed_vertex_patch"
+    git -C "$build_source_dir" apply "$msc_packed_vertex_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_vertex_clamp_patch" | awk '{print $1}')" = "$msc_vertex_clamp_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_vertex_clamp_patch"
+    git -C "$build_source_dir" apply "$msc_vertex_clamp_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_dump_patch" | awk '{print $1}')" = "$msc_dump_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_dump_patch"
+    git -C "$build_source_dir" apply "$msc_dump_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_worker_patch" | awk '{print $1}')" = "$msc_worker_patch_sha256"
+    test "$(shasum -a 256 "$msc_worker_source" | awk '{print $1}')" = "$msc_worker_source_sha256"
+    git -C "$build_source_dir" apply --check "$msc_worker_patch"
+    git -C "$build_source_dir" apply "$msc_worker_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_min_lod_patch" | awk '{print $1}')" = "$msc_min_lod_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_min_lod_patch"
+    git -C "$build_source_dir" apply "$msc_min_lod_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_sampler_lod_patch" | awk '{print $1}')" = "$msc_sampler_lod_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_sampler_lod_patch"
+    git -C "$build_source_dir" apply "$msc_sampler_lod_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_cube_gradient_patch" | awk '{print $1}')" = "$msc_cube_gradient_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_cube_gradient_patch"
+    git -C "$build_source_dir" apply "$msc_cube_gradient_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_sparse_texel_patch" | awk '{print $1}')" = "$msc_sparse_texel_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_sparse_texel_patch"
+    git -C "$build_source_dir" apply "$msc_sparse_texel_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_null_texel_patch" | awk '{print $1}')" = "$msc_null_texel_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_null_texel_patch"
+    git -C "$build_source_dir" apply "$msc_null_texel_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_worker_fault_patch" | awk '{print $1}')" = "$msc_worker_fault_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_worker_fault_patch"
+    git -C "$build_source_dir" apply "$msc_worker_fault_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_worker_rejection_patch" | awk '{print $1}')" = "$msc_worker_rejection_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_worker_rejection_patch"
+    git -C "$build_source_dir" apply "$msc_worker_rejection_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_worker_profile_patch" | awk '{print $1}')" = "$msc_worker_profile_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_worker_profile_patch"
+    git -C "$build_source_dir" apply "$msc_worker_profile_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_vertex_recording_patch" | awk '{print $1}')" = "$msc_vertex_recording_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_vertex_recording_patch"
+    git -C "$build_source_dir" apply "$msc_vertex_recording_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_worker_reuse_patch" | awk '{print $1}')" = "$msc_worker_reuse_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_worker_reuse_patch"
+    git -C "$build_source_dir" apply "$msc_worker_reuse_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_gpl_push_patch" | awk '{print $1}')" = "$msc_gpl_push_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_gpl_push_patch"
+    git -C "$build_source_dir" apply "$msc_gpl_push_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_bundle_patch" | awk '{print $1}')" = "$msc_bundle_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_bundle_patch"
+    git -C "$build_source_dir" apply "$msc_bundle_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_custom_border_patch" | awk '{print $1}')" = "$msc_custom_border_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_custom_border_patch"
+    git -C "$build_source_dir" apply "$msc_custom_border_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_shadow_parity_patch" | awk '{print $1}')" = "$msc_shadow_parity_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_shadow_parity_patch"
+    git -C "$build_source_dir" apply "$msc_shadow_parity_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_integer_blend_patch" | awk '{print $1}')" = "$msc_integer_blend_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_integer_blend_patch"
+    git -C "$build_source_dir" apply "$msc_integer_blend_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_derivative_patch" | awk '{print $1}')" = "$msc_derivative_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_derivative_patch"
+    git -C "$build_source_dir" apply "$msc_derivative_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_clip_distance_patch" | awk '{print $1}')" = "$msc_clip_distance_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_clip_distance_patch"
+    git -C "$build_source_dir" apply "$msc_clip_distance_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_meta_msl_patch" | awk '{print $1}')" = "$msc_meta_msl_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_meta_msl_patch"
+    git -C "$build_source_dir" apply "$msc_meta_msl_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_worker_pool_patch" | awk '{print $1}')" = "$msc_worker_pool_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_worker_pool_patch"
+    git -C "$build_source_dir" apply "$msc_worker_pool_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_no_unroll_patch" | awk '{print $1}')" = "$msc_no_unroll_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_no_unroll_patch"
+    git -C "$build_source_dir" apply "$msc_no_unroll_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_xfb_patch" | awk '{print $1}')" = "$msc_xfb_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_xfb_patch"
+    git -C "$build_source_dir" apply "$msc_xfb_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_key_diagnostics_patch" | awk '{print $1}')" = "$msc_key_diagnostics_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_key_diagnostics_patch"
+    git -C "$build_source_dir" apply "$msc_key_diagnostics_patch"
+    # Keep the gameplay stack ordered after 0136; 0146 enables repaired lean.
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$render_restart_patch" | awk '{print $1}')" = "$render_restart_patch_sha256"
+    git -C "$build_source_dir" apply "$render_restart_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_lean_patch" | awk '{print $1}')" = "$msc_lean_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_lean_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_descriptor_arena_patch" | awk '{print $1}')" = "$msc_descriptor_arena_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_descriptor_arena_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_pending_waits_patch" | awk '{print $1}')" = "$msc_pending_waits_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_pending_waits_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_slot_blocks_patch" | awk '{print $1}')" = "$msc_slot_blocks_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_slot_blocks_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_lean_upgrade_patch" | awk '{print $1}')" = "$msc_lean_upgrade_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_lean_upgrade_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_same_queue_patch" | awk '{print $1}')" = "$msc_same_queue_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_same_queue_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$pipeline_cache_export_patch" | awk '{print $1}')" = "$pipeline_cache_export_patch_sha256"
+    git -C "$build_source_dir" apply "$pipeline_cache_export_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_vertex_image_store_patch" | awk '{print $1}')" = "$msc_vertex_image_store_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_vertex_image_store_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_lean_default_patch" | awk '{print $1}')" = "$msc_lean_default_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_lean_default_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$compiler_events_patch" | awk '{print $1}')" = "$compiler_events_patch_sha256"
+    git -C "$build_source_dir" apply --check "$compiler_events_patch"
+    git -C "$build_source_dir" apply "$compiler_events_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$graphics_key_patch" | awk '{print $1}')" = "$graphics_key_patch_sha256"
+    git -C "$build_source_dir" apply --check "$graphics_key_patch"
+    git -C "$build_source_dir" apply "$graphics_key_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$pipeline_futures_patch" | awk '{print $1}')" = "$pipeline_futures_patch_sha256"
+    git -C "$build_source_dir" apply --check "$pipeline_futures_patch"
+    git -C "$build_source_dir" apply "$pipeline_futures_patch"
+    test "$(shasum -a 256 "$pipeline_future_source" | awk '{print $1}')" = "$pipeline_future_source_sha256"
+    test "$(shasum -a 256 "$msc_futures_source" | awk '{print $1}')" = "$msc_futures_source_sha256"
+    cp "$pipeline_future_source" "$build_source_dir/src/kosmickrisp/vulkan/kk_pipeline_future.h"
+    cp "$msc_futures_source" "$build_source_dir/src/kosmickrisp/vulkan/kk_msc_futures.h"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_warm_workers_patch" | awk '{print $1}')" = "$msc_warm_workers_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_warm_workers_patch"
+    git -C "$build_source_dir" apply "$msc_warm_workers_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_audit_patch" | awk '{print $1}')" = "$msc_audit_patch_sha256"
+    test "$(shasum -a 256 "$msc_audit_source" | awk '{print $1}')" = "$msc_audit_source_sha256"
+    git -C "$build_source_dir" apply --check "$msc_audit_patch"
+    git -C "$build_source_dir" apply "$msc_audit_patch"
+    cp "$msc_audit_source" "$build_source_dir/src/kosmickrisp/vulkan/kk_msc_audit.h"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_prune_patch" | awk '{print $1}')" = "$msc_prune_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_prune_patch"
+    git -C "$build_source_dir" apply "$msc_prune_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$draw_skip_patch" | awk '{print $1}')" = "$draw_skip_patch_sha256"
+    test "$(shasum -a 256 "$draw_skip_source" | awk '{print $1}')" = "$draw_skip_source_sha256"
+    git -C "$build_source_dir" apply --check "$draw_skip_patch"
+    git -C "$build_source_dir" apply "$draw_skip_patch"
+    cp "$draw_skip_source" "$build_source_dir/src/kosmickrisp/vulkan/kk_draw_skip.h"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$compile_qos_patch" | awk '{print $1}')" = "$compile_qos_patch_sha256"
+    test "$(shasum -a 256 "$compile_qos_source" | awk '{print $1}')" = "$compile_qos_source_sha256"
+    git -C "$build_source_dir" apply --check "$compile_qos_patch"
+    git -C "$build_source_dir" apply "$compile_qos_patch"
+    cp "$compile_qos_source" "$build_source_dir/src/kosmickrisp/vulkan/kk_compile_qos.h"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$observed_emulation_patch" | awk '{print $1}')" = "$observed_emulation_patch_sha256"
+    git -C "$build_source_dir" apply --check "$observed_emulation_patch"
+    git -C "$build_source_dir" apply "$observed_emulation_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$prewarm_completion_patch" | awk '{print $1}')" = "$prewarm_completion_patch_sha256"
+    git -C "$build_source_dir" apply --check "$prewarm_completion_patch"
+    git -C "$build_source_dir" apply "$prewarm_completion_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$title_gpl_patch" | awk '{print $1}')" = "$title_gpl_patch_sha256"
+    git -C "$build_source_dir" apply --check "$title_gpl_patch"
+    git -C "$build_source_dir" apply "$title_gpl_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$wait_reasons_patch" | awk '{print $1}')" = "$wait_reasons_patch_sha256"
+    git -C "$build_source_dir" apply --check "$wait_reasons_patch"
+    git -C "$build_source_dir" apply "$wait_reasons_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$occlusion_skip_patch" | awk '{print $1}')" = "$occlusion_skip_patch_sha256"
+    git -C "$build_source_dir" apply --check "$occlusion_skip_patch"
+    git -C "$build_source_dir" apply "$occlusion_skip_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$host_hot_path_patch" | awk '{print $1}')" = "$host_hot_path_patch_sha256"
+    git -C "$build_source_dir" apply --check "$host_hot_path_patch"
+    git -C "$build_source_dir" apply "$host_hot_path_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_capacity_patch" | awk '{print $1}')" = "$msc_capacity_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_capacity_patch"
+    git -C "$build_source_dir" apply "$msc_capacity_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_depth_clip_patch" | awk '{print $1}')" = "$msc_depth_clip_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_depth_clip_patch"
+    git -C "$build_source_dir" apply "$msc_depth_clip_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_depth_clip_scope_patch" | awk '{print $1}')" = "$msc_depth_clip_scope_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_depth_clip_scope_patch"
+    git -C "$build_source_dir" apply "$msc_depth_clip_scope_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_idle_workers_patch" | awk '{print $1}')" = "$msc_idle_workers_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_idle_workers_patch"
+    git -C "$build_source_dir" apply "$msc_idle_workers_patch"
+    git -C "$build_source_dir" apply --check "$portable_air_patch"
+    git -C "$build_source_dir" apply "$portable_air_patch"
+    git -C "$build_source_dir" apply --check "$observed_memory_patch"
+    git -C "$build_source_dir" apply "$observed_memory_patch"
+    # Worker preparation changes scheduling only, not AIR identity.
+    # Observability doesn't change shader semantics. Pin 0147 in build.lock
+    # without invalidating existing converted stages solely for new logging.
+    msc_compiler_sha256=$(cat "$msc_patch" "$msc_graphics_patch" "$msc_descriptor_patch" "$msc_cache_patch" "$msc_graphics_io_patch" "$msc_vertex_patch" "$msc_sparse_patch" "$msc_address_patch" "$msc_pointer_patch" "$msc_coherence_patch" "$msc_address_vector_patch" "$msc_vertex_width_patch" "$msc_address_search_patch" "$msc_sparse_status_patch" "$msc_clip_admission_patch" "$msc_packed_vertex_patch" "$msc_vertex_clamp_patch" "$msc_dump_patch" | shasum -a 256 | awk '{print $1}')
+    msc_compiler_sha256=$(printf '%s\n' "$msc_compiler_sha256" "$msc_worker_patch_sha256" "$msc_worker_semantic_sha256" "$msc_min_lod_patch_sha256" "$msc_sampler_lod_patch_sha256" "$msc_cube_gradient_patch_sha256" "$msc_sparse_texel_patch_sha256" "$msc_null_texel_patch_sha256" "$msc_worker_fault_patch_sha256" "$msc_worker_rejection_patch_sha256" "$msc_worker_profile_patch_sha256" "$msc_vertex_recording_patch_sha256" "$msc_worker_reuse_patch_sha256" "$msc_gpl_push_patch_sha256" "$msc_shadow_parity_patch_sha256" "$msc_integer_blend_patch_sha256" "$msc_derivative_patch_sha256" "$msc_clip_distance_patch_sha256" "$msc_meta_msl_patch_sha256" "$msc_worker_pool_patch_sha256" "$msc_no_unroll_patch_sha256" "$msc_xfb_patch_sha256" "$msc_key_diagnostics_patch_sha256" "$msc_lean_patch_sha256" "$msc_descriptor_arena_patch_sha256" "$msc_pending_waits_patch_sha256" "$msc_slot_blocks_patch_sha256" "$msc_lean_upgrade_patch_sha256" "$msc_same_queue_patch_sha256" "$pipeline_cache_export_patch_sha256" "$msc_vertex_image_store_patch_sha256" "$msc_lean_default_patch_sha256" "$msc_prune_patch_sha256" "$observed_emulation_patch_sha256" "$msc_bundle_patch_sha256" "$msc_custom_border_patch_sha256" "$internal_metallib_patch_sha256" "$msc_sdk_manifest_sha256" | shasum -a 256 | awk '{print $1}')
+    # Heap region offsets are embedded in converted shaders.
+    msc_compiler_sha256=$(printf '%s\n' "$msc_compiler_sha256" "$msc_capacity_patch_sha256" | shasum -a 256 | awk '{print $1}')
+    # Dynamic clip conversion changes vertex DXIL/AIR semantics and runtime ABI.
+    msc_compiler_sha256=$(printf '%s\n' "$msc_compiler_sha256" "$msc_depth_clip_patch_sha256" | shasum -a 256 | awk '{print $1}')
+    msc_compiler_sha256=$(printf '%s\n' "$msc_compiler_sha256" "$msc_depth_clip_scope_patch_sha256" | shasum -a 256 | awk '{print $1}')
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+        src/compiler/shader_info.h \
+        src/compiler/nir/nir.h src/compiler/nir/nir_clone.c src/compiler/nir/nir_serialize.c \
+        src/compiler/nir/nir_serialize.h \
+        src/vulkan/runtime/vk_nir.c src/vulkan/runtime/vk_pipeline_cache.c \
+        src/kosmickrisp/vulkan/kk_msc_lean.h src/kosmickrisp/vulkan/kk_msc_dump.h \
+        src/kosmickrisp/vulkan/kk_pipeline_future.h src/kosmickrisp/vulkan/kk_msc_futures.h \
+        src/kosmickrisp/vulkan/kk_msc_audit.h src/kosmickrisp/vulkan/kk_draw_skip.h \
+        src/kosmickrisp/vulkan/kk_compile_qos.h \
+        src/kosmickrisp/vulkan/kk_cmd_meta.c \
+        src/kosmickrisp/vulkan/kk_msc_worker.h src/kosmickrisp/vulkan/kk_msc_push.h \
+        src/kosmickrisp/vulkan/kk_msc_worker_transport.h \
+        src/kosmickrisp/compiler/msl_nir_lower_common.c \
+        src/kosmickrisp/vulkan/kk_nir_view_lod.h \
+        src/kosmickrisp/vulkan/kk_nir_lower_image_view_min_lod.c \
+        src/microsoft/compiler/dxil_internal.h \
+        src/microsoft/compiler/dxil_signature.c \
+        src/compiler/nir/nir_lower_readonly_images_to_tex.c \
+        src/microsoft/compiler/dxil_function.c src/microsoft/compiler/dxil_module.c \
+        src/microsoft/compiler/dxil_nir.c src/microsoft/compiler/nir_to_dxil.c \
+        src/microsoft/compiler/dxil_module.h src/microsoft/compiler/nir_to_dxil.h \
+        src/microsoft/spirv_to_dxil/dxil_spirv_nir.h \
+        src/microsoft/spirv_to_dxil/dxil_spirv_nir.c \
+        src/microsoft/spirv_to_dxil/dxil_spirv_nir_lower_bindless.c \
+        src/kosmickrisp/vulkan/kk_descriptor_set.h \
+        src/kosmickrisp/vulkan/kk_cmd_dispatch.c \
+        src/kosmickrisp/vulkan/kk_msc.h src/kosmickrisp/vulkan/kk_msc.m \
+        src/kosmickrisp/vulkan/kk_msc_cache.h src/kosmickrisp/vulkan/kk_msc_vertex.h \
+        src/kosmickrisp/vulkan/kk_msc_sparse.h \
+        src/kosmickrisp/vulkan/kk_msc_geometry.h \
+        src/kosmickrisp/vulkan/kk_msc_custom_minmax.h \
+        src/kosmickrisp/vulkan/kk_msc_buffer_pointers.h \
+        src/kosmickrisp/vulkan/kk_msc_address_runtime.h src/kosmickrisp/vulkan/kk_msc_address_nir.h \
+        src/util/disk_cache.c src/util/disk_cache.h \
+        src/util/disk_cache_os.c src/util/disk_cache_os.h | LC_ALL=C sort -u)
+fi
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$texture_usage_patch" | awk '{print $1}')" = "$texture_usage_patch_sha256"
+git -C "$build_source_dir" apply --check "$texture_usage_patch"
+git -C "$build_source_dir" apply "$texture_usage_patch"
+if test -z "$msc_sdk"; then
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$render_restart_patch" | awk '{print $1}')" = "$render_restart_patch_sha256"
+    git -C "$build_source_dir" apply "$render_restart_patch"
+fi
+timeline_header="$project_dir/tools/portwyn_frame_timeline.h"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$timeline_patch" | awk '{print $1}')" = "$timeline_patch_sha256" || exit 1
+test "$(shasum -a 256 "$timeline_header" | awk '{print $1}')" = a73fba6530af66ad958147f3725a8210aa3a430f2e00695b9850aacf7a8f4486 || exit 1
+git -C "$build_source_dir" apply "$timeline_patch"
+cp "$timeline_header" "$build_source_dir/src/kosmickrisp/bridge/portwyn_frame_timeline.h"
+# 0172 is rebased on the MSC patch set, which every product build uses.
+if test -n "$msc_sdk"; then
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$encoder_stats_patch" | awk '{print $1}')" = "$encoder_stats_patch_sha256" || {
+        printf '%s\n' 'KosmicKrisp encoder stats patch checksum mismatch' >&2
+        exit 1
+    }
+    git -C "$build_source_dir" apply --check "$encoder_stats_patch"
+    git -C "$build_source_dir" apply "$encoder_stats_patch"
+    if test "$index_unroll_test" = 1; then
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$index_unroll_test_patch" | awk '{print $1}')" = "$index_unroll_test_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$index_unroll_test_patch"
+        git -C "$build_source_dir" apply "$index_unroll_test_patch"
+    fi
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$tess_batch_patch" | awk '{print $1}')" = "$tess_batch_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$tess_batch_patch"
+    git -C "$build_source_dir" apply "$tess_batch_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$heap_samples_patch" | awk '{print $1}')" = "$heap_samples_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$heap_samples_patch"
+    git -C "$build_source_dir" apply "$heap_samples_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$tess_indirect_patch" | awk '{print $1}')" = "$tess_indirect_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$tess_indirect_patch"
+    git -C "$build_source_dir" apply "$tess_indirect_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$count_vertex_patch" | awk '{print $1}')" = "$count_vertex_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$count_vertex_patch"
+    git -C "$build_source_dir" apply "$count_vertex_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_loop_patch" | awk '{print $1}')" = "$msc_loop_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$msc_loop_patch"
+    git -C "$build_source_dir" apply "$msc_loop_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_draw_upload_patch" | awk '{print $1}')" = "$msc_draw_upload_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$msc_draw_upload_patch"
+    git -C "$build_source_dir" apply "$msc_draw_upload_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$unroll_vertex_patch" | awk '{print $1}')" = "$unroll_vertex_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$unroll_vertex_patch"
+    git -C "$build_source_dir" apply "$unroll_vertex_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$unroll_restart_patch" | awk '{print $1}')" = "$unroll_restart_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$unroll_restart_patch"
+    git -C "$build_source_dir" apply "$unroll_restart_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_observed_patch" | awk '{print $1}')" = "$msc_observed_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$msc_observed_patch"
+    git -C "$build_source_dir" apply "$msc_observed_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$address_share_patch" | awk '{print $1}')" = "$address_share_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$address_share_patch"
+    git -C "$build_source_dir" apply "$address_share_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$coherent_patch" | awk '{print $1}')" = "$coherent_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$coherent_patch"
+    git -C "$build_source_dir" apply "$coherent_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$metal_async_patch" | awk '{print $1}')" = "$metal_async_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$metal_async_patch"
+    git -C "$build_source_dir" apply "$metal_async_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$future_msl_cache_patch" | awk '{print $1}')" = "$future_msl_cache_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$future_msl_cache_patch"
+    git -C "$build_source_dir" apply "$future_msl_cache_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$lazy_descriptor_patch" | awk '{print $1}')" = "$lazy_descriptor_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$lazy_descriptor_patch"
+    git -C "$build_source_dir" apply "$lazy_descriptor_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$loader_pool_patch" | awk '{print $1}')" = "$loader_pool_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$loader_pool_patch"
+    git -C "$build_source_dir" apply "$loader_pool_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$relaxed_math_patch" | awk '{print $1}')" = "$relaxed_math_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$relaxed_math_patch"
+    git -C "$build_source_dir" apply "$relaxed_math_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$lean_reduction_patch" | awk '{print $1}')" = "$lean_reduction_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$lean_reduction_patch"
+    git -C "$build_source_dir" apply "$lean_reduction_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$static_vertex_patch" | awk '{print $1}')" = "$static_vertex_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$static_vertex_patch"
+    git -C "$build_source_dir" apply "$static_vertex_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$buffer_checks_patch" | awk '{print $1}')" = "$buffer_checks_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$buffer_checks_patch"
+    git -C "$build_source_dir" apply "$buffer_checks_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$upload_blocks_patch" | awk '{print $1}')" = "$upload_blocks_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$upload_blocks_patch"
+    git -C "$build_source_dir" apply "$upload_blocks_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$residency_change_patch" | awk '{print $1}')" = "$residency_change_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$residency_change_patch"
+    git -C "$build_source_dir" apply "$residency_change_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$draw_root_patch" | awk '{print $1}')" = "$draw_root_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$draw_root_patch"
+    git -C "$build_source_dir" apply "$draw_root_patch"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$pending_park_patch" | awk '{print $1}')" = "$pending_park_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$pending_park_patch"
+    git -C "$build_source_dir" apply "$pending_park_patch"
+    if test "$packed_draw_candidate" = 1; then
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$packed_draw_patch" | awk '{print $1}')" = "$packed_draw_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$packed_draw_patch"
+        git -C "$build_source_dir" apply "$packed_draw_patch"
+    fi
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/vulkan/kk_event.c | LC_ALL=C sort -u)
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/libkk/kk_tessellation.cl | LC_ALL=C sort -u)
+    if test "$gpu_trigger_test" = 1; then
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$gpu_trigger_patch" | awk '{print $1}')" = "$gpu_trigger_patch_sha256" || exit 1
+        test "$(shasum -a 256 "$gpu_trigger_header" | awk '{print $1}')" = "$gpu_trigger_header_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$gpu_trigger_patch"
+        git -C "$build_source_dir" apply "$gpu_trigger_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$tess_capture_patch" | awk '{print $1}')" = "$tess_capture_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$tess_capture_patch"
+        git -C "$build_source_dir" apply "$tess_capture_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$counter_capture_patch" | awk '{print $1}')" = "$counter_capture_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$counter_capture_patch"
+        git -C "$build_source_dir" apply "$counter_capture_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$archive_capture_patch" | awk '{print $1}')" = "$archive_capture_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$archive_capture_patch"
+        git -C "$build_source_dir" apply "$archive_capture_patch"
+        cp "$gpu_trigger_header" "$build_source_dir/src/kosmickrisp/bridge/portwyn_gpu_trigger.h"
+        expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/bridge/portwyn_gpu_trigger.h src/kosmickrisp/bridge/mtl_device.m src/kosmickrisp/bridge/mtl_command_buffer.m | LC_ALL=C sort -u)
+        OBJCFLAGS="${OBJCFLAGS:-} -DPORTWYN_KK_TEST_GPU_TRIGGER=1"
+    else
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$tess_batch64_patch" | awk '{print $1}')" = "$tess_batch64_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$tess_batch64_patch"
+        git -C "$build_source_dir" apply "$tess_batch64_patch"
+    fi
+    if test "$packed_draw_candidate" = 0; then
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_bind_cache_patch" | awk '{print $1}')" = "$msc_bind_cache_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_bind_cache_patch"
+        git -C "$build_source_dir" apply "$msc_bind_cache_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_partial_bind_patch" | awk '{print $1}')" = "$msc_partial_bind_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_partial_bind_patch"
+        git -C "$build_source_dir" apply "$msc_partial_bind_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$compute_overlap_patch" | awk '{print $1}')" = "$compute_overlap_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$compute_overlap_patch"
+        git -C "$build_source_dir" apply "$compute_overlap_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_raster_reuse_patch" | awk '{print $1}')" = "$msc_raster_reuse_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_raster_reuse_patch"
+        git -C "$build_source_dir" apply "$msc_raster_reuse_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_grouped_vertex_patch" | awk '{print $1}')" = "$msc_grouped_vertex_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_grouped_vertex_patch"
+        git -C "$build_source_dir" apply "$msc_grouped_vertex_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_defer_vertex_root_patch" | awk '{print $1}')" = "$msc_defer_vertex_root_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_defer_vertex_root_patch"
+        git -C "$build_source_dir" apply "$msc_defer_vertex_root_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_push_only_reuse_patch" | awk '{print $1}')" = "$msc_push_only_reuse_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_push_only_reuse_patch"
+        git -C "$build_source_dir" apply "$msc_push_only_reuse_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$vertex_stage_release_patch" | awk '{print $1}')" = "$vertex_stage_release_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$vertex_stage_release_patch"
+        git -C "$build_source_dir" apply "$vertex_stage_release_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$defer_query_writes_patch" | awk '{print $1}')" = "$defer_query_writes_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$defer_query_writes_patch"
+        git -C "$build_source_dir" apply "$defer_query_writes_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_sample_output_patch" | awk '{print $1}')" = "$msc_sample_output_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_sample_output_patch"
+        git -C "$build_source_dir" apply "$msc_sample_output_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$reason_categories_patch" | awk '{print $1}')" = "$reason_categories_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$reason_categories_patch"
+        git -C "$build_source_dir" apply "$reason_categories_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_integer_key_patch" | awk '{print $1}')" = "$msc_integer_key_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_integer_key_patch"
+        git -C "$build_source_dir" apply "$msc_integer_key_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_emulation_probe_patch" | awk '{print $1}')" = "$msc_emulation_probe_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_emulation_probe_patch"
+        git -C "$build_source_dir" apply "$msc_emulation_probe_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_tess_patch" | awk '{print $1}')" = "$msc_tess_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_tess_patch"
+        git -C "$build_source_dir" apply "$msc_tess_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_point_size_patch" | awk '{print $1}')" = "$msc_point_size_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_point_size_patch"
+        git -C "$build_source_dir" apply "$msc_point_size_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$sparse_queue_order_patch" | awk '{print $1}')" = "$sparse_queue_order_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$sparse_queue_order_patch"
+        git -C "$build_source_dir" apply "$sparse_queue_order_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$sampler_state_patch" | awk '{print $1}')" = "$sampler_state_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$sampler_state_patch"
+        git -C "$build_source_dir" apply "$sampler_state_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$precomp_nir_patch" | awk '{print $1}')" = "$precomp_nir_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$precomp_nir_patch"
+        git -C "$build_source_dir" apply "$precomp_nir_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$resolve_reuse_patch" | awk '{print $1}')" = "$resolve_reuse_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$resolve_reuse_patch"
+        git -C "$build_source_dir" apply "$resolve_reuse_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$heap_opt_in_patch" | awk '{print $1}')" = "$heap_opt_in_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$heap_opt_in_patch"
+        git -C "$build_source_dir" apply "$heap_opt_in_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$mesh_setup_patch" | awk '{print $1}')" = "$mesh_setup_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$mesh_setup_patch"
+        git -C "$build_source_dir" apply "$mesh_setup_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$indirect_order_patch" | awk '{print $1}')" = "$indirect_order_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$indirect_order_patch"
+        git -C "$build_source_dir" apply "$indirect_order_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$draw_table_patch" | awk '{print $1}')" = "$draw_table_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$draw_table_patch"
+        git -C "$build_source_dir" apply "$draw_table_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$draw_sets_patch" | awk '{print $1}')" = "$draw_sets_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$draw_sets_patch"
+        git -C "$build_source_dir" apply "$draw_sets_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$meta_sets_patch" | awk '{print $1}')" = "$meta_sets_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$meta_sets_patch"
+        git -C "$build_source_dir" apply "$meta_sets_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$vertex_ranges_patch" | awk '{print $1}')" = "$vertex_ranges_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$vertex_ranges_patch"
+        git -C "$build_source_dir" apply "$vertex_ranges_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$share_recipe_patch" | awk '{print $1}')" = "$share_recipe_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$share_recipe_patch"
+        git -C "$build_source_dir" apply "$share_recipe_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$dirty_stages_patch" | awk '{print $1}')" = "$dirty_stages_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$dirty_stages_patch"
+        git -C "$build_source_dir" apply "$dirty_stages_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$reply_priority_patch" | awk '{print $1}')" = "$reply_priority_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$reply_priority_patch"
+        git -C "$build_source_dir" apply "$reply_priority_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$demand_startup_patch" | awk '{print $1}')" = "$demand_startup_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$demand_startup_patch"
+        git -C "$build_source_dir" apply "$demand_startup_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$upload_hits_patch" | awk '{print $1}')" = "$upload_hits_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$upload_hits_patch"
+        git -C "$build_source_dir" apply "$upload_hits_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$clean_state_patch" | awk '{print $1}')" = "$clean_state_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$clean_state_patch"
+        git -C "$build_source_dir" apply "$clean_state_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$recent_air_patch" | awk '{print $1}')" = "$recent_air_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$recent_air_patch"
+        git -C "$build_source_dir" apply "$recent_air_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$tess_profile_patch" | awk '{print $1}')" = "$tess_profile_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$tess_profile_patch"
+        git -C "$build_source_dir" apply "$tess_profile_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$retry_worker_patch" | awk '{print $1}')" = "$retry_worker_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$retry_worker_patch"
+        git -C "$build_source_dir" apply "$retry_worker_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$shared_key_nir_patch" | awk '{print $1}')" = "$shared_key_nir_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$shared_key_nir_patch"
+        git -C "$build_source_dir" apply "$shared_key_nir_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_direct_values_patch" | awk '{print $1}')" = "$msc_direct_values_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_direct_values_patch"
+        git -C "$build_source_dir" apply "$msc_direct_values_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_draw_table_patch" | awk '{print $1}')" = "$msc_draw_table_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_draw_table_patch"
+        git -C "$build_source_dir" apply "$msc_draw_table_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_compute_root_patch" | awk '{print $1}')" = "$msc_compute_root_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_compute_root_patch"
+        git -C "$build_source_dir" apply "$msc_compute_root_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$geometry_heap_failure_patch" | awk '{print $1}')" = "$geometry_heap_failure_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$geometry_heap_failure_patch"
+        git -C "$build_source_dir" apply "$geometry_heap_failure_patch"
+        test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$compiler_timing_patch" | awk '{print $1}')" = "$compiler_timing_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$compiler_timing_patch"
+        git -C "$build_source_dir" apply "$compiler_timing_patch"
+        if test "$vertex_stride_candidate" = 1; then
+            test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$vertex_stride_patch" | awk '{print $1}')" = "$vertex_stride_patch_sha256" || exit 1
+            git -C "$build_source_dir" apply --check "$vertex_stride_patch"
+            git -C "$build_source_dir" apply "$vertex_stride_patch"
+        fi
+        expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+            src/compiler/nir/nir_lower_io_array_vars_to_elements.c \
+            src/microsoft/compiler/dxil_nir_tess.c | LC_ALL=C sort -u)
+        expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+            src/kosmickrisp/vulkan/kk_buffer.c src/kosmickrisp/vulkan/kk_buffer.h \
+            src/kosmickrisp/vulkan/kk_cmd_buffer.c src/kosmickrisp/vulkan/kk_cmd_buffer.h \
+            src/kosmickrisp/vulkan/kk_cmd_dispatch.c src/kosmickrisp/vulkan/kk_compute_overlap_runtime.h \
+            src/kosmickrisp/vulkan/kk_device.c src/kosmickrisp/vulkan/kk_device.h \
+            src/kosmickrisp/vulkan/kk_image_view.c src/kosmickrisp/vulkan/kk_image_view.h \
+            src/kosmickrisp/vulkan/kk_query_pool.c \
+            src/kosmickrisp/vulkan/kk_descriptor_set_layout.c src/kosmickrisp/vulkan/kk_descriptor_set_layout.h \
+            src/kosmickrisp/vulkan/kk_msc.m src/kosmickrisp/vulkan/kk_shader.c | LC_ALL=C sort -u)
+    fi
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/vulkan/kk_encoder_stats.h src/kosmickrisp/vulkan/kk_cmd_dispatch.c)
+fi
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/bridge/mtl_command_queue.m src/kosmickrisp/bridge/portwyn_frame_timeline.h src/vulkan/runtime/vk_queue.c | LC_ALL=C sort -u)
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$metal_heap_budget_patch" | awk '{print $1}')" = "$metal_heap_budget_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$metal_heap_budget_patch"
+git -C "$build_source_dir" apply "$metal_heap_budget_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$metal_memory_trace_patch" | awk '{print $1}')" = "$metal_memory_trace_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$metal_memory_trace_patch"
+git -C "$build_source_dir" apply "$metal_memory_trace_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$descriptor_pool_failure_patch" | awk '{print $1}')" = "$descriptor_pool_failure_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$descriptor_pool_failure_patch"
+git -C "$build_source_dir" apply "$descriptor_pool_failure_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$constant_offset_patch" | awk '{print $1}')" = "$constant_offset_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$constant_offset_patch"
+git -C "$build_source_dir" apply "$constant_offset_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$metal_headroom_patch" | awk '{print $1}')" = "$metal_headroom_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$metal_headroom_patch"
+git -C "$build_source_dir" apply "$metal_headroom_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$texel_width_patch" | awk '{print $1}')" = "$texel_width_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$texel_width_patch"
+git -C "$build_source_dir" apply "$texel_width_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$sparse_map_patch" | awk '{print $1}')" = "$sparse_map_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$sparse_map_patch"
+git -C "$build_source_dir" apply "$sparse_map_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_memory_patch" | awk '{print $1}')" = "$msc_memory_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$msc_memory_patch"
+git -C "$build_source_dir" apply "$msc_memory_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_patch_size_patch" | awk '{print $1}')" = "$msc_patch_size_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$msc_patch_size_patch"
+git -C "$build_source_dir" apply "$msc_patch_size_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$index_align_patch" | awk '{print $1}')" = "$index_align_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$index_align_patch"
+git -C "$build_source_dir" apply "$index_align_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msl_fixes_patch" | awk '{print $1}')" = "$msl_fixes_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$msl_fixes_patch"
+git -C "$build_source_dir" apply "$msl_fixes_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$msc_one_search_patch" | awk '{print $1}')" = "$msc_one_search_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$msc_one_search_patch"
+git -C "$build_source_dir" apply "$msc_one_search_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$missing_state_patch" | awk '{print $1}')" = "$missing_state_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$missing_state_patch"
+git -C "$build_source_dir" apply "$missing_state_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$address_shift_patch" | awk '{print $1}')" = "$address_shift_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$address_shift_patch"
+git -C "$build_source_dir" apply "$address_shift_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$emulated_draw_inputs_patch" | awk '{print $1}')" = "$emulated_draw_inputs_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$emulated_draw_inputs_patch"
+git -C "$build_source_dir" apply "$emulated_draw_inputs_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$color_slots_patch" | awk '{print $1}')" = "$color_slots_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$color_slots_patch"
+git -C "$build_source_dir" apply "$color_slots_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$refuse_shapes_patch" | awk '{print $1}')" = "$refuse_shapes_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$refuse_shapes_patch"
+git -C "$build_source_dir" apply "$refuse_shapes_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$pipeline_failure_patch" | awk '{print $1}')" = "$pipeline_failure_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$pipeline_failure_patch"
+git -C "$build_source_dir" apply "$pipeline_failure_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$emulated_sizes_patch" | awk '{print $1}')" = "$emulated_sizes_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$emulated_sizes_patch"
+git -C "$build_source_dir" apply "$emulated_sizes_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$heap_overflow_patch" | awk '{print $1}')" = "$heap_overflow_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$heap_overflow_patch"
+git -C "$build_source_dir" apply "$heap_overflow_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$guest_values_patch" | awk '{print $1}')" = "$guest_values_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$guest_values_patch"
+git -C "$build_source_dir" apply "$guest_values_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$lost_waits_patch" | awk '{print $1}')" = "$lost_waits_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$lost_waits_patch"
+git -C "$build_source_dir" apply "$lost_waits_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$descriptor_slots_patch" | awk '{print $1}')" = "$descriptor_slots_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$descriptor_slots_patch"
+git -C "$build_source_dir" apply "$descriptor_slots_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$small_heap_patch" | awk '{print $1}')" = "$small_heap_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$small_heap_patch"
+git -C "$build_source_dir" apply "$small_heap_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$text_key_patch" | awk '{print $1}')" = "$text_key_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$text_key_patch"
+git -C "$build_source_dir" apply "$text_key_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$cache_save_patch" | awk '{print $1}')" = "$cache_save_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$cache_save_patch"
+git -C "$build_source_dir" apply "$cache_save_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$replay_priority_patch" | awk '{print $1}')" = "$replay_priority_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$replay_priority_patch"
+git -C "$build_source_dir" apply "$replay_priority_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$warm_wait_patch" | awk '{print $1}')" = "$warm_wait_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$warm_wait_patch"
+git -C "$build_source_dir" apply "$warm_wait_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$emulated_lean_patch" | awk '{print $1}')" = "$emulated_lean_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$emulated_lean_patch"
+git -C "$build_source_dir" apply "$emulated_lean_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$deferred_query_patch" | awk '{print $1}')" = "$deferred_query_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$deferred_query_patch"
+git -C "$build_source_dir" apply "$deferred_query_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$retire_objects_patch" | awk '{print $1}')" = "$retire_objects_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$retire_objects_patch"
+git -C "$build_source_dir" apply "$retire_objects_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$failed_variant_patch" | awk '{print $1}')" = "$failed_variant_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$failed_variant_patch"
+git -C "$build_source_dir" apply "$failed_variant_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$vertex_writes_patch" | awk '{print $1}')" = "$vertex_writes_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$vertex_writes_patch"
+git -C "$build_source_dir" apply "$vertex_writes_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$oversized_query_patch" | awk '{print $1}')" = "$oversized_query_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$oversized_query_patch"
+git -C "$build_source_dir" apply "$oversized_query_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$image_dispatch_patch" | awk '{print $1}')" = "$image_dispatch_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$image_dispatch_patch"
+git -C "$build_source_dir" apply "$image_dispatch_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$empty_commands_patch" | awk '{print $1}')" = "$empty_commands_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$empty_commands_patch"
+git -C "$build_source_dir" apply "$empty_commands_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$urgent_once_patch" | awk '{print $1}')" = "$urgent_once_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$urgent_once_patch"
+git -C "$build_source_dir" apply "$urgent_once_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$emulated_clip_patch" | awk '{print $1}')" = "$emulated_clip_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$emulated_clip_patch"
+git -C "$build_source_dir" apply "$emulated_clip_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$note_signals_patch" | awk '{print $1}')" = "$note_signals_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$note_signals_patch"
+git -C "$build_source_dir" apply "$note_signals_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$empty_fragment_patch" | awk '{print $1}')" = "$empty_fragment_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$empty_fragment_patch"
+git -C "$build_source_dir" apply "$empty_fragment_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$tess_signature_patch" | awk '{print $1}')" = "$tess_signature_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$tess_signature_patch"
+git -C "$build_source_dir" apply "$tess_signature_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$sample_mask_patch" | awk '{print $1}')" = "$sample_mask_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$sample_mask_patch"
+git -C "$build_source_dir" apply "$sample_mask_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$brief_wait_patch" | awk '{print $1}')" = "$brief_wait_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$brief_wait_patch"
+git -C "$build_source_dir" apply "$brief_wait_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$no_converter_patch" | awk '{print $1}')" = "$no_converter_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$no_converter_patch"
+git -C "$build_source_dir" apply "$no_converter_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$occlusion_sum_patch" | awk '{print $1}')" = "$occlusion_sum_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$occlusion_sum_patch"
+git -C "$build_source_dir" apply "$occlusion_sum_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$destroy_order_patch" | awk '{print $1}')" = "$destroy_order_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$destroy_order_patch"
+git -C "$build_source_dir" apply "$destroy_order_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$launch_settings_patch" | awk '{print $1}')" = "$launch_settings_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$launch_settings_patch"
+git -C "$build_source_dir" apply "$launch_settings_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$query_wait_patch" | awk '{print $1}')" = "$query_wait_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$query_wait_patch"
+git -C "$build_source_dir" apply "$query_wait_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$converter_hash_patch" | awk '{print $1}')" = "$converter_hash_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$converter_hash_patch"
+git -C "$build_source_dir" apply "$converter_hash_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$depth16_clear_patch" | awk '{print $1}')" = "$depth16_clear_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$depth16_clear_patch"
+git -C "$build_source_dir" apply "$depth16_clear_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$index_clamp_patch" | awk '{print $1}')" = "$index_clamp_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$index_clamp_patch"
+git -C "$build_source_dir" apply "$index_clamp_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$clamp_over_read_patch" | awk '{print $1}')" = "$clamp_over_read_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$clamp_over_read_patch"
+git -C "$build_source_dir" apply "$clamp_over_read_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$descriptor_write_patch" | awk '{print $1}')" = "$descriptor_write_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$descriptor_write_patch"
+git -C "$build_source_dir" apply "$descriptor_write_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$timestamp_resolve_patch" | awk '{print $1}')" = "$timestamp_resolve_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$timestamp_resolve_patch"
+git -C "$build_source_dir" apply "$timestamp_resolve_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$fit_target_patch" | awk '{print $1}')" = "$fit_target_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$fit_target_patch"
+git -C "$build_source_dir" apply "$fit_target_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$wave_reduction_patch" | awk '{print $1}')" = "$wave_reduction_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$wave_reduction_patch"
+git -C "$build_source_dir" apply "$wave_reduction_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$sample_gradient_patch" | awk '{print $1}')" = "$sample_gradient_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$sample_gradient_patch"
+git -C "$build_source_dir" apply "$sample_gradient_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$unsafe_wave_patch" | awk '{print $1}')" = "$unsafe_wave_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$unsafe_wave_patch"
+git -C "$build_source_dir" apply "$unsafe_wave_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$last_provoking_patch" | awk '{print $1}')" = "$last_provoking_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$last_provoking_patch"
+git -C "$build_source_dir" apply "$last_provoking_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$converted_geometry_patch" | awk '{print $1}')" = "$converted_geometry_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$converted_geometry_patch"
+git -C "$build_source_dir" apply "$converted_geometry_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$converted_indices_patch" | awk '{print $1}')" = "$converted_indices_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$converted_indices_patch"
+git -C "$build_source_dir" apply "$converted_indices_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$linked_render_pass_patch" | awk '{print $1}')" = "$linked_render_pass_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$linked_render_pass_patch"
+git -C "$build_source_dir" apply "$linked_render_pass_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$looped_outputs_patch" | awk '{print $1}')" = "$looped_outputs_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$looped_outputs_patch"
+git -C "$build_source_dir" apply "$looped_outputs_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$converted_count_patch" | awk '{print $1}')" = "$converted_count_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$converted_count_patch"
+git -C "$build_source_dir" apply "$converted_count_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$polygon_point_state_patch" | awk '{print $1}')" = "$polygon_point_state_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$polygon_point_state_patch"
+git -C "$build_source_dir" apply "$polygon_point_state_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$clear_view_patch" | awk '{print $1}')" = "$clear_view_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$clear_view_patch"
+git -C "$build_source_dir" apply "$clear_view_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$compare_border_patch" | awk '{print $1}')" = "$compare_border_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$compare_border_patch"
+git -C "$build_source_dir" apply "$compare_border_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$copy_3d_patch" | awk '{print $1}')" = "$copy_3d_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$copy_3d_patch"
+git -C "$build_source_dir" apply "$copy_3d_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$copy_samples_patch" | awk '{print $1}')" = "$copy_samples_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$copy_samples_patch"
+git -C "$build_source_dir" apply "$copy_samples_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$copy_plane_patch" | awk '{print $1}')" = "$copy_plane_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$copy_plane_patch"
+git -C "$build_source_dir" apply "$copy_plane_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$copy_block_patch" | awk '{print $1}')" = "$copy_block_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$copy_block_patch"
+git -C "$build_source_dir" apply "$copy_block_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$copy_view_patch" | awk '{print $1}')" = "$copy_view_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$copy_view_patch"
+git -C "$build_source_dir" apply "$copy_view_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$image_heap_patch" | awk '{print $1}')" = "$image_heap_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$image_heap_patch"
+git -C "$build_source_dir" apply "$image_heap_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$static_topology_patch" | awk '{print $1}')" = "$static_topology_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$static_topology_patch"
+git -C "$build_source_dir" apply "$static_topology_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$host_copy_size_patch" | awk '{print $1}')" = "$host_copy_size_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$host_copy_size_patch"
+git -C "$build_source_dir" apply "$host_copy_size_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$gl_geometry_patch" | awk '{print $1}')" = "$gl_geometry_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$gl_geometry_patch"
+git -C "$build_source_dir" apply "$gl_geometry_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$sparse_update_order_patch" | awk '{print $1}')" = "$sparse_update_order_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$sparse_update_order_patch"
+git -C "$build_source_dir" apply "$sparse_update_order_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$sparse_image_usage_patch" | awk '{print $1}')" = "$sparse_image_usage_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$sparse_image_usage_patch"
+git -C "$build_source_dir" apply "$sparse_image_usage_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$sparse_residency_texture_patch" | awk '{print $1}')" = "$sparse_residency_texture_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$sparse_residency_texture_patch"
+git -C "$build_source_dir" apply "$sparse_residency_texture_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$root_address_patch" | awk '{print $1}')" = "$root_address_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$root_address_patch"
+git -C "$build_source_dir" apply "$root_address_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$debug_option_patch" | awk '{print $1}')" = "$debug_option_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$debug_option_patch"
+git -C "$build_source_dir" apply "$debug_option_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$geometry_input_order_patch" | awk '{print $1}')" = "$geometry_input_order_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$geometry_input_order_patch"
+git -C "$build_source_dir" apply "$geometry_input_order_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$geometry_provoking_patch" | awk '{print $1}')" = "$geometry_provoking_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$geometry_provoking_patch"
+git -C "$build_source_dir" apply "$geometry_provoking_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$geometry_primitive_id_patch" | awk '{print $1}')" = "$geometry_primitive_id_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$geometry_primitive_id_patch"
+git -C "$build_source_dir" apply "$geometry_primitive_id_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$geometry_invocation_order_patch" | awk '{print $1}')" = "$geometry_invocation_order_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$geometry_invocation_order_patch"
+git -C "$build_source_dir" apply "$geometry_invocation_order_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$geometry_statistics_patch" | awk '{print $1}')" = "$geometry_statistics_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$geometry_statistics_patch"
+git -C "$build_source_dir" apply "$geometry_statistics_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$near_vertex_patch" | awk '{print $1}')" = "$near_vertex_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$near_vertex_patch"
+git -C "$build_source_dir" apply "$near_vertex_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$storage_read_check_patch" | awk '{print $1}')" = "$storage_read_check_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$storage_read_check_patch"
+git -C "$build_source_dir" apply "$storage_read_check_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$geometry_text_layer_patch" | awk '{print $1}')" = "$geometry_text_layer_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$geometry_text_layer_patch"
+git -C "$build_source_dir" apply "$geometry_text_layer_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$tess_invocation_order_patch" | awk '{print $1}')" = "$tess_invocation_order_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$tess_invocation_order_patch"
+git -C "$build_source_dir" apply "$tess_invocation_order_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$dxil_zero_shared_patch" | awk '{print $1}')" = "$dxil_zero_shared_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$dxil_zero_shared_patch"
+git -C "$build_source_dir" apply "$dxil_zero_shared_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$dxil_quantize_patch" | awk '{print $1}')" = "$dxil_quantize_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$dxil_quantize_patch"
+git -C "$build_source_dir" apply "$dxil_quantize_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$reordered_blend_patch" | awk '{print $1}')" = "$reordered_blend_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$reordered_blend_patch"
+git -C "$build_source_dir" apply "$reordered_blend_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$shared_compile_input_patch" | awk '{print $1}')" = "$shared_compile_input_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$shared_compile_input_patch"
+git -C "$build_source_dir" apply "$shared_compile_input_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$mesh_group_limit_patch" | awk '{print $1}')" = "$mesh_group_limit_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$mesh_group_limit_patch"
+git -C "$build_source_dir" apply "$mesh_group_limit_patch"
+test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$weak_multiply_add_patch" | awk '{print $1}')" = "$weak_multiply_add_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$weak_multiply_add_patch"
+git -C "$build_source_dir" apply "$weak_multiply_add_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/clc/kk_clc.c src/kosmickrisp/vulkan/kk_cmd_copy.c src/kosmickrisp/kosmicomp.c src/vulkan/runtime/vk_graphics_state.c src/vulkan/runtime/vk_graphics_state.h src/poly/cl/restart.h src/vulkan/runtime/vk_pipeline_layout.c src/kosmickrisp/vulkan/kk_retire.c src/kosmickrisp/vulkan/kk_retire.h src/kosmickrisp/bridge/mtl_render_state.m src/compiler/nir/nir_opt_varyings.c src/poly/nir/poly_nir.h src/util/u_debug.h | LC_ALL=C sort -u)
+git -C "$build_source_dir" diff --check
+actual_changed_files=$(
+    {
+        git -C "$build_source_dir" diff --name-only
+        git -C "$build_source_dir" ls-files --others --exclude-standard
+    } | LC_ALL=C sort
+)
+test "$actual_changed_files" = "$expected_changed_files" || {
+    printf '%s\n' 'KosmicKrisp patch changed an unexpected Mesa file' >&2
+    exit 1
+}
+else
+    test -z "$(git -C "$build_source_dir" status --porcelain)" || exit 1
+fi
+
+test "${PORTWYN_PREPARE_ONLY:-0}" = 0 || { echo 'inputs ready'; exit 0; }
+missing=''
+for command in cmake pkg-config python3; do
+    command -v "$command" >/dev/null 2>&1 || missing="$missing $command"
+done
+command -v meson >/dev/null 2>&1 || missing="$missing meson>=1.9.1"
+command -v ninja >/dev/null 2>&1 || missing="$missing ninja"
+command -v llvm-config >/dev/null 2>&1 || missing="$missing llvm-config>=20.1.8"
+command -v spirv-as >/dev/null 2>&1 || missing="$missing spirv-tools"
+pkg-config --exists LLVMSPIRVLib 2>/dev/null || missing="$missing spirv-llvm-translator"
+for module in mako packaging yaml; do
+    python3 -c "import $module" >/dev/null 2>&1 || missing="$missing python:$module"
+done
+if test -n "$missing"; then
+    printf '%s\n' 'KosmicKrisp build is intentionally fail-closed: missing pinned build prerequisites:' >&2
+    printf '  %s\n' "$missing" >&2
+    printf '%s\n' 'Mesa requires LLVM and spirv-llvm-translator for this driver; Portwyn does not install Homebrew packages or use system Vulkan state.' >&2
+    exit 1
+fi
+
+mkdir -p "$output_dir"
+portwyn_native_flags "$build_source_dir" "$build_dir"
+set -- --output "$output_dir/codegen-identity.json"
+if test "$packed_draw_candidate" = 1; then set -- "$@" --packed-draw-candidate; fi
+if test "$vertex_stride_candidate" = 1; then set -- "$@" --vertex-stride-candidate; fi
+codegen_identity=$(python3 "$project_dir/tools/build/kk_codegen_identity.py" "$@")
+if test "$upstream_pin_control" = 1; then
+    codegen_identity=upstream-pin-control
+    printf '{"profile":"upstream-pin-control","mesa_revision":"%s","local_patches":[]}\n' "$mesa_revision" > "$output_dir/codegen-identity.json"
+fi
+CFLAGS="$CFLAGS -DPORTWYN_KK_CODEGEN_ID=$codegen_identity"
+OBJCFLAGS="$OBJCFLAGS -DPORTWYN_KK_CODEGEN_ID=$codegen_identity"
+# AIR and PSO namespaces share one declared compatibility boundary.
+msc_compiler_sha256=$codegen_identity
+set --
+if test -n "$msc_sdk"; then
+    set -- -Dspirv-to-dxil=true "-Dobjc_args=$OBJCFLAGS -I$msc_sdk/include" \
+        "-Dc_args=$CFLAGS -DPORTWYN_KK_MSC_PATCH_SHA256=$msc_compiler_sha256"
+fi
+meson setup "$build_dir" "$build_source_dir" \
+    -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" -Dobjc_args="$OBJCFLAGS" \
+    --buildtype="$build_type" -Dplatforms=macos -Dvulkan-drivers=kosmickrisp \
+    -Dgallium-drivers= -Dopengl=false -Dzstd=disabled --prefer-static \
+    --prefix "$stage_dir" "$@"
+meson compile -C "$build_dir" -j "$jobs"
+entrypoint_tool="$project_dir/tools/build/kk_entrypoints.py"
+entrypoint_tool_sha256=2a1b50dad9237bae9757bdaaeac7b8084c6af0e35215b40e0db8b352b546b854
+if test "$upstream_pin_control" = 0; then
+    test "$(shasum -a 256 "$entrypoint_tool" | awk '{print $1}')" = "$entrypoint_tool_sha256"
+    python3 "$entrypoint_tool" "$build_dir" "$jobs"
+fi
+meson install -C "$build_dir"
+
+manifest=$(find "$stage_dir" -type f -name '*kosmickrisp*.json' -print | head -n 1)
+test -n "$manifest" || { printf '%s\n' 'KosmicKrisp build did not install an ICD manifest' >&2; exit 1; }
+driver=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$manifest")
+case "$driver" in *MoltenVK*|*moltenvk*) printf '%s\n' 'refusing a KosmicKrisp build whose ICD points at MoltenVK' >&2; exit 1;; esac
+manifest_dir=$(dirname "$manifest")
+case "$driver" in /*) driver_path=$driver;; *) driver_path="$manifest_dir/$driver";; esac
+test -f "$driver_path" || { printf '%s\n' "KosmicKrisp ICD library is missing: $driver_path" >&2; exit 1; }
+test "$(lipo -archs "$driver_path")" = arm64 || { printf '%s\n' 'KosmicKrisp ICD is not ARM64-only' >&2; exit 1; }
+
+spirv_tools_dependency=$(otool -L "$driver_path" | awk '$1 ~ /\/libSPIRV-Tools\.dylib$/ { print $1; exit }')
+test -n "$spirv_tools_dependency" || { printf '%s\n' 'KosmicKrisp ICD does not declare the expected SPIR-V Tools dependency' >&2; exit 1; }
+test -f "$spirv_tools_dependency" || { printf '%s\n' "SPIR-V Tools dependency is missing: $spirv_tools_dependency" >&2; exit 1; }
+test "$(lipo -archs "$spirv_tools_dependency")" = arm64 || { printf '%s\n' 'SPIR-V Tools dependency is not ARM64-only' >&2; exit 1; }
+
+final_lib_dir="$output_dir/lib"
+final_manifest="$output_dir/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+final_driver="$final_lib_dir/$(basename "$driver_path")"
+final_spirv_tools="$final_lib_dir/libSPIRV-Tools.dylib"
+rm -rf "$final_lib_dir" "$output_dir/icd.d"
+rm -f "$output_dir/$(basename "$driver_path")"
+mkdir -p "$final_lib_dir" "$output_dir/icd.d"
+install -m 0755 "$driver_path" "$final_driver"
+install -m 0755 "$spirv_tools_dependency" "$final_spirv_tools"
+
+install_name_tool -id '@rpath/libSPIRV-Tools.dylib' "$final_spirv_tools"
+install_name_tool -id '@rpath/libvulkan_kosmickrisp.dylib' "$final_driver"
+install_name_tool -change "$spirv_tools_dependency" '@loader_path/libSPIRV-Tools.dylib' "$final_driver"
+codesign --force --sign - "$final_spirv_tools" >/dev/null
+codesign --force --sign - "$final_driver" >/dev/null
+
+python3 - "$manifest" "$final_manifest" "../lib/$(basename "$driver_path")" <<'PY'
+import json
+import sys
+source, destination, relative_driver = sys.argv[1:]
+data = json.load(open(source, encoding="utf-8"))
+data["ICD"]["library_path"] = relative_driver
+with open(destination, "w", encoding="utf-8") as stream:
+    json.dump(data, stream, indent=4, sort_keys=True)
+    stream.write("\n")
+PY
+
+case "$(cat "$final_manifest")" in *MoltenVK*|*moltenvk*|*kosmickrisp-stage*) printf '%s\n' 'refusing a non-relocatable or fallback KosmicKrisp manifest' >&2; exit 1;; esac
+if otool -L "$final_driver" | grep -E '/opt/homebrew|kosmickrisp-stage' >/dev/null; then
+    printf '%s\n' 'KosmicKrisp ICD retains a build-machine dependency' >&2
+    otool -L "$final_driver" >&2
+    exit 1
+fi
+codesign --verify --strict "$final_spirv_tools"
+codesign --verify --strict "$final_driver"
+for binary in "$final_driver" "$final_spirv_tools"; do
+    minos=$(otool -l "$binary" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}')
+    test "$minos" = "$minimum_macos" || { printf '%s\n' "$binary targets macOS $minos, not $minimum_macos" >&2; exit 1; }
+done
+
+if test -n "$msc_sdk"; then
+    mkdir -p "$output_dir/bin"
+    cc $CFLAGS -arch arm64 -O2 -Wall -Wextra -Werror "$msc_worker_source" -o "$output_dir/bin/portwyn-msc-compile-worker"
+    test "$(lipo -archs "$output_dir/bin/portwyn-msc-compile-worker")" = arm64
+    otool -l "$output_dir/bin/portwyn-msc-compile-worker" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}' | grep -qx "$minimum_macos"
+    codesign --force --sign - "$output_dir/bin/portwyn-msc-compile-worker"
+    codesign --verify --strict "$output_dir/bin/portwyn-msc-compile-worker"
+    # The converter is copied after relocation and our own signing passes.
+    python3 "$msc_bundler" stage-driver --sdk "$msc_sdk" --root "$output_dir"
+fi
+if test "$upstream_pin_control" = 1; then
+    {
+        printf 'mesa_revision=%s\nprofile=upstream-pin-control\nlocal_patches=none\narchitecture=arm64\n' "$mesa_revision"
+        printf 'builder_sha256=%s\n' "$(shasum -a 256 "$0" | awk '{print $1}')"
+    } > "$output_dir/build.lock"
+    (cd "$output_dir" && shasum -a 256 icd.d/*.json lib/*.dylib codegen-identity.json > artifacts.sha256)
+    exit 0
+fi
+# Retain the generated program/toolchain identities before the temporary build exits.
+cp "$build_dir/src/kosmickrisp/libkk/libkk_metallib.json" "$output_dir/libkk-metallib.json"
+
+{
+    printf 'mesa_revision=%s\n' "$mesa_revision"
+    printf 'meson_buildtype=%s\n' "$build_type"
+    printf 'entrypoint_tool_sha256=%s\n' "$entrypoint_tool_sha256"
+    printf 'ycbcr_lookup_patch_sha256=%s\n' "$ycbcr_lookup_patch_sha256"
+    printf 'finish_barrier_patch_sha256=%s\n' "$finish_barrier_patch_sha256"
+    printf 'frame_timeline_patch_sha256=%s\n' "$(python3 "$project_dir/tools/lib/patch_identity.py" "$timeline_patch" | awk '{print $1}')"
+    printf 'frame_timeline_header_sha256=%s\n' "$(shasum -a 256 "$timeline_header" | awk '{print $1}')"
+    printf 'kosmickrisp_patch_set=%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$patch1_name" "$patch20_name" "$patch21_name" "$patch3_name" "$patch4_name" "$patch5_name" "$patch6_name" "$patch7_name" "$patch8_name" "$patch10_name" "$patch11_name" "$patch12_name" "$patch13_name" "$patch15_name" "$patch30_name" "$patch31_name" "$patch32_name" "$patch34_name" "$patch35_name" "$patch36_name"
+    printf 'steamac_patch_set=0050,0051,0052,0053,0054,0055,0056,0057,0058,0059,0060,0061,0062,0063,0064,0065,0066\n'
+    printf 'kosmickrisp_mtlbuffer_patch_sha256=%s\n' "$patch1_sha256"
+    printf 'kosmickrisp_legacy_metal_export_patch_sha256=%s\n' "$patch20_sha256"
+    printf 'kosmickrisp_host_pointer_device_local_patch_sha256=%s\n' "$patch21_sha256"
+    printf 'kosmickrisp_triangle_line_patch_sha256=%s\n' "$patch3_sha256"
+    printf 'kosmickrisp_polygon_point_patch_sha256=%s\n' "$patch4_sha256"
+    printf 'kosmickrisp_polygon_point_bounded_patch_sha256=%s\n' "$patch5_sha256"
+    printf 'kosmickrisp_polygon_point_general_patch_sha256=%s\n' "$patch6_sha256"
+    printf 'kosmickrisp_fill_mode_nonsolid_advertisement_patch_sha256=%s\n' "$patch7_sha256"
+    printf 'kosmickrisp_msaa_sampled_view_residency_patch_sha256=%s\n' "$patch8_sha256"
+    printf 'kosmickrisp_geometry_shader_upstream_mr_44786_patch_sha256=%s\n' "$patch10_sha256"
+    printf 'kosmickrisp_transform_feedback_patch_sha256=%s\n' "$patch11_sha256"
+    printf 'kosmickrisp_pipeline_statistics_query_patch_sha256=%s\n' "$patch12_sha256"
+    printf 'kosmickrisp_dynamic_rendering_unused_attachments_patch_sha256=%s\n' "$patch13_sha256"
+    printf 'kosmickrisp_single_texel_alignment_patch_sha256=%s\n' "$patch15_sha256"
+    printf 'kosmickrisp_host_transfer_device_local_images_patch_sha256=%s\n' "$patch30_sha256"
+    printf 'kosmickrisp_pad_dual_source_blend_color_patch_sha256=%s\n' "$patch31_sha256"
+    printf 'kosmickrisp_batch_pipeline_statistics_patch_sha256=%s\n' "$patch32_sha256"
+    printf 'kosmickrisp_large_bo_reuse_patch_sha256=%s\n' "$patch34_sha256"
+    printf 'kosmickrisp_semaphore_dependency_patch_sha256=%s\n' "$patch35_sha256"
+    printf 'kosmickrisp_empty_submit_residency_patch_sha256=%s\n' "$patch36_sha256"
+    printf 'kosmickrisp_compilation_patch=0039-compilation-concurrency-and-vertex-subgroups.patch\n'
+    printf 'kosmickrisp_compilation_patch_sha256=%s\n' "$patch39_sha256"
+    printf 'kosmickrisp_vertex_subgroup_patch=0040-vertex-subgroup-compatibility.patch\n'
+    printf 'kosmickrisp_vertex_subgroup_patch_sha256=%s\n' "$patch40_sha256"
+    printf 'kosmickrisp_native_integer_subgroups_patch_sha256=%s\n' "$native_integer_subgroups_patch_sha256"
+    printf 'kosmickrisp_gpl_patch=0041-gpl-retained-state-opt-in.patch\n'
+    printf 'kosmickrisp_gpl_patch_sha256=%s\n' "$patch41_sha256"
+    printf 'kosmickrisp_gpl_policy=opt-in-PORTWYN_KK_GPL-1-binary-bodies-counted-fallback-no-fast-link\n'
+    printf 'kosmickrisp_gpl_feedback_patch=0042-gpl-cache-feedback-and-interpolation.patch\n'
+    printf 'kosmickrisp_gpl_feedback_patch_sha256=%s\n' "$patch42_sha256"
+    printf 'kosmickrisp_metal_cache_patch_sha256=%s\n' "$patch43_sha256"
+    printf 'kosmickrisp_metal_cache_header_sha256=%s\n' "$metal_cache_header_sha256"
+    printf 'kosmickrisp_metal_capture_header_sha256=%s\n' "$metal_capture_header_sha256"
+    printf 'kosmickrisp_metal_source_header_sha256=%s\n' "$metal_source_header_sha256"
+    printf 'kosmickrisp_metal_flexible_header_sha256=%s\n' "$metal_flexible_header_sha256"
+    printf 'kosmickrisp_fragment_helper_varying_patch_sha256=%s\n' "$patch44_sha256"
+    printf 'kosmickrisp_gpl_body_abi_patch_sha256=%s\n' "$patch45_sha256"
+    printf 'kosmickrisp_gpl_driver_integration_patch_sha256=%s\n' "$patch46_sha256"
+    printf 'kosmickrisp_gpl_discard_wrapper_patch_sha256=%s\n' "$patch47_sha256"
+    printf 'kosmickrisp_gpl_outputless_effects_patch_sha256=%s\n' "$patch48_sha256"
+    printf 'kosmickrisp_gpl_sample_position_archive_keys_patch_sha256=%s\n' "$patch49_sha256"
+    printf 'kosmickrisp_gpl_binary_bodies_policy=opt-in-counted-fallback-no-fast-link\n'
+    printf 'kosmickrisp_linear_attachments=%s\n' "$linear_attachments"
+    if test "$linear_attachments" = 1; then
+        printf 'kosmickrisp_extra_patch_set=0037-upstream-linear-attachments.patch,0038-linear-input-typed-read.patch\n'
+        printf 'kosmickrisp_linear_attachments_patch_sha256=%s\n' "$patch37_sha256"
+        printf 'kosmickrisp_linear_attachments_upstream_commit=7047961ada881301fc35a3a2c605b79a73dce23b\n'
+        printf 'kosmickrisp_linear_input_read_patch_sha256=%s\n' "$patch38_sha256"
+    fi
+    printf 'mip_tail_patch_sha256=%s\n' "$patch71_sha256"
+    printf 'steamac_patch_50_sha256=%s\n' "$patch50_sha256"
+    printf 'steamac_patch_51_sha256=%s\n' "$patch51_sha256"
+    printf 'steamac_patch_52_sha256=%s\n' "$patch52_sha256"
+    printf 'steamac_patch_53_sha256=%s\n' "$patch53_sha256"
+    printf 'steamac_patch_54_sha256=%s\n' "$patch54_sha256"
+    printf 'steamac_patch_55_sha256=%s\n' "$patch55_sha256"
+    printf 'steamac_patch_56_sha256=%s\n' "$patch56_sha256"
+    printf 'steamac_patch_57_sha256=%s\n' "$patch57_sha256"
+    printf 'steamac_patch_58_sha256=%s\n' "$patch58_sha256"
+    printf 'steamac_patch_59_sha256=%s\n' "$patch59_sha256"
+    printf 'steamac_patch_60_sha256=%s\n' "$patch60_sha256"
+    printf 'steamac_patch_61_sha256=%s\n' "$patch61_sha256"
+    printf 'steamac_patch_62_sha256=%s\n' "$patch62_sha256"
+    printf 'steamac_patch_63_sha256=%s\n' "$patch63_sha256"
+    printf 'steamac_patch_64_sha256=%s\n' "$patch64_sha256"
+    printf 'steamac_patch_65_sha256=%s\n' "$patch65_sha256"
+    printf 'steamac_patch_66_sha256=%s\n' "$patch66_sha256"
+    printf 'sparse_strict_guard_sha256=%s\n' "$patch69_sha256"
+    printf 'metal_heap_budget_patch_sha256=%s\n' "$metal_heap_budget_patch_sha256"
+    printf 'metal_texture_failure_patch_sha256=%s\n' "$metal_texture_failure_patch_sha256"
+    printf 'metal_memory_trace_patch_sha256=%s\n' "$metal_memory_trace_patch_sha256"
+    printf 'descriptor_pool_failure_patch_sha256=%s\n' "$descriptor_pool_failure_patch_sha256"
+    printf 'constant_offset_patch_sha256=%s\n' "$constant_offset_patch_sha256"
+    printf 'metal_headroom_patch_sha256=%s\n' "$metal_headroom_patch_sha256"
+    printf 'texel_width_patch_sha256=%s\n' "$texel_width_patch_sha256"
+    printf 'sparse_map_patch_sha256=%s\n' "$sparse_map_patch_sha256"
+    printf 'msc_memory_patch_sha256=%s\n' "$msc_memory_patch_sha256"
+    printf 'msc_patch_size_patch_sha256=%s\n' "$msc_patch_size_patch_sha256"
+    printf 'index_align_patch_sha256=%s\n' "$index_align_patch_sha256"
+    printf 'msl_fixes_patch_sha256=%s\n' "$msl_fixes_patch_sha256"
+    printf 'msc_one_search_patch_sha256=%s\n' "$msc_one_search_patch_sha256"
+    printf 'missing_state_patch_sha256=%s\n' "$missing_state_patch_sha256"
+    printf 'address_shift_patch_sha256=%s\n' "$address_shift_patch_sha256"
+    printf 'emulated_draw_inputs_patch_sha256=%s\n' "$emulated_draw_inputs_patch_sha256"
+    printf 'color_slots_patch_sha256=%s\n' "$color_slots_patch_sha256"
+    printf 'refuse_shapes_patch_sha256=%s\n' "$refuse_shapes_patch_sha256"
+    printf 'pipeline_failure_patch_sha256=%s\n' "$pipeline_failure_patch_sha256"
+    printf 'emulated_sizes_patch_sha256=%s\n' "$emulated_sizes_patch_sha256"
+    printf 'heap_overflow_patch_sha256=%s\n' "$heap_overflow_patch_sha256"
+    printf 'guest_values_patch_sha256=%s\n' "$guest_values_patch_sha256"
+    printf 'lost_waits_patch_sha256=%s\n' "$lost_waits_patch_sha256"
+    printf 'descriptor_slots_patch_sha256=%s\n' "$descriptor_slots_patch_sha256"
+    printf 'small_heap_patch_sha256=%s\n' "$small_heap_patch_sha256"
+    printf 'text_key_patch_sha256=%s\n' "$text_key_patch_sha256"
+    printf 'cache_save_patch_sha256=%s\n' "$cache_save_patch_sha256"
+    printf 'replay_priority_patch_sha256=%s\n' "$replay_priority_patch_sha256"
+    printf 'warm_wait_patch_sha256=%s\n' "$warm_wait_patch_sha256"
+    printf 'emulated_lean_patch_sha256=%s\n' "$emulated_lean_patch_sha256"
+    printf 'deferred_query_patch_sha256=%s\n' "$deferred_query_patch_sha256"
+    printf 'retire_objects_patch_sha256=%s\n' "$retire_objects_patch_sha256"
+    printf 'failed_variant_patch_sha256=%s\n' "$failed_variant_patch_sha256"
+    printf 'vertex_writes_patch_sha256=%s\n' "$vertex_writes_patch_sha256"
+    printf 'oversized_query_patch_sha256=%s\n' "$oversized_query_patch_sha256"
+    printf 'image_dispatch_patch_sha256=%s\n' "$image_dispatch_patch_sha256"
+    printf 'empty_commands_patch_sha256=%s\n' "$empty_commands_patch_sha256"
+    printf 'urgent_once_patch_sha256=%s\n' "$urgent_once_patch_sha256"
+    printf 'emulated_clip_patch_sha256=%s\n' "$emulated_clip_patch_sha256"
+    printf 'note_signals_patch_sha256=%s\n' "$note_signals_patch_sha256"
+    printf 'empty_fragment_patch_sha256=%s\n' "$empty_fragment_patch_sha256"
+    printf 'tess_signature_patch_sha256=%s\n' "$tess_signature_patch_sha256"
+    printf 'sample_mask_patch_sha256=%s\n' "$sample_mask_patch_sha256"
+    printf 'brief_wait_patch_sha256=%s\n' "$brief_wait_patch_sha256"
+    printf 'no_converter_patch_sha256=%s\n' "$no_converter_patch_sha256"
+    printf 'occlusion_sum_patch_sha256=%s\n' "$occlusion_sum_patch_sha256"
+    printf 'destroy_order_patch_sha256=%s\n' "$destroy_order_patch_sha256"
+    printf 'launch_settings_patch_sha256=%s\n' "$launch_settings_patch_sha256"
+    printf 'query_wait_patch_sha256=%s\n' "$query_wait_patch_sha256"
+    printf 'converter_hash_patch_sha256=%s\n' "$converter_hash_patch_sha256"
+    printf 'depth16_clear_patch_sha256=%s\n' "$depth16_clear_patch_sha256"
+    printf 'index_clamp_patch_sha256=%s\n' "$index_clamp_patch_sha256"
+    printf 'clamp_over_read_patch_sha256=%s\n' "$clamp_over_read_patch_sha256"
+    printf 'descriptor_write_patch_sha256=%s\n' "$descriptor_write_patch_sha256"
+    printf 'timestamp_resolve_patch_sha256=%s\n' "$timestamp_resolve_patch_sha256"
+    printf 'fit_target_patch_sha256=%s\n' "$fit_target_patch_sha256"
+    printf 'wave_reduction_patch_sha256=%s\n' "$wave_reduction_patch_sha256"
+    printf 'sample_gradient_patch_sha256=%s\n' "$sample_gradient_patch_sha256"
+    printf 'unsafe_wave_patch_sha256=%s\n' "$unsafe_wave_patch_sha256"
+    printf 'last_provoking_patch_sha256=%s\n' "$last_provoking_patch_sha256"
+    printf 'converted_geometry_patch_sha256=%s\n' "$converted_geometry_patch_sha256"
+    printf 'converted_indices_patch_sha256=%s\n' "$converted_indices_patch_sha256"
+    printf 'linked_render_pass_patch_sha256=%s\n' "$linked_render_pass_patch_sha256"
+    printf 'looped_outputs_patch_sha256=%s\n' "$looped_outputs_patch_sha256"
+    printf 'converted_count_patch_sha256=%s\n' "$converted_count_patch_sha256"
+    printf 'polygon_point_state_patch_sha256=%s\n' "$polygon_point_state_patch_sha256"
+    printf 'clear_view_patch_sha256=%s\n' "$clear_view_patch_sha256"
+    printf 'compare_border_patch_sha256=%s\n' "$compare_border_patch_sha256"
+    printf 'copy_3d_patch_sha256=%s\n' "$copy_3d_patch_sha256"
+    printf 'copy_samples_patch_sha256=%s\n' "$copy_samples_patch_sha256"
+    printf 'copy_plane_patch_sha256=%s\n' "$copy_plane_patch_sha256"
+    printf 'copy_block_patch_sha256=%s\n' "$copy_block_patch_sha256"
+    printf 'copy_view_patch_sha256=%s\n' "$copy_view_patch_sha256"
+    printf 'image_heap_patch_sha256=%s\n' "$image_heap_patch_sha256"
+    printf 'static_topology_patch_sha256=%s\n' "$static_topology_patch_sha256"
+    printf 'host_copy_size_patch_sha256=%s\n' "$host_copy_size_patch_sha256"
+    printf 'gl_geometry_patch_sha256=%s\n' "$gl_geometry_patch_sha256"
+    printf 'sparse_update_order_patch_sha256=%s\n' "$sparse_update_order_patch_sha256"
+    printf 'sparse_image_usage_patch_sha256=%s\n' "$sparse_image_usage_patch_sha256"
+    printf 'sparse_residency_texture_patch_sha256=%s\n' "$sparse_residency_texture_patch_sha256"
+    printf 'root_address_patch_sha256=%s\n' "$root_address_patch_sha256"
+    printf 'debug_option_patch_sha256=%s\n' "$debug_option_patch_sha256"
+    printf 'geometry_input_order_patch_sha256=%s\n' "$geometry_input_order_patch_sha256"
+    printf 'geometry_provoking_patch_sha256=%s\n' "$geometry_provoking_patch_sha256"
+    printf 'geometry_primitive_id_patch_sha256=%s\n' "$geometry_primitive_id_patch_sha256"
+    printf 'geometry_invocation_order_patch_sha256=%s\n' "$geometry_invocation_order_patch_sha256"
+    printf 'geometry_statistics_patch_sha256=%s\n' "$geometry_statistics_patch_sha256"
+    printf 'near_vertex_patch_sha256=%s\n' "$near_vertex_patch_sha256"
+    printf 'storage_read_check_patch_sha256=%s\n' "$storage_read_check_patch_sha256"
+    printf 'geometry_text_layer_patch_sha256=%s\n' "$geometry_text_layer_patch_sha256"
+    printf 'tess_invocation_order_patch_sha256=%s\n' "$tess_invocation_order_patch_sha256"
+    printf 'dxil_zero_shared_patch_sha256=%s\n' "$dxil_zero_shared_patch_sha256"
+    printf 'dxil_quantize_patch_sha256=%s\n' "$dxil_quantize_patch_sha256"
+    printf 'reordered_blend_patch_sha256=%s\n' "$reordered_blend_patch_sha256"
+    printf 'shared_compile_input_patch_sha256=%s\n' "$shared_compile_input_patch_sha256"
+    printf 'mesh_group_limit_patch_sha256=%s\n' "$mesh_group_limit_patch_sha256"
+    printf 'weak_multiply_add_patch_sha256=%s\n' "$weak_multiply_add_patch_sha256"
+    printf 'metal_wsi_submit_handoff_patch_sha256=%s\n' "$patch70_sha256"
+    printf 'render_restart_patch_sha256=%s\n' "$render_restart_patch_sha256"
+    printf 'metal_cache_request_logging_patch_sha256=%s\n' "$patch72_sha256"
+    printf 'gpl_driver_request_logging_patch_sha256=%s\n' "$patch73_sha256"
+    printf 'timeline_allocation_failure_patch_sha256=%s\n' "$patch74_sha256"
+    printf 'source_library_reuse_patch_sha256=%s\n' "$patch77_sha256"
+    printf 'texture_usage_45226_patch_sha256=%s\n' "$texture_usage_patch_sha256"
+    printf 'internal_metallib_patch_sha256=%s\n' "$internal_metallib_patch_sha256"
+    printf 'internal_metallib_manifest_sha256=%s\n' "$(shasum -a 256 "$output_dir/libkk-metallib.json" | awk '{print $1}')"
+    printf 'internal_metallib_policy=build-time-metal4.0-macos26.0-no-runtime-source-fallback\n'
+    printf 'sparse_strict_policy=experimental-only-MESA_KK_EXPERIMENTAL-sparse_non_resident_strict\n'
+    printf 'sparse_depth_guard_sha256=%s\n' "$patch67_sha256"
+    printf 'steamac_origin=fxgl/steamac@6ef3992d869e41291bb2841bef2e71ae318d2a02\n'
+    if test -n "$msc_sdk"; then
+        printf 'msc_prototype_patch_sha256=%s\n' "$msc_patch_sha256"
+        printf 'msc_graphics_patch_sha256=%s\n' "$msc_graphics_patch_sha256"
+        printf 'msc_descriptor_patch_sha256=%s\n' "$msc_descriptor_patch_sha256"
+        printf 'msc_cache_patch_sha256=%s\n' "$msc_cache_patch_sha256"
+        printf 'msc_graphics_io_patch_sha256=%s\n' "$msc_graphics_io_patch_sha256"
+        printf 'msc_vertex_pulling_patch_sha256=%s\n' "$msc_vertex_patch_sha256"
+        printf 'msc_sparse_resources_patch_sha256=%s\n' "$msc_sparse_patch_sha256"
+        printf 'msc_buffer_address_patch_sha256=%s\n' "$msc_address_patch_sha256"
+        printf 'msc_buffer_pointer_shapes_patch_sha256=%s\n' "$msc_pointer_patch_sha256"
+        printf 'msc_buffer_coherence_patch_sha256=%s\n' "$msc_coherence_patch_sha256"
+        printf 'msc_address_vector_lookup_patch_sha256=%s\n' "$msc_address_vector_patch_sha256"
+        printf 'msc_vertex_full_width_patch_sha256=%s\n' "$msc_vertex_width_patch_sha256"
+        printf 'msc_address_prefix_search_patch_sha256=%s\n' "$msc_address_search_patch_sha256"
+        printf 'msc_sparse_status_patch_sha256=%s\n' "$msc_sparse_status_patch_sha256"
+        printf 'msc_clip_admission_patch_sha256=%s\n' "$msc_clip_admission_patch_sha256"
+        printf 'msc_packed_ufloat_vertex_patch_sha256=%s\n' "$msc_packed_vertex_patch_sha256"
+        printf 'msc_vertex_clamp_width_patch_sha256=%s\n' "$msc_vertex_clamp_patch_sha256"
+        printf 'msc_failure_capture_patch_sha256=%s\n' "$msc_dump_patch_sha256"
+        printf 'msc_isolated_compilation_patch_sha256=%s\n' "$msc_worker_patch_sha256"
+        printf 'msc_worker_fault_containment_patch_sha256=%s\n' "$msc_worker_fault_patch_sha256"
+        printf 'msc_worker_rejection_validation_patch_sha256=%s\n' "$msc_worker_rejection_patch_sha256"
+        printf 'msc_worker_qos_profile_patch_sha256=%s\n' "$msc_worker_profile_patch_sha256"
+        printf 'msc_vertex_recording_patch_sha256=%s\n' "$msc_vertex_recording_patch_sha256"
+        printf 'msc_worker_reuse_patch_sha256=%s\n' "$msc_worker_reuse_patch_sha256"
+        printf 'msc_gpl_push_patch_sha256=%s\n' "$msc_gpl_push_patch_sha256"
+        printf 'msc_shadow_parity_patch_sha256=%s\n' "$msc_shadow_parity_patch_sha256"
+        printf 'msc_integer_blend_patch_sha256=%s\n' "$msc_integer_blend_patch_sha256"
+        printf 'msc_derivative_patch_sha256=%s\n' "$msc_derivative_patch_sha256"
+        printf 'msc_clip_distance_patch_sha256=%s\n' "$msc_clip_distance_patch_sha256"
+        printf 'msc_meta_msl_patch_sha256=%s\n' "$msc_meta_msl_patch_sha256"
+        printf 'msc_worker_pool_patch_sha256=%s\n' "$msc_worker_pool_patch_sha256"
+        printf 'msc_warm_workers_patch_sha256=%s\n' "$msc_warm_workers_patch_sha256"
+        printf 'msc_audit_patch_sha256=%s\n' "$msc_audit_patch_sha256"
+        printf 'msc_audit_source_sha256=%s\n' "$msc_audit_source_sha256"
+        printf 'msc_prune_patch_sha256=%s\n' "$msc_prune_patch_sha256"
+        printf 'msc_no_unroll_patch_sha256=%s\n' "$msc_no_unroll_patch_sha256"
+        printf 'msc_xfb_admission_patch_sha256=%s\n' "$msc_xfb_patch_sha256"
+        printf 'msc_key_diagnostics_patch_sha256=%s\n' "$msc_key_diagnostics_patch_sha256"
+        printf 'msc_lean_emulation_patch_sha256=%s\n' "$msc_lean_patch_sha256"
+        printf 'msc_descriptor_arena_patch_sha256=%s\n' "$msc_descriptor_arena_patch_sha256"
+        printf 'msc_pending_waits_patch_sha256=%s\n' "$msc_pending_waits_patch_sha256"
+        printf 'msc_slot_blocks_patch_sha256=%s\n' "$msc_slot_blocks_patch_sha256"
+        printf 'msc_lean_upgrade_patch_sha256=%s\n' "$msc_lean_upgrade_patch_sha256"
+        printf 'msc_same_queue_patch_sha256=%s\n' "$msc_same_queue_patch_sha256"
+        printf 'pipeline_cache_export_patch_sha256=%s\n' "$pipeline_cache_export_patch_sha256"
+        printf 'msc_vertex_image_store_patch_sha256=%s\n' "$msc_vertex_image_store_patch_sha256"
+        printf 'msc_lean_default_patch_sha256=%s\n' "$msc_lean_default_patch_sha256"
+        printf 'msc_lean_default=1\n'
+        printf 'compiler_events_patch_sha256=%s\n' "$compiler_events_patch_sha256"
+        printf 'graphics_key_patch_sha256=%s\n' "$graphics_key_patch_sha256"
+        printf 'pipeline_futures_patch_sha256=%s\n' "$pipeline_futures_patch_sha256"
+        printf 'pipeline_future_source_sha256=%s\n' "$pipeline_future_source_sha256"
+        printf 'msc_futures_source_sha256=%s\n' "$msc_futures_source_sha256"
+        printf 'draw_skip_patch_sha256=%s\n' "$draw_skip_patch_sha256"
+        printf 'draw_skip_source_sha256=%s\n' "$draw_skip_source_sha256"
+        printf 'compile_qos_patch_sha256=%s\n' "$compile_qos_patch_sha256"
+        printf 'compile_qos_source_sha256=%s\n' "$compile_qos_source_sha256"
+        printf 'observed_emulation_patch_sha256=%s\n' "$observed_emulation_patch_sha256"
+        printf 'prewarm_completion_patch_sha256=%s\n' "$prewarm_completion_patch_sha256"
+        printf 'title_gpl_patch_sha256=%s\n' "$title_gpl_patch_sha256"
+        printf 'wait_reasons_patch_sha256=%s\n' "$wait_reasons_patch_sha256"
+        printf 'occlusion_skip_patch_sha256=%s\n' "$occlusion_skip_patch_sha256"
+        printf 'host_hot_path_patch_sha256=%s\n' "$host_hot_path_patch_sha256"
+        printf 'msc_capacity_patch_sha256=%s\n' "$msc_capacity_patch_sha256"
+        printf 'msc_depth_clip_patch_sha256=%s\n' "$msc_depth_clip_patch_sha256"
+        printf 'msc_depth_clip_scope_patch_sha256=%s\n' "$msc_depth_clip_scope_patch_sha256"
+        printf 'msc_idle_workers_patch_sha256=%s\n' "$msc_idle_workers_patch_sha256"
+        printf 'msc_idle_workers_policy=45-seconds-idle-only-demand-restart\n'
+        printf 'msc_worker_start_policy=compile-demand\n'
+        printf 'msc_worker_source_sha256=%s\n' "$msc_worker_source_sha256"
+        printf 'msc_image_view_min_lod_patch_sha256=%s\n' "$msc_min_lod_patch_sha256"
+        printf 'msc_sampler_view_lod_order_patch_sha256=%s\n' "$msc_sampler_lod_patch_sha256"
+        printf 'msc_cube_gradient_order_patch_sha256=%s\n' "$msc_cube_gradient_patch_sha256"
+        printf 'msc_sparse_texel_residency_patch_sha256=%s\n' "$msc_sparse_texel_patch_sha256"
+        printf 'msc_null_texel_residency_policy_patch_sha256=%s\n' "$msc_null_texel_patch_sha256"
+        printf 'msc_live_custom_border_patch_sha256=%s\n' "$msc_custom_border_patch_sha256"
+        printf 'msc_compiler_patches_sha256=%s\n' "$msc_compiler_sha256"
+        printf 'msc_sdk_path=%s\n' "$msc_sdk"
+        printf 'msc_sdk_manifest_sha256=%s\n' "$msc_sdk_manifest_sha256"
+        printf 'msc_sdk_verifier_sha256=%s\n' "$msc_sdk_verifier_sha256"
+        printf 'msc_sdk_header_sha256=%s\n' "$(shasum -a 256 "$msc_sdk/include/metal_irconverter/metal_irconverter.h" | awk '{print $1}')"
+        printf 'msc_bundle_patch_sha256=%s\n' "$msc_bundle_patch_sha256"
+        printf 'msc_bundler_sha256=%s\n' "$msc_bundler_sha256"
+        printf 'msc_bundle_notice_sha256=%s\n' "$msc_bundle_notice_sha256"
+        printf 'msc_bundle_record_sha256=%s\n' "$(shasum -a 256 "$output_dir/msc-bundle.json" | awk '{print $1}')"
+        printf 'msc_dylib_policy=adjacent-unmodified-explicit-absolute-override\n'
+        printf 'msc_converter_architecture_policy=unmodified-universal-arm64-execution\n'
+        printf 'msc_status=experimental-graphics-host-qualification-in-progress\n'
+    fi
+    printf 'builder_sha256=%s\n' "$(shasum -a 256 "$0" | awk '{print $1}')"
+    printf 'vulkan_loader_revision=%s\n' 5f157b62e333c63260d05d81bf66faa216ab0fb8
+    printf 'vulkan_headers_revision=%s\n' e3b1eec08173d6b825cd3ac88c885a63b621504a
+    printf 'meson_version=%s\n' "$(meson --version)"
+    printf 'ninja_version=%s\n' "$(ninja --version)"
+    printf 'llvm_version=%s\n' "$(llvm-config --version)"
+    printf 'python_version=%s\n' "$(python3 --version)"
+    printf 'xcode_version=%s\n' "$(xcodebuild -version | tr '\n' ' ' | sed 's/ $//')"
+    printf 'macos_sdk_version=%s\n' "$(xcrun --sdk macosx --show-sdk-version)"
+    printf 'architecture=arm64\nminimum_macos=%s\n' "$minimum_macos"
+    printf 'spirv_tools_lock_sha256=%s\n' "$(shasum -a 256 "$spirv_tools_prefix/build.lock" | awk '{print $1}')"
+    printf 'recipe_sha256=%s\n' "$recipe"
+    printf 'driver_layout=app-local-relative-manifest\n'
+    printf 'spirv_tools_dependency=app-local\n'
+} > "$output_dir/build.lock"
+codegen_key_format=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["key_format"])' "$output_dir/codegen-identity.json")
+printf 'codegen_identity=%s\ncodegen_key_format=%s\n' "$codegen_identity" "$codegen_key_format" >> "$output_dir/build.lock"
+printf 'codegen_identity_patch_sha256=%s\n' "$(python3 "$project_dir/tools/lib/patch_identity.py" "$codegen_patch" | awk '{print $1}')" >> "$output_dir/build.lock"
+if test -n "$msc_sdk"; then
+    printf 'portable_air_patch_sha256=%s\n' "$(python3 "$project_dir/tools/lib/patch_identity.py" "$portable_air_patch" | awk '{print $1}')" >> "$output_dir/build.lock"
+    printf 'observed_memory_patch_sha256=%s\n' "$(python3 "$project_dir/tools/lib/patch_identity.py" "$observed_memory_patch" | awk '{print $1}')" >> "$output_dir/build.lock"
+fi
+test -z "$msc_sdk" || printf 'encoder_stats_patch_sha256=%s\n' "$encoder_stats_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'heap_samples_patch_sha256=%s\ngpu_trigger_test=%s\n' "$heap_samples_patch_sha256" "$gpu_trigger_test" >> "$output_dir/build.lock"
+if test "$gpu_trigger_test" = 1; then
+    printf 'gpu_trigger_patch_sha256=%s\ngpu_trigger_header_sha256=%s\n' "$gpu_trigger_patch_sha256" "$gpu_trigger_header_sha256" >> "$output_dir/build.lock"
+    printf 'counter_capture_patch_sha256=%s\narchive_capture_patch_sha256=%s\n' "$counter_capture_patch_sha256" "$archive_capture_patch_sha256" >> "$output_dir/build.lock"
+    printf 'tess_capture_patch_sha256=%s\n' "$tess_capture_patch_sha256" >> "$output_dir/build.lock"
+fi
+test -z "$msc_sdk" || printf 'tess_batch_patch_sha256=%s\n' "$tess_batch_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'tess_indirect_patch_sha256=%s\n' "$tess_indirect_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'count_vertex_patch_sha256=%s\n' "$count_vertex_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'msc_loop_patch_sha256=%s\n' "$msc_loop_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'msc_draw_upload_patch_sha256=%s\n' "$msc_draw_upload_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'unroll_vertex_patch_sha256=%s\n' "$unroll_vertex_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'unroll_restart_patch_sha256=%s\n' "$unroll_restart_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'msc_observed_patch_sha256=%s\n' "$msc_observed_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'address_share_patch_sha256=%s\n' "$address_share_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'coherent_patch_sha256=%s\n' "$coherent_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'metal_async_patch_sha256=%s\n' "$metal_async_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'future_msl_cache_patch_sha256=%s\n' "$future_msl_cache_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'lazy_descriptor_patch_sha256=%s\n' "$lazy_descriptor_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'loader_pool_patch_sha256=%s\n' "$loader_pool_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'relaxed_math_patch_sha256=%s\n' "$relaxed_math_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'lean_reduction_patch_sha256=%s\n' "$lean_reduction_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'static_vertex_patch_sha256=%s\n' "$static_vertex_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'buffer_checks_patch_sha256=%s\n' "$buffer_checks_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'upload_blocks_patch_sha256=%s\n' "$upload_blocks_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'residency_change_patch_sha256=%s\n' "$residency_change_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'draw_root_patch_sha256=%s\n' "$draw_root_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'pending_park_patch_sha256=%s\n' "$pending_park_patch_sha256" >> "$output_dir/build.lock"
+if test -n "$msc_sdk" && test "$packed_draw_candidate" = 0; then
+    printf 'msc_bind_cache_patch_sha256=%s\n' "$msc_bind_cache_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_partial_bind_patch_sha256=%s\n' "$msc_partial_bind_patch_sha256" >> "$output_dir/build.lock"
+    printf 'compute_overlap_patch_sha256=%s\n' "$compute_overlap_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_raster_reuse_patch_sha256=%s\n' "$msc_raster_reuse_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_grouped_vertex_patch_sha256=%s\n' "$msc_grouped_vertex_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_defer_vertex_root_patch_sha256=%s\n' "$msc_defer_vertex_root_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_push_only_reuse_patch_sha256=%s\n' "$msc_push_only_reuse_patch_sha256" >> "$output_dir/build.lock"
+    printf 'vertex_stage_release_patch_sha256=%s\n' "$vertex_stage_release_patch_sha256" >> "$output_dir/build.lock"
+    printf 'defer_query_writes_patch_sha256=%s\n' "$defer_query_writes_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_sample_output_patch_sha256=%s\n' "$msc_sample_output_patch_sha256" >> "$output_dir/build.lock"
+    printf 'reason_categories_patch_sha256=%s\n' "$reason_categories_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_integer_key_patch_sha256=%s\n' "$msc_integer_key_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_emulation_probe_patch_sha256=%s\n' "$msc_emulation_probe_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_tess_patch_sha256=%s\n' "$msc_tess_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_point_size_patch_sha256=%s\n' "$msc_point_size_patch_sha256" >> "$output_dir/build.lock"
+    printf 'sparse_queue_order_patch_sha256=%s\n' "$sparse_queue_order_patch_sha256" >> "$output_dir/build.lock"
+    printf 'sampler_state_patch_sha256=%s\n' "$sampler_state_patch_sha256" >> "$output_dir/build.lock"
+    printf 'precomp_nir_patch_sha256=%s\n' "$precomp_nir_patch_sha256" >> "$output_dir/build.lock"
+    printf 'resolve_reuse_patch_sha256=%s\n' "$resolve_reuse_patch_sha256" >> "$output_dir/build.lock"
+    printf 'heap_opt_in_patch_sha256=%s\n' "$heap_opt_in_patch_sha256" >> "$output_dir/build.lock"
+    printf 'mesh_setup_patch_sha256=%s\n' "$mesh_setup_patch_sha256" >> "$output_dir/build.lock"
+    printf 'indirect_order_patch_sha256=%s\n' "$indirect_order_patch_sha256" >> "$output_dir/build.lock"
+    printf 'draw_table_patch_sha256=%s\n' "$draw_table_patch_sha256" >> "$output_dir/build.lock"
+    printf 'draw_sets_patch_sha256=%s\n' "$draw_sets_patch_sha256" >> "$output_dir/build.lock"
+    printf 'meta_sets_patch_sha256=%s\n' "$meta_sets_patch_sha256" >> "$output_dir/build.lock"
+    printf 'vertex_ranges_patch_sha256=%s\n' "$vertex_ranges_patch_sha256" >> "$output_dir/build.lock"
+    printf 'share_recipe_patch_sha256=%s\n' "$share_recipe_patch_sha256" >> "$output_dir/build.lock"
+    printf 'dirty_stages_patch_sha256=%s\n' "$dirty_stages_patch_sha256" >> "$output_dir/build.lock"
+    printf 'reply_priority_patch_sha256=%s\n' "$reply_priority_patch_sha256" >> "$output_dir/build.lock"
+    printf 'demand_startup_patch_sha256=%s\n' "$demand_startup_patch_sha256" >> "$output_dir/build.lock"
+    printf 'upload_hits_patch_sha256=%s\n' "$upload_hits_patch_sha256" >> "$output_dir/build.lock"
+    printf 'clean_state_patch_sha256=%s\n' "$clean_state_patch_sha256" >> "$output_dir/build.lock"
+    printf 'recent_air_patch_sha256=%s\n' "$recent_air_patch_sha256" >> "$output_dir/build.lock"
+    printf 'tess_profile_patch_sha256=%s\n' "$tess_profile_patch_sha256" >> "$output_dir/build.lock"
+    printf 'retry_worker_patch_sha256=%s\n' "$retry_worker_patch_sha256" >> "$output_dir/build.lock"
+    printf 'shared_key_nir_patch_sha256=%s\n' "$shared_key_nir_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_direct_values_patch_sha256=%s\n' "$msc_direct_values_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_draw_table_patch_sha256=%s\n' "$msc_draw_table_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_compute_root_patch_sha256=%s\n' "$msc_compute_root_patch_sha256" >> "$output_dir/build.lock"
+    printf 'geometry_heap_failure_patch_sha256=%s\n' "$geometry_heap_failure_patch_sha256" >> "$output_dir/build.lock"
+    printf 'compiler_timing_patch_sha256=%s\n' "$compiler_timing_patch_sha256" >> "$output_dir/build.lock"
+    if test "$vertex_stride_candidate" = 1; then
+        printf 'vertex_stride_candidate_patch_sha256=%s\n' "$vertex_stride_patch_sha256" >> "$output_dir/build.lock"
+    fi
+fi
+if test "$packed_draw_candidate" = 1; then
+    printf 'packed_draw_candidate_patch_sha256=%s\n' "$packed_draw_patch_sha256" >> "$output_dir/build.lock"
+fi
+test -z "$msc_sdk" || test "$gpu_trigger_test" = 1 || printf 'tess_batch64_patch_sha256=%s\n' "$tess_batch64_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || test "$index_unroll_test" != 1 || printf 'index_unroll_test_patch_sha256=%s\n' "$index_unroll_test_patch_sha256" >> "$output_dir/build.lock"
+printf 'codegen_inputs_sha256=%s\n' "$(shasum -a 256 "$output_dir/codegen-identity.json" | awk '{print $1}')" >> "$output_dir/build.lock"
+(cd "$output_dir" && shasum -a 256 \
+    icd.d/kosmickrisp_mesa_icd.aarch64.json \
+    lib/libvulkan_kosmickrisp.dylib \
+    lib/libSPIRV-Tools.dylib \
+    libkk-metallib.json codegen-identity.json > artifacts.sha256)
+if test -n "$msc_sdk"; then
+    (cd "$output_dir" && shasum -a 256 \
+        bin/portwyn-msc-compile-worker \
+        lib/libmetalirconverter.dylib \
+        licenses/metal-shader-converter/LICENSE-EA1844.txt \
+        licenses/metal-shader-converter/SDK-LICENSE.txt \
+        licenses/metal-shader-converter/Acknowledgements.rtf \
+        licenses/metal-shader-converter/NOTICE \
+        msc-bundle.json >> artifacts.sha256)
+fi
+printf '%s\n' 'KosmicKrisp ARM64 host driver built, relocated, and staged'

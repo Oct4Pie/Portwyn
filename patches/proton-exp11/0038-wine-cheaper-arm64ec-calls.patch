@@ -1,0 +1,736 @@
+Subject: [LOCAL] ntdll, msvcrt, musl: Make calls from x86-64 code cheaper on ARM64EC
+
+Base: ValveSoftware/wine 4c5e47d409a8012da3c678f09650acef4a7a27a1 after 0031.
+
+Use the CPU's sqrt, rounding and fused multiply-add instructions instead of
+musl's software versions.
+
+FEX runs x86-64 code with FPCR.AH and NEP set and clears them before native
+code it can't check, which takes time. Put a no-op marker in heap,
+lock, clock and maths functions that give the same result either way, so that
+FEX (fex-exp11 0027) can skip the write. cbrt has no marker: the compiler makes
+its sign mask by negating a NaN, which AH changes. log's zero case avoids that.
+
+These functions can now be suspended with AH and NEP set, so keep FPCR over the
+suspend check.
+
+With FTZ or DAZ set, denormal inputs now give the results x86 gives.
+
+Upstream: WineHQ master still has the software versions, and
+no open merge request changes them.
+https://gitlab.winehq.org/wine/wine/-/merge_requests/2567
+https://gitlab.winehq.org/wine/wine/-/merge_requests/2629
+
+--- a/include/wine/asm.h
++++ b/include/wine/asm.h
+@@ -316,6 +316,14 @@
+                        "movt r0, :upper16:__wine_syscall_dispatcher\n\t" \
+                        "ldr r0, [r0]\n\t" \
+                        "bx r0" )
++#endif
++
++/* A no-op that tells FEX everything after it works with FPCR.AH and FPCR.NEP set, */
++/* so that calls from x86-64 code can skip an FPCR write. */
++#ifdef __arm64ec__
++# define __ASM_KEEP_FPCR() __asm__ __volatile__( "movz xzr, #0xfec5" )
++#else
++# define __ASM_KEEP_FPCR() do { } while (0)
+ #endif
+ 
+ #endif  /* __WINE_WINE_ASM_H */
+--- a/dlls/msvcrt/math.c
++++ b/dlls/msvcrt/math.c
+@@ -132,6 +132,8 @@
+ double math_error(int type, const char *name, double arg1, double arg2, double retval)
+ {
+     struct _exception exception = {type, (char *)name, arg1, arg2, retval};
++
++    __ASM_KEEP_FPCR();
+ 
+     TRACE("(%d, %s, %g, %g, %g)\n", type, debugstr_a(name), arg1, arg2, retval);
+ 
+--- a/dlls/msvcrt/heap.c
++++ b/dlls/msvcrt/heap.c
+@@ -24,6 +24,7 @@
+ #include <malloc.h>
+ #include "msvcrt.h"
+ #include "mtdll.h"
++#include "wine/asm.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(msvcrt);
+@@ -144,6 +145,8 @@
+ {
+   void *retval;
+ 
++  __ASM_KEEP_FPCR();
++
+   do
+   {
+     retval = msvcrt_heap_alloc(0, size);
+@@ -176,6 +179,8 @@
+  */
+ void CDECL DECLSPEC_HOTPATCH operator_delete(void *mem)
+ {
++    __ASM_KEEP_FPCR();
++
+   TRACE("(%p)\n", mem);
+   msvcrt_heap_free(mem);
+ }
+@@ -354,6 +359,8 @@
+ size_t CDECL _msize(void* mem)
+ {
+   size_t size = msvcrt_heap_size(mem);
++
++  __ASM_KEEP_FPCR();
+   if (size == ~(size_t)0)
+   {
+     WARN(":Probably called with non wine-allocated memory, ret = -1\n");
+@@ -387,6 +394,8 @@
+ {
+   size_t bytes = count*size;
+ 
++  __ASM_KEEP_FPCR();
++
+   if (size && bytes / size != count)
+   {
+     *_errno() = ENOMEM;
+@@ -411,6 +420,8 @@
+  */
+ void CDECL DECLSPEC_HOTPATCH free(void* ptr)
+ {
++    __ASM_KEEP_FPCR();
++
+   msvcrt_heap_free(ptr);
+ }
+ 
+@@ -420,6 +431,8 @@
+  */
+ void CDECL _free_base(void* ptr)
+ {
++    __ASM_KEEP_FPCR();
++
+   msvcrt_heap_free(ptr);
+ }
+ #endif
+@@ -431,6 +444,8 @@
+ {
+     void *ret;
+ 
++    __ASM_KEEP_FPCR();
++
+     do
+     {
+         ret = msvcrt_heap_alloc(0, size);
+@@ -449,6 +464,8 @@
+  */
+ void* CDECL _malloc_base(size_t size)
+ {
++    __ASM_KEEP_FPCR();
++
+   return malloc(size);
+ }
+ #endif
+@@ -458,6 +475,8 @@
+  */
+ void* CDECL DECLSPEC_HOTPATCH realloc(void* ptr, size_t size)
+ {
++    __ASM_KEEP_FPCR();
++
+   if (!ptr) return malloc(size);
+   if (size) return msvcrt_heap_realloc(0, ptr, size);
+   free(ptr);
+@@ -483,6 +502,8 @@
+     size_t old_size;
+     void *ret;
+ 
++    __ASM_KEEP_FPCR();
++
+     if(!mem)
+         return calloc(num, size);
+ 
+@@ -545,6 +566,8 @@
+  */
+ void CDECL _aligned_free(void *memblock)
+ {
++    __ASM_KEEP_FPCR();
++
+     TRACE("(%p)\n", memblock);
+ 
+     if (memblock)
+@@ -602,6 +625,8 @@
+  */
+ void * CDECL _aligned_malloc(size_t size, size_t alignment)
+ {
++    __ASM_KEEP_FPCR();
++
+     TRACE("(%Iu, %Iu)\n", size, alignment);
+     return _aligned_offset_malloc(size, alignment, 0);
+ }
+--- a/dlls/msvcrt/thread.c
++++ b/dlls/msvcrt/thread.c
+@@ -19,6 +19,7 @@
+  */
+ #include <process.h>
+ #include "msvcrt.h"
++#include "wine/asm.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(msvcrt);
+@@ -47,6 +48,8 @@
+     thread_data_t *ptr;
+     DWORD err = GetLastError();  /* need to preserve last error */
+ 
++    __ASM_KEEP_FPCR();
++
+     if (!(ptr = TlsGetValue( msvcrt_tls_index )))
+     {
+         if (!(ptr = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*ptr) )))
+--- a/dlls/ntdll/heap.c
++++ b/dlls/ntdll/heap.c
+@@ -34,6 +34,7 @@
+ #include "winternl.h"
+ #include "ntdll_misc.h"
+ #include "wine/list.h"
++#include "wine/asm.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(heap);
+@@ -2060,6 +2061,8 @@
+     ULONG heap_flags;
+     NTSTATUS status;
+ 
++    __ASM_KEEP_FPCR();
++
+     heap = unsafe_heap_from_handle( handle, flags, &heap_flags );
+     if ((block_size = heap_get_block_size( heap, heap_flags, size )) == ~0U)
+         status = STATUS_NO_MEMORY;
+@@ -2099,6 +2102,8 @@
+     ULONG heap_flags;
+     NTSTATUS status;
+ 
++    __ASM_KEEP_FPCR();
++
+     if (!ptr) return TRUE;
+ 
+     valgrind_notify_free( ptr );
+@@ -2252,6 +2257,8 @@
+     void *ret = NULL;
+     NTSTATUS status;
+ 
++    __ASM_KEEP_FPCR();
++
+     if (!ptr) return NULL;
+ 
+     if (!(heap = unsafe_heap_from_handle( handle, flags, &heap_flags )))
+@@ -2370,6 +2377,8 @@
+     struct heap *heap;
+     ULONG heap_flags;
+     NTSTATUS status;
++
++    __ASM_KEEP_FPCR();
+ 
+     if (!(heap = unsafe_heap_from_handle( handle, flags, &heap_flags )))
+         status = STATUS_INVALID_PARAMETER;
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -102,8 +102,13 @@ static inline void leave_syscall_callback(void)
+ 
+     if (!cpu_area->InSimulation && cpu_area->SuspendDoorbell && *cpu_area->SuspendDoorbell)
+     {
++        UINT64 fpcr;
++
++        /* MxCsr can't hold AH and NEP, which emulated code may have left set */
++        __asm__ __volatile__( "mrs %0, fpcr" : "=r" (fpcr) );
+         RtlCaptureContext( &ctx );
+         if (*cpu_area->SuspendDoorbell) NtContinue( &ctx, FALSE );
++        __asm__ __volatile__( "msr fpcr, %0" :: "r" (fpcr) );
+     }
+ }
+ 
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -32,6 +32,7 @@
+ #define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winternl.h"
++#include "wine/asm.h"
+ #include "wine/debug.h"
+ #include "wine/list.h"
+ #include "wine/exception.h"
+@@ -348,6 +349,8 @@
+  */
+ NTSTATUS WINAPI RtlEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
+ {
++    __ASM_KEEP_FPCR();
++
+     if (crit->SpinCount)
+     {
+         ULONG count;
+@@ -390,6 +393,9 @@
+ BOOL WINAPI RtlTryEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
+ {
+     BOOL ret = FALSE;
++
++    __ASM_KEEP_FPCR();
++
+     if (InterlockedCompareExchange( &crit->LockCount, 0, -1 ) == -1)
+     {
+         crit->OwningThread   = ULongToHandle(GetCurrentThreadId());
+@@ -430,6 +436,8 @@
+  */
+ NTSTATUS WINAPI RtlLeaveCriticalSection( RTL_CRITICAL_SECTION *crit )
+ {
++    __ASM_KEEP_FPCR();
++
+     if (--crit->RecursionCount)
+     {
+         if (crit->RecursionCount > 0) InterlockedDecrement( &crit->LockCount );
+@@ -512,6 +520,8 @@
+ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
+ {
+     union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
++
++    __ASM_KEEP_FPCR();
+ 
+     InterlockedExchangeAdd16( &u.s->exclusive_waiters, 2 );
+ 
+@@ -555,6 +565,8 @@
+ {
+     union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+ 
++    __ASM_KEEP_FPCR();
++
+     for (;;)
+     {
+         union { struct srw_lock s; LONG l; } old, new;
+@@ -591,6 +603,8 @@
+     union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+     union { struct srw_lock s; LONG l; } old, new;
+ 
++    __ASM_KEEP_FPCR();
++
+     do
+     {
+         old.s = *u.s;
+@@ -615,6 +629,8 @@
+ {
+     union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+     union { struct srw_lock s; LONG l; } old, new;
++
++    __ASM_KEEP_FPCR();
+ 
+     do
+     {
+@@ -643,6 +659,8 @@
+     union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+     union { struct srw_lock s; LONG l; } old, new;
+     BOOLEAN ret;
++
++    __ASM_KEEP_FPCR();
+ 
+     do
+     {
+@@ -673,6 +691,8 @@
+     union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+     union { struct srw_lock s; LONG l; } old, new;
+     BOOLEAN ret;
++
++    __ASM_KEEP_FPCR();
+ 
+     do
+     {
+--- a/dlls/ntdll/time.c
++++ b/dlls/ntdll/time.c
+@@ -36,6 +36,7 @@
+ #include "winternl.h"
+ #include "ddk/wdm.h"
+ #include "wine/exception.h"
++#include "wine/asm.h"
+ #include "wine/debug.h"
+ #include "ntdll_misc.h"
+ 
+@@ -382,6 +383,8 @@
+  */
+ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
+ {
++    __ASM_KEEP_FPCR();
++
+     NtQueryPerformanceCounter( counter, NULL );
+     return TRUE;
+ }
+--- a/libs/musl/src/internal/libm.h
++++ b/libs/musl/src/internal/libm.h
+@@ -12,6 +12,22 @@
+ 
+ typedef double matherr_t(int, const char *, double, double, double);
+ hidden double math_error(int type, const char *name, double arg1, double arg2, double retval);
++
++/* see __ASM_KEEP_FPCR in wine/asm.h; negating a nan then keeps its sign, */
++/* so check the generated code for masks made that way */
++#ifdef __arm64ec__
++#define KEEP_FPCR() __asm__ __volatile__("movz xzr, #0xfec5")
++#else
++#define KEEP_FPCR() do { } while (0)
++#endif
++
++/* use hardware instructions where they give the same result */
++#if defined(__aarch64__) || defined(__arm64ec__)
++#define AARCH64_UNARY(op,type,reg,x) \
++	({ type __y; __asm__(op " %" #reg "0, %" #reg "1" : "=w" (__y) : "w" (x)); __y; })
++#define AARCH64_OP(op,x) AARCH64_UNARY(op, double, d, x)
++#define AARCH64_OPF(op,x) AARCH64_UNARY(op, float, s, x)
++#endif
+ 
+ #if LDBL_MANT_DIG == 53 && LDBL_MAX_EXP == 1024
+ #elif LDBL_MANT_DIG == 64 && LDBL_MAX_EXP == 16384 && __BYTE_ORDER == __LITTLE_ENDIAN
+--- a/libs/musl/src/math/asin.c
++++ b/libs/musl/src/math/asin.c
+@@ -69,6 +69,8 @@
+ 	double z,r,s;
+ 	uint32_t hx,ix;
+ 
++	KEEP_FPCR();
++
+ 	GET_HIGH_WORD(hx, x);
+ 	ix = hx & 0x7fffffff;
+ 	/* |x| >= 1 or nan */
+--- a/libs/musl/src/math/asinf.c
++++ b/libs/musl/src/math/asinf.c
+@@ -40,6 +40,8 @@
+ 	float s, z, f, c;
+ 	uint32_t hx,ix;
+ 
++	KEEP_FPCR();
++
+ 	GET_FLOAT_WORD(hx, x);
+ 	ix = hx & 0x7fffffff;
+ 	if (ix >= 0x3f800000) {  /* |x| >= 1 */
+--- a/libs/musl/src/math/atan.c
++++ b/libs/musl/src/math/atan.c
+@@ -66,6 +66,8 @@
+ 	uint32_t ix,sign;
+ 	int id;
+ 
++	KEEP_FPCR();
++
+ 	GET_HIGH_WORD(ix, x);
+ 	sign = ix >> 31;
+ 	ix &= 0x7fffffff;
+--- a/libs/musl/src/math/atan2.c
++++ b/libs/musl/src/math/atan2.c
+@@ -48,6 +48,8 @@
+ 	double z;
+ 	uint32_t m,lx,ly,ix,iy;
+ 
++	KEEP_FPCR();
++
+ 	if (isnan(x) || isnan(y))
+ 		return x+y;
+ 	EXTRACT_WORDS(ix, lx, x);
+--- a/libs/musl/src/math/atan2f.c
++++ b/libs/musl/src/math/atan2f.c
+@@ -24,6 +24,8 @@
+ 	float z;
+ 	uint32_t m,ix,iy;
+ 
++	KEEP_FPCR();
++
+ 	if (isnan(x) || isnan(y))
+ 		return x+y;
+ 	GET_FLOAT_WORD(ix, x);
+--- a/libs/musl/src/math/atanf.c
++++ b/libs/musl/src/math/atanf.c
+@@ -44,6 +44,8 @@
+ 	uint32_t ix,sign;
+ 	int id;
+ 
++	KEEP_FPCR();
++
+ 	GET_FLOAT_WORD(ix, x);
+ 	sign = ix>>31;
+ 	ix &= 0x7fffffff;
+--- a/libs/musl/src/math/ceil.c
++++ b/libs/musl/src/math/ceil.c
+@@ -8,6 +8,9 @@
+ 
+ double __cdecl ceil(double x)
+ {
++#ifdef AARCH64_OP
++	return AARCH64_OP("frintp", x);
++#endif
+ 	union {double f; uint64_t i;} u = {x};
+ 	int e = (u.i >> 52 & 0x7ff) - 0x3ff;
+ 	double_t y;
+--- a/libs/musl/src/math/ceilf.c
++++ b/libs/musl/src/math/ceilf.c
+@@ -2,6 +2,9 @@
+ 
+ float __cdecl ceilf(float x)
+ {
++#ifdef AARCH64_OP
++	return AARCH64_OPF("frintp", x);
++#endif
+ 	union {float f; uint32_t i;} u = {x};
+ 	int e = (int)(u.i >> 23 & 0xff) - 0x7f;
+ 	uint32_t m;
+--- a/libs/musl/src/math/cos.c
++++ b/libs/musl/src/math/cos.c
+@@ -48,6 +48,8 @@
+ 	uint32_t ix;
+ 	unsigned n;
+ 
++	KEEP_FPCR();
++
+ 	GET_HIGH_WORD(ix, x);
+ 	ix &= 0x7fffffff;
+ 
+--- a/libs/musl/src/math/cosf.c
++++ b/libs/musl/src/math/cosf.c
+@@ -29,6 +29,8 @@
+ 	uint32_t ix;
+ 	unsigned n, sign;
+ 
++	KEEP_FPCR();
++
+ 	GET_FLOAT_WORD(ix, x);
+ 	sign = ix >> 31;
+ 	ix &= 0x7fffffff;
+--- a/libs/musl/src/math/floor.c
++++ b/libs/musl/src/math/floor.c
+@@ -8,6 +8,9 @@
+ 
+ double __cdecl floor(double x)
+ {
++#ifdef AARCH64_OP
++	return AARCH64_OP("frintm", x);
++#endif
+ 	union {double f; uint64_t i;} u = {x};
+ 	int e = (u.i >> 52 & 0x7ff) - 0x3ff;
+ 	double_t y;
+--- a/libs/musl/src/math/floorf.c
++++ b/libs/musl/src/math/floorf.c
+@@ -2,6 +2,9 @@
+ 
+ float __cdecl floorf(float x)
+ {
++#ifdef AARCH64_OP
++	return AARCH64_OPF("frintm", x);
++#endif
+ 	union {float f; uint32_t i;} u = {x};
+ 	int e = (int)(u.i >> 23 & 0xff) - 0x7f;
+ 	uint32_t m;
+--- a/libs/musl/src/math/fma.c
++++ b/libs/musl/src/math/fma.c
+@@ -58,6 +58,12 @@
+ 
+ double __cdecl fma(double x, double y, double z)
+ {
++#ifdef AARCH64_OP
++	double ret;
++	__asm__("fmadd %d0, %d1, %d2, %d3" : "=w" (ret) : "w" (x), "w" (y), "w" (z));
++	if (isnan(ret) && !isnan(x) && !isnan(y) && !isnan(z)) errno = EDOM;
++	return ret;
++#endif
+ 	/* normalize so top 10bits and last bit are 0 */
+ 	struct num nx, ny, nz;
+ 	nx = normalize(x);
+--- a/libs/musl/src/math/fmaf.c
++++ b/libs/musl/src/math/fmaf.c
+@@ -39,6 +39,12 @@
+  */
+ float __cdecl fmaf(float x, float y, float z)
+ {
++#ifdef AARCH64_OP
++	float ret;
++	__asm__("fmadd %s0, %s1, %s2, %s3" : "=w" (ret) : "w" (x), "w" (y), "w" (z));
++	if (isnan(ret) && !isnan(x) && !isnan(y) && !isnan(z)) errno = EDOM;
++	return ret;
++#endif
+ 	double xy, result;
+ 	union {double f; uint64_t i;} u;
+ 	int e;
+--- a/libs/musl/src/math/log.c
++++ b/libs/musl/src/math/log.c
+@@ -32,6 +32,8 @@
+ 	uint32_t top;
+ 	int k, i;
+ 
++	KEEP_FPCR();
++
+ 	ix = asuint64(x);
+ 	top = top16(x);
+ #define LO asuint64(1.0 - 0x1p-4)
+@@ -63,7 +65,7 @@
+ 	if (predict_false(top - 0x0010 >= 0x7ff0 - 0x0010)) {
+ 		/* x < 0x1p-1022 or inf or nan.  */
+ 		if (ix * 2 == 0)
+-			return math_error(_SING, "log", x, 0, (top & 0x8000 ? 1.0 : -1.0) / x);
++			return math_error(_SING, "log", x, 0, -1.0 / (x * x));
+ 		if (ix == asuint64(INFINITY)) /* log(inf) == inf.  */
+ 			return x;
+ 		if ((top & 0x7ff0) == 0x7ff0 && (ix & 0xfffffffffffffULL))
+--- a/libs/musl/src/math/pow.c
++++ b/libs/musl/src/math/pow.c
+@@ -249,6 +249,8 @@
+ 	uint32_t sign_bias = 0;
+ 	uint64_t ix, iy;
+ 	uint32_t topx, topy;
++
++	KEEP_FPCR();
+ 
+ 	ix = asuint64(x);
+ 	iy = asuint64(y);
+--- a/libs/musl/src/math/powf.c
++++ b/libs/musl/src/math/powf.c
+@@ -118,6 +118,8 @@
+ 	uint32_t sign_bias = 0;
+ 	uint32_t ix, iy;
+ 
++	KEEP_FPCR();
++
+ 	ix = asuint(x);
+ 	iy = asuint(y);
+ 	if (predict_false(ix - 0x00800000 >= 0x7f800000 - 0x00800000 ||
+--- a/libs/musl/src/math/rint.c
++++ b/libs/musl/src/math/rint.c
+@@ -8,6 +8,9 @@
+ 
+ double __cdecl rint(double x)
+ {
++#ifdef AARCH64_OP
++	return AARCH64_OP("frintx", x);
++#endif
+ #if defined(__GNUC__) && !defined(__clang__)
+     return __builtin_rint(x);
+ #elif defined(__SSE_MATH__)
+--- a/libs/musl/src/math/rintf.c
++++ b/libs/musl/src/math/rintf.c
+@@ -14,6 +14,9 @@
+ 
+ float __cdecl rintf(float x)
+ {
++#ifdef AARCH64_OP
++	return AARCH64_OPF("frintx", x);
++#endif
+ 	union {float f; uint32_t i;} u = {x};
+ 	int e = u.i>>23 & 0xff;
+ 	int s = u.i>>31;
+--- a/libs/musl/src/math/round.c
++++ b/libs/musl/src/math/round.c
+@@ -8,6 +8,9 @@
+ 
+ double __cdecl round(double x)
+ {
++#ifdef AARCH64_OP
++	return AARCH64_OP("frinta", x);
++#endif
+ 	union {double f; uint64_t i;} u = {x};
+ 	uint64_t tmp;
+ 	int e = (u.i >> 52 & 0x7ff) - 0x3ff;
+--- a/libs/musl/src/math/roundf.c
++++ b/libs/musl/src/math/roundf.c
+@@ -11,6 +11,9 @@
+ 
+ float __cdecl roundf(float x)
+ {
++#ifdef AARCH64_OP
++	return AARCH64_OPF("frinta", x);
++#endif
+ 	union {float f; uint32_t i;} u = {x};
+ 	int e = u.i >> 23 & 0xff;
+ 	float_t y;
+--- a/libs/musl/src/math/sin.c
++++ b/libs/musl/src/math/sin.c
+@@ -48,6 +48,8 @@
+ 	uint32_t ix;
+ 	unsigned n;
+ 
++	KEEP_FPCR();
++
+ 	/* High word of x. */
+ 	GET_HIGH_WORD(ix, x);
+ 	ix &= 0x7fffffff;
+--- a/libs/musl/src/math/sinf.c
++++ b/libs/musl/src/math/sinf.c
+@@ -29,6 +29,8 @@
+ 	uint32_t ix;
+ 	int n, sign;
+ 
++	KEEP_FPCR();
++
+ 	GET_FLOAT_WORD(ix, x);
+ 	sign = ix >> 31;
+ 	ix &= 0x7fffffff;
+--- a/libs/musl/src/math/sqrt.c
++++ b/libs/musl/src/math/sqrt.c
+@@ -25,6 +25,10 @@
+ {
+ 	uint64_t ix, top, m;
+ 
++#ifdef AARCH64_OP
++	if (x >= 0) return AARCH64_OP("fsqrt", x);
++#endif
++
+ 	/* special case handling.  */
+ 	ix = asuint64(x);
+ 	top = ix >> 52;
+--- a/libs/musl/src/math/sqrtf.c
++++ b/libs/musl/src/math/sqrtf.c
+@@ -16,6 +16,10 @@
+ {
+ 	uint32_t ix, m, m1, m0, even, ey;
+ 
++#ifdef AARCH64_OP
++	if (x >= 0) return AARCH64_OPF("fsqrt", x);
++#endif
++
+ 	ix = asuint(x);
+ 	if (predict_false(ix - 0x00800000 >= 0x7f800000 - 0x00800000)) {
+ 		/* x < 0x1p-126 or inf or nan.  */
+--- a/libs/musl/src/math/tan.c
++++ b/libs/musl/src/math/tan.c
+@@ -47,6 +47,8 @@
+ 	uint32_t ix;
+ 	unsigned n;
+ 
++	KEEP_FPCR();
++
+ 	GET_HIGH_WORD(ix, x);
+ 	ix &= 0x7fffffff;
+ 
+--- a/libs/musl/src/math/tanf.c
++++ b/libs/musl/src/math/tanf.c
+@@ -29,6 +29,8 @@
+ 	uint32_t ix;
+ 	unsigned n, sign;
+ 
++	KEEP_FPCR();
++
+ 	GET_FLOAT_WORD(ix, x);
+ 	sign = ix >> 31;
+ 	ix &= 0x7fffffff;
+--- a/libs/musl/src/math/trunc.c
++++ b/libs/musl/src/math/trunc.c
+@@ -2,6 +2,9 @@
+ 
+ double __cdecl trunc(double x)
+ {
++#ifdef AARCH64_OP
++	return AARCH64_OP("frintz", x);
++#endif
+ 	union {double f; uint64_t i;} u = {x};
+ 	int e = (int)(u.i >> 52 & 0x7ff) - 0x3ff + 12;
+ 	uint64_t m;
+--- a/libs/musl/src/math/truncf.c
++++ b/libs/musl/src/math/truncf.c
+@@ -2,6 +2,9 @@
+ 
+ float __cdecl truncf(float x)
+ {
++#ifdef AARCH64_OP
++	return AARCH64_OPF("frintz", x);
++#endif
+ 	union {float f; uint32_t i;} u = {x};
+ 	int e = (int)(u.i >> 23 & 0xff) - 0x7f + 9;
+ 	uint32_t m;

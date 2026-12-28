@@ -1,0 +1,146 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+. "$project_dir/scripts/lib/build-lock"
+. "$project_dir/scripts/lib/public-build-env"
+. "$project_dir/scripts/lib/neutral-native-workspace"
+. "$project_dir/scripts/lib/patched-source"
+default_source_dir="$project_dir/build/upstream/dxmt"
+source_dir=${PORTWYN_DXMT_SOURCE_DIR:-"$default_source_dir"}
+build_dir="$source_dir/build-portwyn"
+install_dir="$project_dir/build/runtime/dxmt"
+revision=bcdcf6da89af6c9fedeb2fc92b4367b23d5d6ed6
+patch_declarations=$(python3 "$project_dir/tools/lib/patch_manifest.py" emit build-dxmt-host)
+recipe=$(python3 "$project_dir/tools/build/graphics_provenance.py" recipe build-dxmt-host)
+eval "$patch_declarations"
+nvapi_revision=d08488fcc82eef313b0464db37d2955709691e94
+directx_headers_revision=9df86f2341616ef1888ae59919feaa6d4fad693d
+llvm_prefix=/opt/homebrew/opt/llvm@15
+
+for command in git python3 xcrun file lipo otool shasum; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+
+test -x "$llvm_prefix/bin/llvm-config" || {
+    printf '%s\n' 'Homebrew llvm@15 is required at /opt/homebrew/opt/llvm@15' >&2
+    exit 1
+}
+llvm_version=$($llvm_prefix/bin/llvm-config --version)
+test "$llvm_version" = 15.0.7 || {
+    printf '%s\n' "LLVM version is $llvm_version; expected 15.0.7" >&2
+    exit 1
+}
+xcrun -sdk macosx -find metal >/dev/null 2>&1 || {
+    printf '%s\n' 'Apple Metal Toolchain is missing; install it with: xcodebuild -downloadComponent MetalToolchain' >&2
+    exit 1
+}
+
+mkdir -p "$project_dir/build/upstream" "$project_dir/build/runtime" "$project_dir/build/tools"
+if test ! -d "$source_dir/.git"; then
+    # The pin may be on no branch, so ask for it by name.
+    git clone --no-checkout https://github.com/utmapp/dxmt.git "$source_dir"
+    git -C "$source_dir" fetch origin "$revision" || { rm -rf "$source_dir"; exit 1; }
+    git -C "$source_dir" checkout --detach "$revision"
+fi
+prepare_patched_source "$source_dir" "$revision" "$default_source_dir"
+git -C "$source_dir" submodule update --init --recursive
+actual_nvapi=$(git -C "$source_dir/external/nvapi" rev-parse HEAD)
+actual_directx_headers=$(git -C "$source_dir/include/native/directx" rev-parse HEAD)
+test "$actual_nvapi" = "$nvapi_revision" || {
+    printf '%s\n' "DXMT nvapi is at $actual_nvapi, expected $nvapi_revision" >&2
+    exit 1
+}
+test "$actual_directx_headers" = "$directx_headers_revision" || {
+    printf '%s\n' "DXMT DirectX headers are at $actual_directx_headers, expected $directx_headers_revision" >&2
+    exit 1
+}
+patches=
+for record in $dxmt_patches; do
+    patch="$project_dir/patches/dxmt/${record%%|*}"
+    test "$(python3 "$project_dir/tools/lib/patch_identity.py" "$patch" | awk '{print $1}')" = "${record#*|}" || {
+        printf '%s\n' "DXMT patch changed: ${record%%|*}" >&2
+        exit 1
+    }
+    git -C "$source_dir" apply "$patch"
+    patches="$patches $patch"
+done
+record_patched_source "$source_dir"
+test "${PORTWYN_PREPARE_ONLY:-0}" = 0 || { echo 'inputs ready'; exit 0; }
+neutral_identity=$({
+    printf '%s\n' "$revision" "$llvm_version"
+    xcrun --sdk macosx --show-sdk-version
+    python3 "$project_dir/tools/lib/patch_identity.py" "$0" $patches "$project_dir/scripts/lib/public-build-env" \
+        "$project_dir/scripts/lib/neutral-native-workspace" | awk '{print $1}'
+} | shasum -a 256 | awk '{print $1}')
+trap portwyn_remove_neutral_workspace EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
+portwyn_prepare_neutral_workspace dxmt "$neutral_identity" "$source_dir"
+source_dir="$portwyn_neutral_workspace/source"
+build_dir="$source_dir/build-portwyn"
+
+. "$project_dir/scripts/lib/host-meson"
+export PATH="$tool_dir/bin:$llvm_prefix/bin:$PATH"
+# The app's oldest supported macOS; shaders already target macOS 13.
+minimum_macos=26.0
+export MACOSX_DEPLOYMENT_TARGET="$minimum_macos"
+CFLAGS="$CFLAGS -mmacosx-version-min=$minimum_macos"
+CXXFLAGS="$CXXFLAGS -mmacosx-version-min=$minimum_macos"
+export LDFLAGS="${LDFLAGS:-} -mmacosx-version-min=$minimum_macos"
+
+if test -f "$build_dir/build.ninja"; then
+    meson setup --reconfigure "$build_dir" "$source_dir" \
+        -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" \
+        --prefix "$install_dir" --buildtype=release \
+        -Dnative_llvm_path="$llvm_prefix" \
+        -Denable_tests=false -Denable_d3d12=false
+else
+    meson setup "$build_dir" "$source_dir" \
+        -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" \
+        --prefix "$install_dir" --buildtype=release \
+        -Dnative_llvm_path="$llvm_prefix" \
+        -Denable_tests=false -Denable_d3d12=false
+fi
+meson compile -C "$build_dir" -j "${PORTWYN_BUILD_JOBS:-0}"
+meson install -C "$build_dir"
+
+artifact="$install_dir/lib/libdxmt-native.dylib"
+test -f "$artifact"
+architectures=$(lipo -archs "$artifact")
+test "$architectures" = arm64 || {
+    printf '%s\n' "DXMT architectures are '$architectures'; expected only arm64" >&2
+    exit 1
+}
+if otool -L "$artifact" | tail -n +2 | grep -E '/opt/homebrew|/usr/local|x86_64' >/dev/null; then
+    printf '%s\n' 'DXMT has a non-system or x86 runtime dependency:' >&2
+    otool -L "$artifact" >&2
+    exit 1
+fi
+
+printf '%s\n' "DXMT revision: $revision"
+printf '%s\n' "LLVM version: $llvm_version"
+file "$artifact"
+shasum -a 256 "$artifact"
+python3 - "$install_dir/build.lock" "$revision" "$artifact" "$llvm_version" "$project_dir" "$minimum_macos" "$recipe" "$nvapi_revision" \
+    "$directx_headers_revision" $patches <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+output, revision, artifact, llvm, root, minimum, recipe, nvapi, headers, *patches = sys.argv[1:]
+sys.path.insert(0, root)
+from tools.lib import patch_identity
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+Path(output).write_text(json.dumps({
+    'source': 'https://github.com/utmapp/dxmt', 'revision': revision,
+    'nvapi_revision': nvapi, 'directx_headers_revision': headers, 'recipe_sha256': recipe,
+    'patches': {Path(patch).name: patch_identity.sha256(patch) for patch in patches},
+    'architecture': 'arm64', 'llvm': llvm, 'minimum_macos': minimum,
+    'artifact_sha256': sha(artifact),
+}, indent=2) + '\n')
+PY

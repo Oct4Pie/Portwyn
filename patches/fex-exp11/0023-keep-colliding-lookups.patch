@@ -1,0 +1,100 @@
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0022
+Upstream: https://github.com/FEX-Emu/FEX/pull/4951 (merged); nothing open for
+this
+
+With the L2 lookup cache off, two hot blocks that share an L1 slot evicted
+each other and took the slow lookup every time. Keep the displaced entry in
+the neighbouring slot and probe both. Skip the profiler's counter reads when
+it isn't active.
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -176,7 +176,24 @@ void Dispatcher::EmitDispatcher() {
+   ARMEmitter::ForwardLabel NoBlock;
+ 
+   if (DisableL2Cache()) {
+-    (void)b(&NoBlock);
++    // Entries from native code reach here without an L1 lookup. Do it here to avoid the full spill in NoBlock.
++    // Zero matches an empty entry.
++    ARMEmitter::ForwardLabel TrySpare;
++    (void)cbz(ARMEmitter::Size::i64Bit, RipReg, &NoBlock);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    add(TMP1, TMP1, TMP2);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
++    sub(TMP2, TMP2, RipReg);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &TrySpare);
++    br(TMP4);
++
++    (void)Bind(&TrySpare);
++    eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, sizeof(LookupCache::LookupCacheEntry));
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
++    sub(TMP2, TMP2, RipReg);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &NoBlock);
++    br(TMP4);
+   } else {
+     // This is the block cache lookup routine
+     // It matches what is going on it LookupCache.h::FindBlock
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -310,12 +310,15 @@ public:
+   // Invalidates L1/L2 for a given guest block
+   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+     // Do L1
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+-    if (L1Entry.GuestCode == Address) {
+-      L1Entry.GuestCode = 0;
+-      // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
+-      // This is a soft guarantee for cross thread invalidation, as atomics are not used
+-      // and it hasn't been thoroughly tested
++    const auto L1Index = Address & L1PointerMask;
++    for (const auto Index : {L1Index, L1Index ^ 1}) {
++      auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Index];
++      if (L1Entry.GuestCode == Address) {
++        L1Entry.GuestCode = 0;
++        // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
++        // This is a soft guarantee for cross thread invalidation, as atomics are not used
++        // and it hasn't been thoroughly tested
++      }
+     }
+ 
+     if (!DisableL2Cache()) {
+@@ -390,7 +393,17 @@ public:
+ 
+ private:
+   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
++    const auto Index = GuestAddress & L1PointerMask;
++    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Index];
++    auto& Spare = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Index ^ 1];
++    if (L1Entry.GuestCode && L1Entry.GuestCode != GuestAddress && (L1Entry.GuestCode & L1PointerMask) == Index) {
++      // Keep the displaced block in the neighbouring slot, where the dispatcher also looks.
++      Spare.GuestCode = 0;
++      Spare.HostCode = L1Entry.HostCode;
++      Spare.GuestCode = L1Entry.GuestCode;
++    } else if (Spare.GuestCode == GuestAddress) {
++      Spare.GuestCode = 0;
++    }
+     L1Entry.GuestCode = GuestAddress;
+     L1Entry.HostCode = HostCode;
+   }
+diff --git a/FEXCore/Source/Utils/Profiler.cpp b/FEXCore/Source/Utils/Profiler.cpp
+--- a/FEXCore/Source/Utils/Profiler.cpp
++++ b/FEXCore/Source/Utils/Profiler.cpp
+@@ -82,10 +82,13 @@ static inline uint64_t ConvertTimescale(uint64_t Cycles) {
+ #endif
+ 
+ ProfilerBlock::ProfilerBlock(const std::string_view Format)
+-  : DurationBegin {GetCycleTime()}
++  : DurationBegin {IsActive() ? GetCycleTime() : 0}
+   , Format {Format} {}
+ 
+ ProfilerBlock::~ProfilerBlock() {
++  if (!DurationBegin) {
++    return;
++  }
+   auto Duration = ConvertTimescale(GetCycleTime() - DurationBegin);
+   TraceObject(Format, Duration);
+ }

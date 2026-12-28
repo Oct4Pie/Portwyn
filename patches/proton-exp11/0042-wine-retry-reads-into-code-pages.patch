@@ -1,0 +1,223 @@
+Subject: ntdll, wow64: Retry reads that hit an emulator write trap
+
+Base: ValveSoftware/wine 4c5e47d409a8, after 0041
+Upstream: no fix found on WineHQ master
+
+FEX write-protects pages with translated code, and can do it again before a
+read starts. A read is tried again; a disk read then uses a temporary buffer.
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 2c9e2ce..69365d8 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -28,6 +28,7 @@
+ #define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winternl.h"
++#include "winioctl.h"
+ #include "ddk/wdm.h"
+ #include "wine/exception.h"
+ #include "wine/list.h"
+@@ -841,6 +842,84 @@ NTSTATUS SYSCALL_API NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context,
+     return syscall_NtRaiseException( rec, &arm_ctx, first_chance );
+ }
+ 
++/* The emulator write-protects pages that hold translated code, so a system call can't write there. Writes made on
++ * the Windows side fault, and the emulator then restores the access. */
++static BOOL make_writable( void *buffer, SIZE_T size )
++{
++    volatile char *p = buffer, *end = p + size;
++
++    __TRY
++    {
++        for (; p < end; p = (volatile char *)(((ULONG_PTR)p | 0xfff) + 1)) __atomic_fetch_or( p, 0, __ATOMIC_RELAXED );
++    }
++    __EXCEPT_PAGE_FAULT
++    {
++        return FALSE;
++    }
++    __ENDTRY
++    return TRUE;
++}
++
++static BOOL is_disk_file( HANDLE handle )
++{
++    FILE_FS_DEVICE_INFORMATION info;
++    IO_STATUS_BLOCK io;
++
++    if (NtQueryVolumeInformationFile( handle, &io, &info, sizeof(info), FileFsDeviceInformation )) return FALSE;
++    switch (info.DeviceType)
++    {
++    case FILE_DEVICE_DISK:
++    case FILE_DEVICE_DISK_FILE_SYSTEM:
++    case FILE_DEVICE_CD_ROM:
++    case FILE_DEVICE_CD_ROM_FILE_SYSTEM:
++    case FILE_DEVICE_NETWORK_FILE_SYSTEM:
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* Retry a read that failed because the emulator had protected part of the buffer. */
++static NTSTATUS retry_read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                                 IO_STATUS_BLOCK *io, void *buffer, ULONG length,
++                                 LARGE_INTEGER *offset, ULONG *key )
++{
++    NTSTATUS status = STATUS_ACCESS_VIOLATION;
++    SIZE_T size = length;
++    void *tmp = NULL;
++    int i;
++
++    if (!length) return status;
++
++    for (i = 0; i < 16 && status == STATUS_ACCESS_VIOLATION && make_writable( buffer, length ); i++)
++        status = syscall_NtReadFile( handle, event, apc, apc_user, io, buffer, length, offset, key );
++    if (status != STATUS_ACCESS_VIOLATION || !is_disk_file( handle )) return status;
++
++    /* Last resort: a completion port can report this read before the copy below. */
++    /* Disk reads are complete on return, even if the status is STATUS_PENDING. */
++    if (NtAllocateVirtualMemory( GetCurrentProcess(), &tmp, 0, &size, MEM_COMMIT, PAGE_READWRITE )) return status;
++    status = syscall_NtReadFile( handle, NULL, apc, apc_user, io, tmp, length, offset, key );
++    if (status == STATUS_SUCCESS || status == STATUS_PENDING)
++    {
++        __TRY
++        {
++            memcpy( buffer, tmp, min( length, io->Information ));
++        }
++        __EXCEPT_PAGE_FAULT
++        {
++            status = STATUS_ACCESS_VIOLATION;
++        }
++        __ENDTRY
++    }
++    if (event)
++    {
++        if (NT_ERROR( status )) NtResetEvent( event, NULL );
++        else NtSetEvent( event, NULL );
++    }
++    size = 0;
++    NtFreeVirtualMemory( GetCurrentProcess(), &tmp, &size, MEM_RELEASE );
++    return status;
++}
++
+ NTSTATUS SYSCALL_API NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                                  IO_STATUS_BLOCK *io, void *buffer, ULONG length,
+                                  LARGE_INTEGER *offset, ULONG *key )
+@@ -853,6 +932,8 @@ NTSTATUS SYSCALL_API NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
+         leave_syscall_callback();
+     }
+     status = syscall_NtReadFile( handle, event, apc, apc_user, io, buffer, length, offset, key );
++    if (status == STATUS_ACCESS_VIOLATION && io && buffer)
++        status = retry_read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
+     if (pBTCpu64NotifyReadFile && enter_syscall_callback())
+     {
+         pBTCpu64NotifyReadFile( handle, buffer, length, TRUE, status );
+diff --git a/dlls/wow64/file.c b/dlls/wow64/file.c
+index 09a455e..14d7a0c 100644
+--- a/dlls/wow64/file.c
++++ b/dlls/wow64/file.c
+@@ -28,6 +28,7 @@
+ #include "winternl.h"
+ #include "winioctl.h"
+ #include "wow64_private.h"
++#include "wine/exception.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wow);
+@@ -660,6 +661,86 @@ NTSTATUS WINAPI wow64_NtQueryVolumeInformationFile( UINT *args )
+ }
+ 
+ 
++/* The emulator write-protects pages that hold translated code, so a system call can't write there. Writes made on
++ * the Windows side fault, and the emulator then restores the access. */
++static BOOL make_writable( void *buffer, SIZE_T size )
++{
++    volatile char *p = buffer, *end = p + size;
++
++    __TRY
++    {
++        for (; p < end; p = (volatile char *)(((ULONG_PTR)p | 0xfff) + 1)) __atomic_fetch_or( p, 0, __ATOMIC_RELAXED );
++    }
++    __EXCEPT_PAGE_FAULT
++    {
++        return FALSE;
++    }
++    __ENDTRY
++    return TRUE;
++}
++
++static BOOL is_disk_file( HANDLE handle )
++{
++    FILE_FS_DEVICE_INFORMATION info;
++    IO_STATUS_BLOCK io;
++
++    if (NtQueryVolumeInformationFile( handle, &io, &info, sizeof(info), FileFsDeviceInformation )) return FALSE;
++    switch (info.DeviceType)
++    {
++    case FILE_DEVICE_DISK:
++    case FILE_DEVICE_DISK_FILE_SYSTEM:
++    case FILE_DEVICE_CD_ROM:
++    case FILE_DEVICE_CD_ROM_FILE_SYSTEM:
++    case FILE_DEVICE_NETWORK_FILE_SYSTEM:
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* Retry a read that failed because the emulator had protected part of the buffer. */
++static NTSTATUS retry_read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                                 IO_STATUS_BLOCK *io, IO_STATUS_BLOCK32 *io32,
++                                 void *buffer, ULONG length,
++                                 LARGE_INTEGER *offset, ULONG *key )
++{
++    NTSTATUS status = STATUS_ACCESS_VIOLATION;
++    SIZE_T size = length;
++    void *tmp = NULL;
++    int i;
++
++    if (!length) return status;
++
++    for (i = 0; i < 16 && status == STATUS_ACCESS_VIOLATION && make_writable( buffer, length ); i++)
++        status = NtReadFile( handle, event, apc, apc_user, io, buffer, length, offset, key );
++    if (status != STATUS_ACCESS_VIOLATION || !is_disk_file( handle )) return status;
++
++    /* Last resort: a completion port can report this read before the copy below. */
++    /* Disk reads are complete on return, even if the status is STATUS_PENDING. */
++    if (NtAllocateVirtualMemory( GetCurrentProcess(), &tmp, 0, &size, MEM_COMMIT, PAGE_READWRITE )) return status;
++    status = NtReadFile( handle, NULL, apc, apc_user, io, tmp, length, offset, key );
++    put_iosb( io32, io );
++    if (status == STATUS_SUCCESS || status == STATUS_PENDING)
++    {
++        __TRY
++        {
++            memcpy( buffer, tmp, min( length, io32->Information ));
++        }
++        __EXCEPT_PAGE_FAULT
++        {
++            status = STATUS_ACCESS_VIOLATION;
++        }
++        __ENDTRY
++    }
++    if (event)
++    {
++        if (NT_ERROR( status )) NtResetEvent( event, NULL );
++        else NtSetEvent( event, NULL );
++    }
++    size = 0;
++    NtFreeVirtualMemory( GetCurrentProcess(), &tmp, &size, MEM_RELEASE );
++    return status;
++}
++
+ /**********************************************************************
+  *           wow64_NtReadFile
+  */
+@@ -681,6 +762,9 @@ NTSTATUS WINAPI wow64_NtReadFile( UINT *args )
+     if (pBTCpuNotifyReadFile) pBTCpuNotifyReadFile( handle, buffer, len, FALSE, 0 );
+     status = NtReadFile( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
+                          iosb_32to64( &io, io32 ), buffer, len, offset, key );
++    if (status == STATUS_ACCESS_VIOLATION && io32 && buffer)
++        status = retry_read_file( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
++                                  iosb_32to64( &io, io32 ), io32, buffer, len, offset, key );
+     if (pBTCpuNotifyReadFile) pBTCpuNotifyReadFile( handle, buffer, len, TRUE, status );
+     put_iosb( io32, &io );
+     return status;

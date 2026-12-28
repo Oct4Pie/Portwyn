@@ -1,0 +1,54 @@
+From 39f9d1f8e4845bb6cd854dda5d28e61391a3937b Mon Sep 17 00:00:00 2001
+From: Aitor Camacho <aitor@lunarg.com>
+Date: Wed, 11 Nov 2026 12:11:36 +0100
+Subject: [PATCH] kk: Use constant address space for
+ load_global_constant_offset
+
+load_global_constant_offset should have used "constant" qualifier instead
+of "device" from the very beginning. Having workaround 6 applied to
+constant offsetted loads results in Metal hangs, mostly observed in
+multisampled samples like Sascha's.
+
+Fixes: 7c43bee7297 ("kk: workaround MSL compiler issue with volatile coherent qualifiers")
+Reviewed-by: squidbus <squidbus@proton.me>
+Signed-off-by: Aitor Camacho <aitor@lunarg.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46192>
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn 0255.
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46192
+Reproducer: https://gitlab.freedesktop.org/mesa/mesa/-/issues/16697
+---
+ src/kosmickrisp/compiler/nir_to_msl.c | 20 +++-----------------
+ 1 file changed, 3 insertions(+), 17 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 27fd66ce98de..98ff1e4ad42f 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -1381,23 +1381,9 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       break;
+    }
+    case nir_intrinsic_load_global_constant_offset: {
+-      enum gl_access_qualifier access = nir_intrinsic_access(instr);
+-      const char *type = msl_type_for_def(ctx->types, &instr->def);
+-      const char *qualifier = global_access_qualifier(ctx, access);
+-      if (access & ACCESS_ATOMIC) {
+-         assert(instr->num_components == 1u &&
+-                "We can only do single component with atomics");
+-         P(ctx, "atomic_load_explicit((%s atomic_%s*)(", qualifier, type);
+-         src_to_msl(ctx, &instr->src[0]);
+-         P(ctx, "+");
+-         src_to_msl(ctx, &instr->src[1]);
+-         P(ctx, ", memory_order_relaxed);\n");
+-      } else {
+-         src_to_packed_load_offset(ctx, &instr->src[0], &instr->src[1],
+-                                   qualifier,
+-                                   msl_type_for_def(ctx->types, &instr->def),
+-                                   instr->def.num_components);
+-      }
++      src_to_packed_load_offset(ctx, &instr->src[0], &instr->src[1], "constant",
++                                msl_type_for_def(ctx->types, &instr->def),
++                                instr->def.num_components);
+       P(ctx, ";\n");
+       break;
+    }

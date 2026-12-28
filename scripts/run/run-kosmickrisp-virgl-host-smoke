@@ -1,0 +1,45 @@
+#!/bin/sh
+# Verify that the rebuilt KosmicKrisp ICD also initializes Portwyn's native
+# VirGL/Venus host renderer. Host-only: no guest disk,
+# presentation window, or fallback renderer is involved.
+set -eu
+
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+runtime_dir=${PORTWYN_KOSMICKRISP_RUNTIME_DIR:-"$project_dir/build/runtime/kosmickrisp"}
+driver="$runtime_dir/lib/libvulkan_kosmickrisp.dylib"
+spirv_tools="$runtime_dir/lib/libSPIRV-Tools.dylib"
+loader_dir=${PORTWYN_KOSMICKRISP_LOADER_DIR:-"$runtime_dir/loader"}
+manifest="$runtime_dir/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+build_dir=${PORTWYN_HOST_VIRGL_BUILD_ROOT:-"$project_dir/build/upstream/virglrenderer/build-portwyn"}
+dxmt="$project_dir/build/runtime/dxmt/lib/libdxmt-native.dylib"
+lib_dir="$build_dir/src"
+server="$build_dir/server/virgl_render_server"
+
+test -f "$driver" || { printf '%s\n' 'missing KosmicKrisp driver; run scripts/build/host/build-kosmickrisp-host' >&2; exit 1; }
+test -f "$spirv_tools" || { printf '%s\n' 'missing KosmicKrisp SPIR-V Tools dependency' >&2; exit 1; }
+test -f "$lib_dir/libvirglrenderer.1.dylib" || { printf '%s\n' 'missing pinned VirGL renderer' >&2; exit 1; }
+test -x "$server" || { printf '%s\n' 'missing pinned VirGL render server' >&2; exit 1; }
+
+cd "$project_dir"
+PORTWYN_KOSMICKRISP_LOADER_DIR="$loader_dir" scripts/run/run-kosmickrisp-host-smoke
+PORTWYN_VIRGL_LIB_DIR="$lib_dir" \
+    cargo build -p portwyn-vmm -p portwyn-cli --features portwyn-vmm/venus
+
+VIRGL_VULKAN_LIBRARY="$loader_dir/lib/libvulkan.1.dylib" \
+VK_DRIVER_FILES="$manifest" \
+MESA_KK_EXPERIMENTAL=custom_border \
+NPT_BACKEND=dxmt \
+NPT_D3D11_LIBRARY_PATH="$dxmt" \
+NPT_DXGI_LIBRARY_PATH="$dxmt" \
+RENDER_SERVER_EXEC_PATH="$server" \
+DYLD_LIBRARY_PATH="$loader_dir/lib:$runtime_dir/lib:$lib_dir:$project_dir/build/runtime/epoxy/lib:$project_dir/build/runtime/dxmt/lib" \
+    target/debug/portwyn-vmm venus-host-smoke
+
+target/debug/portwyn host audit \
+    target/debug/portwyn-vmm \
+    "$loader_dir/lib/libvulkan.1.dylib" \
+    "$lib_dir/libvirglrenderer.1.dylib" \
+    "$server" \
+    "$driver" \
+    "$spirv_tools" \
+    "$project_dir/build/runtime/epoxy/lib/libepoxy.0.dylib"

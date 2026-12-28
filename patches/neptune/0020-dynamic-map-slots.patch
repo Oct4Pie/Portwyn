@@ -1,0 +1,179 @@
+Subject: neptune: track the first texture upload and reuse finished map slots
+
+Base: osy/virtio-win-mesa 9af316b3d8690c6f8a3026e4e88bd8035362d0b1 after 0019.
+Upstream: osy/virtio-win-mesa f346974293 fixes the first part on top of a new
+slot tracker, which this pin lacks. Main still has the second fault.
+https://github.com/osy/virtio-win-mesa/commit/f346974293
+
+The Unmap of a dynamic texture's first Map left its slot marked free, so the
+next Map could overwrite it before the host had copied it.
+A slot stayed marked in use until all 8 existed. Take the next one when the host
+is done with it, so fewer copies stay allocated.
+
+diff --git a/src/virtio/neptune/npt_overrides_d3d11_context.c b/src/virtio/neptune/npt_overrides_d3d11_context.c
+index b723c58..fd187fd 100644
+--- a/src/virtio/neptune/npt_overrides_d3d11_context.c
++++ b/src/virtio/neptune/npt_overrides_d3d11_context.c
+@@ -75,7 +75,7 @@ ctx_Map_buffer(void *self, struct npt_d3d11_buffer *b, UINT Subresource,
+        MapType == D3D11_MAP_WRITE_NO_OVERWRITE) {
+       const uint32_t flags = npt_d3d11_map_to_access_flags(MapType);
+       if (MapType == D3D11_MAP_WRITE_DISCARD)
+-         npt_d3d11_buffer_rotate_slot(b);
++         npt_d3d11_buffer_rotate_slot(b, npt_com_self_ring(self));
+       const uint32_t byte_width = npt_d3d11_buffer_get_byte_width(b);
+       pMappedResource->pData =
+          npt_d3d11_buffer_slot_ptr(b, npt_d3d11_buffer_get_current_slot(b));
+@@ -143,7 +143,7 @@ ctx_Map_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource,
+                                                      cached_rp, cached_dp);
+       if (byte_size && byte_size <= per_slot) {
+          if (MapType == D3D11_MAP_WRITE_DISCARD)
+-            npt_d3d11_texture_rotate_slot(t);
++            npt_d3d11_texture_rotate_slot(t, npt_com_self_ring(self));
+          const uint32_t slot = npt_d3d11_texture_get_current_slot(t);
+          pMappedResource->pData = npt_d3d11_texture_slot_ptr(t, slot);
+          pMappedResource->RowPitch = cached_rp;
+@@ -242,28 +242,19 @@ ctx_Unmap_texture(void *self, struct npt_d3d11_texture *t)
+    const uint32_t access_flags = npt_d3d11_texture_get_last_map_access_flags(t);
+    const uint32_t slot = npt_d3d11_texture_get_current_slot(t);
+ 
++   /* A dynamic texture's first Map is a sync one (access_flags=0), and the
++    * host copies out of its slot after this returns just the same. */
+    uint32_t seqno = 0;
+-   if (access_flags) {
+-      npt_dispatch_resource_unmap_seqno(ring,
+-         ((struct npt_com_base *)self)->base.id,
+-         ((struct npt_com_base *)t)->base.id,
+-         npt_d3d11_texture_get_last_map_subresource(t),
+-         npt_d3d11_texture_get_slot_shmem_res_id(t, slot),
+-         npt_d3d11_texture_get_last_map_byte_size(t),
+-         /*shmem_offset=*/npt_d3d11_texture_slot_offset(t, slot),
+-         access_flags,
+-         &seqno);
+-      npt_d3d11_texture_mark_slot_submitted(t, slot, seqno, ring);
+-   } else {
+-      npt_dispatch_resource_unmap(ring,
+-         ((struct npt_com_base *)self)->base.id,
+-         ((struct npt_com_base *)t)->base.id,
+-         npt_d3d11_texture_get_last_map_subresource(t),
+-         npt_d3d11_texture_get_slot_shmem_res_id(t, slot),
+-         npt_d3d11_texture_get_last_map_byte_size(t),
+-         /*shmem_offset=*/npt_d3d11_texture_slot_offset(t, slot),
+-         /*access_flags=*/0);
+-   }
++   npt_dispatch_resource_unmap_seqno(ring,
++      ((struct npt_com_base *)self)->base.id,
++      ((struct npt_com_base *)t)->base.id,
++      npt_d3d11_texture_get_last_map_subresource(t),
++      npt_d3d11_texture_get_slot_shmem_res_id(t, slot),
++      npt_d3d11_texture_get_last_map_byte_size(t),
++      /*shmem_offset=*/npt_d3d11_texture_slot_offset(t, slot),
++      access_flags,
++      &seqno);
++   npt_d3d11_texture_mark_slot_submitted(t, slot, seqno, ring);
+ 
+    npt_d3d11_texture_clear_mapped_state(t);
+ }
+diff --git a/src/virtio/neptune/npt_resource.c b/src/virtio/neptune/npt_resource.c
+index 1cc7895..89cac57 100644
+--- a/src/virtio/neptune/npt_resource.c
++++ b/src/virtio/neptune/npt_resource.c
+@@ -221,7 +221,8 @@ npt_d3d_map_ring_fini(struct npt_d3d_map_ring *r)
+ }
+ 
+ uint32_t
+-npt_d3d_map_ring_rotate_slot(struct npt_d3d_map_ring *r)
++npt_d3d_map_ring_rotate_slot(struct npt_d3d_map_ring *r,
++                             const struct npt_ring *ring)
+ {
+    if (!r->aligned_slot_size)
+       return 0;
+@@ -229,6 +230,14 @@ npt_d3d_map_ring_rotate_slot(struct npt_d3d_map_ring *r)
+    const uint32_t cnt = r->active_count;
+    const uint32_t next = cnt ? (r->current_slot + 1u) % cnt : 0u;
+ 
++   /* The host may have consumed the wrap-around slot already.  Ask only the
++    * caller's own ring: a slot's last ring can be gone by now. */
++   if (cnt && r->slots[next].in_flight && r->slots[next].pending_ring == ring &&
++       npt_ring_seqno_passed(ring, r->slots[next].pending_seqno)) {
++      r->slots[next].in_flight = false;
++      r->slots[next].pending_ring = NULL;
++   }
++
+    /* Fast path: the wrap-around slot is already free. */
+    if (cnt && !r->slots[next].in_flight) {
+       r->current_slot = next;
+@@ -243,10 +252,10 @@ npt_d3d_map_ring_rotate_slot(struct npt_d3d_map_ring *r)
+ 
+    /* At cap (or grow failed): block on the wrap-around slot. */
+    if (r->slots[next].in_flight) {
+-      struct npt_ring *ring = r->slots[next].pending_ring
++      struct npt_ring *pending = r->slots[next].pending_ring
+          ? r->slots[next].pending_ring
+          : r->com->base.device->ring;
+-      npt_ring_wait_seqno(ring, r->slots[next].pending_seqno);
++      npt_ring_wait_seqno(pending, r->slots[next].pending_seqno);
+       r->slots[next].in_flight = false;
+       r->slots[next].pending_ring = NULL;
+    }
+@@ -397,10 +406,11 @@ npt_d3d11_buffer_set_current_slot(struct npt_d3d11_buffer *b, uint32_t slot)
+ }
+ 
+ uint32_t
+-npt_d3d11_buffer_rotate_slot(struct npt_d3d11_buffer *b)
++npt_d3d11_buffer_rotate_slot(struct npt_d3d11_buffer *b,
++                             const struct npt_ring *ring)
+ {
+    struct npt_d3d11_buffer_aux *aux = buf_aux(b);
+-   return aux ? npt_d3d_map_ring_rotate_slot(&aux->map_ring) : 0;
++   return aux ? npt_d3d_map_ring_rotate_slot(&aux->map_ring, ring) : 0;
+ }
+ 
+ void
+@@ -1028,10 +1038,11 @@ void *npt_d3d11_texture_slot_ptr(const struct npt_d3d11_texture *t, uint32_t slo
+    return aux ? npt_d3d_map_ring_slot_ptr(&aux->map_ring, slot) : NULL;
+ }
+ 
+-uint32_t npt_d3d11_texture_rotate_slot(struct npt_d3d11_texture *t)
++uint32_t npt_d3d11_texture_rotate_slot(struct npt_d3d11_texture *t,
++                                       const struct npt_ring *ring)
+ {
+    struct npt_d3d11_texture_aux *aux = tex_aux(t);
+-   return aux ? npt_d3d_map_ring_rotate_slot(&aux->map_ring) : 0;
++   return aux ? npt_d3d_map_ring_rotate_slot(&aux->map_ring, ring) : 0;
+ }
+ 
+ void npt_d3d11_texture_mark_slot_submitted(struct npt_d3d11_texture *t,
+diff --git a/src/virtio/neptune/npt_resource.h b/src/virtio/neptune/npt_resource.h
+index 50d2d22..449138c 100644
+--- a/src/virtio/neptune/npt_resource.h
++++ b/src/virtio/neptune/npt_resource.h
+@@ -96,7 +96,8 @@ npt_d3d_map_ring_slot_res_id(const struct npt_d3d_map_ring *r, uint32_t slot)
+ /* Try the next slot in the ring; if it's in flight, grow up to
+  * NPT_D3D_MAP_SLOT_MAX before falling back to blocking on
+  * pending_seqno. */
+-uint32_t npt_d3d_map_ring_rotate_slot(struct npt_d3d_map_ring *r);
++uint32_t npt_d3d_map_ring_rotate_slot(struct npt_d3d_map_ring *r,
++                                      const struct npt_ring *ring);
+ 
+ void npt_d3d_map_ring_mark_slot_submitted(struct npt_d3d_map_ring *r,
+                                           uint32_t slot, uint32_t seqno,
+@@ -134,7 +135,8 @@ void *npt_d3d11_buffer_slot_ptr(const struct npt_d3d11_buffer *b,
+ uint32_t npt_d3d11_buffer_get_current_slot(const struct npt_d3d11_buffer *b);
+ void npt_d3d11_buffer_set_current_slot(struct npt_d3d11_buffer *b,
+                                        uint32_t slot);
+-uint32_t npt_d3d11_buffer_rotate_slot(struct npt_d3d11_buffer *b);
++uint32_t npt_d3d11_buffer_rotate_slot(struct npt_d3d11_buffer *b,
++                                      const struct npt_ring *ring);
+ void npt_d3d11_buffer_mark_slot_submitted(struct npt_d3d11_buffer *b,
+                                           uint32_t slot, uint32_t seqno,
+                                           struct npt_ring *ring);
+@@ -219,7 +221,8 @@ uint32_t npt_d3d11_texture_slot_offset(const struct npt_d3d11_texture *t,
+                                        uint32_t slot);
+ void *npt_d3d11_texture_slot_ptr(const struct npt_d3d11_texture *t,
+                                  uint32_t slot);
+-uint32_t npt_d3d11_texture_rotate_slot(struct npt_d3d11_texture *t);
++uint32_t npt_d3d11_texture_rotate_slot(struct npt_d3d11_texture *t,
++                                       const struct npt_ring *ring);
+ void npt_d3d11_texture_mark_slot_submitted(struct npt_d3d11_texture *t,
+                                            uint32_t slot, uint32_t seqno,
+                                            struct npt_ring *ring);

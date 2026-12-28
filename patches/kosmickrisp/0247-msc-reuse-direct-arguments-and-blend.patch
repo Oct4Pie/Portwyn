@@ -1,0 +1,44 @@
+Subject: [PATCH] kk: reuse equal MSC direct arguments and encoder blend color
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0246
+
+Reuse the last immutable direct draw argument upload when all five
+words match. kk_msc_release_cmd clears the pointer before pool reuse.
+Keep indirect arguments and all argument table writes on their old path.
+Compare all four blend constants before sending them to Metal again.
+A new encoder clears msc_blend_valid. Keep full writes in verify modes.
+
+Checked Mesa c13ab2b3e7ba on 2026-12-15. Local MSC path only.
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14209
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/41842
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/38325
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45831
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -4129,7 +4129,9 @@
+                   draw_data.index.el_size_B ? 0 : draw_data.vertex_offset,
+                   draw_data.index.el_size_B ? draw_data.vertex_offset : draw_data.grid.size.z,
+                   draw_data.grid.size.z};
+-               if (kk_arg_shadow_mode() == 1 && cmd->msc_args_gpu &&
++               /* The uploaded arguments are immutable until command reset.
++                * FirstIndex is in the index address, not this record. */
++               if (kk_arg_shadow_mode() != 2 && cmd->msc_args_gpu &&
+                    !memcmp(cmd->msc_args_values, values, sizeof(values))) {
+                   args = cmd->msc_args_gpu;
+                } else {
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -4622,7 +4622,9 @@
+    if (shader != original)
+       mtl_render_set_pipeline_state(cmd->metal.render, shader->pipeline.gfx.render);
+    const float *blend = cmd->vk.dynamic_graphics_state.cb.blend_constants;
+-   if (kk_arg_shadow_mode() != 1 || skip_mode == 2 || !cmd->msc_blend_valid ||
++   /* Encoder creation invalidates this value. Pipeline changes do not
++    * overwrite the encoder's blend color. */
++   if (kk_arg_shadow_mode() == 2 || skip_mode == 2 || !cmd->msc_blend_valid ||
+        memcmp(cmd->msc_blend, blend, sizeof(cmd->msc_blend))) {
+       [(id<MTL4RenderCommandEncoder>)cmd->metal.render setBlendColorRed:blend[0]
+          green:blend[1] blue:blend[2] alpha:blend[3]];

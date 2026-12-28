@@ -1,0 +1,23 @@
+Subject: Skip profiler blocks when no trace is open
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0046
+Upstream: https://github.com/FEX-Emu/FEX/issues/6133 (closed by PR 6134, which makes
+the clock read cheaper; main still reports it as active). 
+
+The GPUVis backend always said that it was active, so each compiled block read
+the clock and formatted text for nothing.
+
+diff --git a/FEXCore/Source/Utils/Profiler.cpp b/FEXCore/Source/Utils/Profiler.cpp
+index cfb9d7f..56e2be9 100644
+--- a/FEXCore/Source/Utils/Profiler.cpp
++++ b/FEXCore/Source/Utils/Profiler.cpp
+@@ -239,8 +239,7 @@ void PostForkAction(bool IsChild) {
+ 
+ bool IsActive() {
+ #if FEXCORE_PROFILER_BACKEND == FEXCORE_PROFILER_BACKEND_GPUVIS
+-  // Always active
+-  return true;
++  return GPUVis::TraceFD != -1;
+ #elif FEXCORE_PROFILER_BACKEND == FEXCORE_PROFILER_BACKEND_TRACY
+   // Active if previously enabled
+   return Tracy::Enable;

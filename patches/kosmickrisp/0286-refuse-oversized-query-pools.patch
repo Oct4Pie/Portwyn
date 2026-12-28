@@ -1,0 +1,24 @@
+Subject: kk: refuse an occlusion query pool that can't fit
+
+Creation filled the remaining heap chunks, which stay with the device, before it
+failed. Check the size first.
+
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 with Portwyn through 0285.
+
+diff --git a/src/kosmickrisp/vulkan/kk_query_table.c b/src/kosmickrisp/vulkan/kk_query_table.c
+--- a/src/kosmickrisp/vulkan/kk_query_table.c
++++ b/src/kosmickrisp/vulkan/kk_query_table.c
+@@ -357,6 +357,13 @@ kk_oq_heap_alloc(struct kk_device *dev, struct kk_oq_heap *heap,
+       uint32_t available = 0;
+       for (uint32_t c = 0; c < heap->chunk_count; c++)
+          available += kk_oq_chunk_available(heap->chunks[c]);
++      /* Chunks stay with the device, so don't add any that can't help. */
++      if (available + (uint64_t)(KK_OQ_MAX_CHUNKS - heap->chunk_count) *
++                         KK_OQ_CHUNK_QUERIES < count) {
++         *why = "more occlusion queries than the device has left";
++         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         goto unlock;
++      }
+       while (available < count) {
+          result = kk_oq_heap_add_chunk_locked(dev, heap, why);
+          if (result != VK_SUCCESS)

@@ -1,0 +1,77 @@
+{
+  "labels": {
+    "sessions": "Sessions",
+    "sources": "Daily senders",
+    "worked": "Worked",
+    "days": "Days",
+    "runs_share": "Games that mostly work",
+    "tested_games": "Tested games",
+    "frame_rate_bands": "Games by typical fps",
+    "frame_rate_band": "Typical frame rate",
+    "base_band": "Game fps",
+    "displayed_band": "Displayed fps",
+    "frame_rate_limit": "Frame rate",
+    "frame_generation_method": "Frame generation",
+    "upscaling_mode": "Upscaling",
+    "one_percent_low_band": "1% low",
+    "hitches_per_10_minutes": "Hitches",
+    "time_to_first_frame_band": "Time to first frame",
+    "tier": "Mac",
+    "hours_played": "Hours played",
+    "share": "Share of sessions",
+    "status": "Result",
+    "last_tested": "Last tested",
+    "version": "Portwyn version",
+    "macs": "Macs",
+    "routes": "Graphics",
+    "apis": "Graphics API",
+    "rating": "Rating",
+    "code": "Windows error"
+  },
+  "percent": ["worked", "runs_share", "share"],
+  "keyed": {
+    "ratings": {
+      "labels": {"perfect": "Works well", "playable": "Playable", "issues": "Has issues", "broken": "Doesn’t run"},
+      "value": "count"
+    },
+    "failures": {
+      "labels": {"crash": "Crash", "hang": "Hang", "failed-launch": "Couldn’t start", "renderer": "Graphics stopped"},
+      "value": "share"
+    }
+  },
+  "routes": {
+    "composed": "Per-program graphics",
+    "opengl-zink-kosmickrisp": "OpenGL (Zink) · KosmicKrisp",
+    "opengl-zink-moltenvk": "OpenGL (Zink) · MoltenVK",
+    "opengl-virgl": "OpenGL · VirGL",
+    "wined3d-gl": "WineD3D · VirGL",
+    "llvmpipe": "OpenGL · Software",
+    "lavapipe": "Vulkan · Software"
+  },
+  "apis": {"d3d8": "Direct3D 8", "d3d9": "Direct3D 9", "d3d10": "Direct3D 10", "d3d11": "Direct3D 11", "d3d12": "Direct3D 12", "opengl": "OpenGL", "vulkan": "Vulkan"},
+  "windows_errors": {
+    "80000003": "breakpoint",
+    "c0000005": "access violation",
+    "c0000006": "in-page error",
+    "c000001d": "illegal instruction",
+    "c0000094": "integer divide by zero",
+    "c00000fd": "stack overflow",
+    "c0000135": "DLL not found",
+    "c0000142": "DLL failed to start",
+    "c0000374": "heap corruption",
+    "c0000409": "stack buffer overrun",
+    "c0000417": "invalid parameter",
+    "c000041d": "crash in a callback",
+    "e06d7363": "C++ exception"
+  },
+  "cold_draws": {"off": "Off", "skip-until-ready": "Skip until ready", "bounded": "Wait briefly, then skip"},
+  "presentation": {
+    "up-to60": "Up to 60 Hz", "up-to120": "61–120 Hz", "over120": "Over 120 Hz",
+    "display": "Match display", "unlimited": "Unlimited", "fps-30": "30 fps", "fps-40": "40 fps", "fps-60": "60 fps",
+    "off": "Off", "quality": "Quality", "balanced": "Balanced", "performance": "Performance",
+    "metal-fx": "MetalFX", "fsr1": "FSR 1", "nis": "NIS", "portwyn": "Portwyn",
+    "metal-fx-estimated": "MetalFX", "fsr3-estimated": "FSR 3"
+  },
+  "settings": ["sessions", "sources", "worked"],
+  "team": ["status", "last_tested", "version", "worked", "frame_rate_band", "one_percent_low_band", "hitches_per_10_minutes", "rating"]
+}

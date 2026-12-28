@@ -1,0 +1,33 @@
+#!/bin/sh
+# The tests that need Linux and the runtime's own programs, in the image the last
+# runtime build left. The container has no network and goes away afterwards.
+# Arguments name other test modules to run there instead.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+image=${PORTWYN_RUNTIME_IMAGE:-portwyn-runtime-arm64:debian-trixie}
+docker image inspect "$image" >/dev/null 2>&1 || {
+    echo "No $image. Build the runtime first (scripts/build-runtime-guest)." >&2
+    exit 1
+}
+exec docker run --rm --network none -v "$project_dir:/source:ro" \
+    ${PORTWYN_LABWC_BINARY:+-v "$PORTWYN_LABWC_BINARY:/opt/portwyn/labwc-capture-unqualified/bin/labwc:ro"} \
+    "$image" timeout 1800 sh -euc '
+        export PORTWYN_TEST_LABWC=/opt/portwyn/labwc-capture-unqualified/bin/labwc
+        export PORTWYN_TEST_CAPTURE=1 PORTWYN_TEST_XVFB=/usr/bin/Xwayland PORTWYN_DESKTOP_LAUNCHER_TESTS=1
+        export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tools:. XDG_RUNTIME_DIR=/tmp/runtime
+        mkdir -m 700 /work "$XDG_RUNTIME_DIR" /tmp/labwc
+        cd /source && cp -R config guest scripts tools /work && cd /work
+        # Xwayland, standing in for Xvfb, needs a compositor.
+        echo "<labwc_config/>" > /tmp/labwc/rc.xml
+        WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1 \
+            "$PORTWYN_TEST_LABWC" -C /tmp/labwc >/tmp/labwc/log 2>&1 &
+        until test -S "$XDG_RUNTIME_DIR/wayland-0"; do sleep 0.1; done
+        export WAYLAND_DISPLAY=wayland-0
+        failed=0
+        for module; do
+            echo "== $module"
+            python3 -m unittest "$module" || failed=1
+        done
+        exit "$failed"
+    ' tests ${*:-tools.tests.guest.test_labwc_frame tools.tests.guest.test_window_control \
+        tools.tests.guest.test_graphics_prefix}

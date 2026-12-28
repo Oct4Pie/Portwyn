@@ -1,0 +1,1883 @@
+Subject: [PATCH] mesa, nir, util: fixes from Mesa 26.2.5 to 26.2.8
+
+Commits of the 26.2 branch that OpenGL through Zink can reach, without their
+CI and test files:
+
+406850ab util/disk_cache: only subtract an evicted item if unlink succeeded (!45215)
+6b7c2fce util/disk_cache: put guard pages around the index mapping (!45215)
+35fc5ff5 util/disk_cache: return whether evict_lru_item removed a file (!45215)
+85e673eb util/disk_cache: recompute an impossible size counter on open (!45215)
+a9cd4129 util/disk_cache: recompute the size when eviction cannot help (!45215)
+52c12485 util/disk_cache: remove stale .tmp files when recomputing the size (!45215)
+f11d717f st/pbo: skip delete_compute_state for shaders never created (!45215)
+cdbaf5f9 nir/opt_varyings: use nir_src_rewrite when shrinking varying arrays (!45704)
+73ca2362 mesa/st: pass PIPE_IMAGE_ACCESS bits to make_image_handle_resident (!45704)
+7b2a8bee util/queue: remove locked argument from util_queue_kill_threads (!45704)
+aa604dbd util/queue: remove locked argument from util_queue_adjust_num_threads (!45704)
+e7051a74 util/queue: Fix dead-lock between queue_finish and queue_kill_threads (!45704)
+3e392d2b mesa: don't read past the name when matching a resource without its [0] (!45704)
+3914ead4 nir/lower_continue_constructs: preserve phi sources when simplifying loop jumps (!45704)
+974c1234 nir/lower_continue_constructs: preserve SSA dominance across nested exits (!45704)
+9e50d37d st/mesa: pass the edge flag vertex element to the draw module (!45704)
+d1903508 vbo: Fix extra vertex drawn on line loop end after buffer wrap (!45704)
+e0e0955b st/mesa: don't release the shared pixel map view after glDrawPixels (!46186)
+9430d051 st/mesa: add deref sources to the second pixel map lookup (!46186)
+05a01dbc st/mesa: read the b and a pixel maps from the right channels (!46186)
+ba7b89df st/mesa: use a new pixel map texture for each update (!46186)
+d146adb0 nir/opt_access: do not infer ACCESS_CAN_REORDER with shader interlock (!46186)
+5d7830c2 glsl: propagate invariance after lowering (!46186)
+c3f4279a glsl: treat volatile as coherent when translating to nir (!46186)
+896f7c41 nir: use dst_access for the store (!46186)
+dcdbc191 dri: round up the subsampled plane size on dma-buf import (!46186)
+e8a43660 nir: Fix incorrect is_ssa replacement (!46186)
+92a67b75 nir/uub: fix imul by constant with overflow (!46186)
+c4aed3b9 mesa: Handle import fail in ImportMemoryFd/Win32EXT (!46724)
+bf5e46fc mesa: Handle import fail in ImportSemaphoreFd/Win32EXT (!46724)
+5db3db14 mesa: Fix crash in Wait/SignalSemaphoreEXT with null fence (!46724)
+8d9efec2 mesa: don't advertise APIs that are not built (!46724)
+ccbf9492 glsl: Fix linking of various FS inout layout qualifiers pre-GLSL-1.50. (!46724)
+8166ee1e nir/opt_copy_prop_vars: don't create a copies array just to kill nothing (!46724)
+a4216360 nir: use temporary deref paths for alias invalidation (!46724)
+57b99892 nir/range_analysis: fix 8/16bit ishr uub (!46724)
+03753519 egl/wayland: clear back after buffer allocation fails (!46724)
+cdbd5ff9 mesa: read user arrays in glArrayElement when glthread's buffers are bound (!46724)
+19e2786f mesa/st: Do not report multisampling for optional float formats (!46724)
+078aef96 pipe-loader: do not close fds twice (!46724)
+30ab1208 mesa/st: return NULL sampler view for too small texture buffers (!46724)
+2b62e93e util/primconvert: Fix converted index count for primitive restart draws (!46724)
+
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/<number>
+
+Base: Mesa 26.2.3 31e9a6b2e95e and 26.2.4 7b5c29eef7a7, after 0055 or 0054.
+Upstream: all in 26.2.8. Drop it when the guest moves there.
+
+diff --git a/src/compiler/glsl/gl_nir_linker.c b/src/compiler/glsl/gl_nir_linker.c
+index 05e79d7c8..0c2054af2 100644
+--- a/src/compiler/glsl/gl_nir_linker.c
++++ b/src/compiler/glsl/gl_nir_linker.c
+@@ -2322,36 +2322,38 @@ link_fs_inout_layout_qualifiers(struct gl_shader_program *prog,
+    bool origin_upper_left = false;
+    bool pixel_center_integer = false;
+ 
+-   if (linked_shader->Stage != MESA_SHADER_FRAGMENT ||
+-       (prog->GLSL_Version < 150 && !arb_fragment_coord_conventions_enable))
++   if (linked_shader->Stage != MESA_SHADER_FRAGMENT)
+       return;
+ 
+    for (unsigned i = 0; i < num_shaders; i++) {
+       struct gl_shader *shader = shader_list[i];
+-      /* From the GLSL 1.50 spec, page 39:
+-       *
+-       *   "If gl_FragCoord is redeclared in any fragment shader in a program,
+-       *    it must be redeclared in all the fragment shaders in that program
+-       *    that have a static use gl_FragCoord."
+-       */
+-      if ((redeclares_gl_fragcoord && !shader->redeclares_gl_fragcoord &&
+-           shader->uses_gl_fragcoord)
+-          || (shader->redeclares_gl_fragcoord && !redeclares_gl_fragcoord &&
+-              uses_gl_fragcoord)) {
+-             linker_error(prog, "fragment shader defined with conflicting "
+-                         "layout qualifiers for gl_FragCoord\n");
+-      }
+ 
+-      /* From the GLSL 1.50 spec, page 39:
+-       *
+-       *   "All redeclarations of gl_FragCoord in all fragment shaders in a
+-       *    single program must have the same set of qualifiers."
+-       */
+-      if (redeclares_gl_fragcoord && shader->redeclares_gl_fragcoord &&
+-          (shader->origin_upper_left != origin_upper_left ||
+-           shader->pixel_center_integer != pixel_center_integer)) {
+-         linker_error(prog, "fragment shader defined with conflicting "
+-                      "layout qualifiers for gl_FragCoord\n");
++      if (prog->GLSL_Version >= 150 || arb_fragment_coord_conventions_enable) {
++         /* From the GLSL 1.50 spec, page 39:
++         *
++         *   "If gl_FragCoord is redeclared in any fragment shader in a program,
++         *    it must be redeclared in all the fragment shaders in that program
++         *    that have a static use gl_FragCoord."
++         */
++         if ((redeclares_gl_fragcoord && !shader->redeclares_gl_fragcoord &&
++            shader->uses_gl_fragcoord)
++            || (shader->redeclares_gl_fragcoord && !redeclares_gl_fragcoord &&
++               uses_gl_fragcoord)) {
++               linker_error(prog, "fragment shader defined with conflicting "
++                           "layout qualifiers for gl_FragCoord\n");
++         }
++
++         /* From the GLSL 1.50 spec, page 39:
++          *
++          *   "All redeclarations of gl_FragCoord in all fragment shaders in a
++          *    single program must have the same set of qualifiers."
++          */
++         if (redeclares_gl_fragcoord && shader->redeclares_gl_fragcoord &&
++            (shader->origin_upper_left != origin_upper_left ||
++            shader->pixel_center_integer != pixel_center_integer)) {
++            linker_error(prog, "fragment shader defined with conflicting "
++                        "layout qualifiers for gl_FragCoord\n");
++         }
+       }
+ 
+       /* Update the linked shader state.  Note that uses_gl_fragcoord should
+diff --git a/src/compiler/glsl/glsl_parser_extras.cpp b/src/compiler/glsl/glsl_parser_extras.cpp
+index 233981820..ede402a28 100644
+--- a/src/compiler/glsl/glsl_parser_extras.cpp
++++ b/src/compiler/glsl/glsl_parser_extras.cpp
+@@ -2322,6 +2322,9 @@ opt_shader(const struct pipe_screen *screen,
+ 
+    do_vec_index_to_cond_assign(shader->ir);
+ 
++   /* Lowering can introduce temporaries used by invariant or precise outputs. */
++   propagate_invariance(shader->ir);
++
+    validate_ir_tree(shader->ir);
+ }
+ 
+diff --git a/src/compiler/glsl/glsl_to_nir.cpp b/src/compiler/glsl/glsl_to_nir.cpp
+index 454628294..f88679668 100644
+--- a/src/compiler/glsl/glsl_to_nir.cpp
++++ b/src/compiler/glsl/glsl_to_nir.cpp
+@@ -561,8 +561,14 @@ nir_visitor::visit(ir_variable *ir)
+       mem_access |= ACCESS_NON_READABLE;
+    if (ir->data.memory_coherent)
+       mem_access |= ACCESS_COHERENT;
++   /* From the GLSL spec, section 4.10 (Memory Qualifiers):
++    *
++    *    "Since the external source reading or writing a volatile variable
++    *    may be another shader invocation, variables declared as volatile are
++    *    automatically treated as coherent."
++    */
+    if (ir->data.memory_volatile)
+-      mem_access |= ACCESS_VOLATILE;
++      mem_access |= ACCESS_VOLATILE | ACCESS_COHERENT;
+    if (ir->data.memory_restrict)
+       mem_access |= ACCESS_RESTRICT;
+ 
+@@ -585,7 +591,7 @@ nir_visitor::visit(ir_variable *ir)
+             if (field->memory_coherent)
+                mem_access |= ACCESS_COHERENT;
+             if (field->memory_volatile)
+-               mem_access |= ACCESS_VOLATILE;
++               mem_access |= ACCESS_VOLATILE | ACCESS_COHERENT;
+             if (field->memory_restrict)
+                mem_access |= ACCESS_RESTRICT;
+ 
+@@ -930,7 +936,7 @@ deref_get_qualifier(nir_deref_instr *deref)
+          if (field->memory_coherent)
+             qualifiers |= ACCESS_COHERENT;
+          if (field->memory_volatile)
+-            qualifiers |= ACCESS_VOLATILE;
++            qualifiers |= ACCESS_VOLATILE | ACCESS_COHERENT;
+          if (field->memory_restrict)
+             qualifiers |= ACCESS_RESTRICT;
+       }
+diff --git a/src/compiler/nir/nir_lower_continue_constructs.c b/src/compiler/nir/nir_lower_continue_constructs.c
+index 35f2d447d..ff5276630 100644
+--- a/src/compiler/nir/nir_lower_continue_constructs.c
++++ b/src/compiler/nir/nir_lower_continue_constructs.c
+@@ -86,19 +86,47 @@ lower_jump(nir_block *block, struct loop_simplify_state *state)
+    return true;
+ }
+ 
++static bool
++cf_list_ends_in_jump(struct exec_list *cf_list)
++{
++   foreach_list_typed(nir_cf_node, node, node, cf_list) {
++      if (node->type == nir_cf_node_block) {
++         if (nir_block_ends_in_jump(nir_cf_node_as_block(node)))
++            return true;
++      } else if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         if (cf_list_ends_in_jump(&nif->then_list) &&
++             cf_list_ends_in_jump(&nif->else_list))
++            return true;
++      }
++   }
++
++   return false;
++}
++
+ static bool
+ lower_jumps_in_if(nir_if *nif, struct loop_simplify_state *state)
+ {
++   /* Lower phis before jump removal makes more predecessors reachable.
++    * Push their writes up the predecessor tree so newly reachable paths
++    * cannot bypass the definitions used by the writes.
++    */
++   nir_block *next_block = nir_cf_node_cf_tree_next(&nif->cf_node);
++   nir_lower_phis_to_regs_block(next_block, false);
++
+    nir_block *then_block = nir_if_last_then_block(nif);
+    nir_block *else_block = nir_if_last_else_block(nif);
+-   bool then_jumps = nir_block_ends_in_jump(then_block);
+-   bool else_jumps = nir_block_ends_in_jump(else_block);
++   /* A branch leg can also exit through jumps in both sides of a nested if.
++    * Detect this before lowering so following code is moved into the
++    * surviving branch leg before any of its jumps are removed.
++    */
++   bool then_jumps = cf_list_ends_in_jump(&nif->then_list);
++   bool else_jumps = cf_list_ends_in_jump(&nif->else_list);
+ 
+    bool progress = false;
+    progress |= lower_jump(then_block, state);
+    progress |= lower_jump(else_block, state);
+ 
+-   nir_block *next_block = nir_cf_node_cf_tree_next(&nif->cf_node);
+    bool is_empty_block = nir_cf_node_is_last(&next_block->cf_node) &&
+                          exec_list_is_empty(&next_block->instr_list);
+ 
+@@ -119,8 +147,6 @@ lower_jumps_in_if(nir_if *nif, struct loop_simplify_state *state)
+        * to lower and increases control-flow depth.
+        */
+       assert(then_jumps || else_jumps);
+-      /* Lower away potential single-src phis, if there was any. */
+-      nir_lower_phis_to_regs_block(nir_cf_node_cf_tree_next(&nif->cf_node), true);
+       nir_cf_list list;
+       nir_cf_extract(&list, nir_after_cf_node(&nif->cf_node),
+                      nir_after_cf_list(state->cf_list));
+@@ -156,20 +182,17 @@ lower_jumps_in_if(nir_if *nif, struct loop_simplify_state *state)
+    if (!is_empty_block && progress) {
+       /* Predicate following blocks. */
+       nir_cf_list list;
+-      nir_cf_extract(&list, nir_after_cf_node_and_phis(&nif->cf_node),
++      nir_cf_extract(&list, nir_after_cf_node(&nif->cf_node),
+                      nir_after_cf_list(state->cf_list));
+ 
+       if (nif->cf_node.parent != &state->loop->cf_node)
+          nir_cf_list_detach_ssa(&list);
+ 
+-      /* The list might be empty if the only instructions at the merge block are phis. */
+-      if (!exec_list_is_empty(&list.list)) {
+-         state->b->cursor = nir_after_cf_node_and_phis(&nif->cf_node);
+-         nir_if *if_stmt = nir_push_if(state->b, nir_load_reg(state->b, state->jump_flag));
++      state->b->cursor = nir_after_cf_node(&nif->cf_node);
++      nir_if *if_stmt = nir_push_if(state->b, nir_load_reg(state->b, state->jump_flag));
+ 
+-         nir_cf_reinsert(&list, nir_before_cf_list(&if_stmt->else_list));
+-         nir_pop_if(state->b, NULL);
+-      }
++      nir_cf_reinsert(&list, nir_before_cf_list(&if_stmt->else_list));
++      nir_pop_if(state->b, NULL);
+    }
+ 
+    return progress;
+diff --git a/src/compiler/nir/nir_lower_var_copies.c b/src/compiler/nir/nir_lower_var_copies.c
+index 6c5ddc3b0..3e08e4d3a 100644
+--- a/src/compiler/nir/nir_lower_var_copies.c
++++ b/src/compiler/nir/nir_lower_var_copies.c
+@@ -86,7 +86,7 @@ emit_deref_copy_load_store(nir_builder *b,
+ 
+       nir_store_deref_with_access(b, dst_deref,
+                                   nir_load_deref_with_access(b, src_deref, src_access),
+-                                  ~0, src_access);
++                                  ~0, dst_access);
+    }
+ }
+ 
+diff --git a/src/compiler/nir/nir_opt_access.c b/src/compiler/nir/nir_opt_access.c
+index 2228e6534..5a9ebaf81 100644
+--- a/src/compiler/nir/nir_opt_access.c
++++ b/src/compiler/nir/nir_opt_access.c
+@@ -31,6 +31,7 @@
+  *   - Either there are no writes, or ACCESS_NON_WRITEABLE is set. In either
+  *     case there are no writes to the underlying memory.
+  *   - ACCESS_VOLATILE is not set.
++ *   - fragment shader interlock is not used.
+  *
+  * If these conditions are true, then image and buffer reads may be treated as
+  * if they were uniform buffer reads, i.e. they may be arbitrarily moved,
+@@ -49,6 +50,7 @@ struct access_state {
+    nir_variable_mode make_available_shader_call_or_gt;
+    nir_variable_mode make_visible_shader_call_or_gt;
+    bool has_calls;
++   bool has_interlock;
+ };
+ 
+ static void
+@@ -179,6 +181,11 @@ gather_intrinsic(struct access_state *state, nir_intrinsic_instr *instr)
+       state->has_calls = true;
+       break;
+ 
++   case nir_intrinsic_begin_invocation_interlock:
++   case nir_intrinsic_end_invocation_interlock:
++      state->has_interlock = true;
++      break;
++
+    default:
+       break;
+    }
+@@ -276,7 +283,12 @@ update_access(struct access_state *state, nir_intrinsic_instr *instr, nir_variab
+       access |= ACCESS_NON_WRITEABLE;
+    if (is_memory_writeonly)
+       access |= ACCESS_NON_READABLE;
+-   if (!(access & ACCESS_VOLATILE) && is_memory_readonly)
++
++   /* With fragment shader interlock, memory not written by this shader can
++    * still be written by overlapping fragment invocations (e.g. from other
++    * draws) and it shouldn't be re-ordered.
++    */
++   if (!(access & ACCESS_VOLATILE) && is_memory_readonly && !state->has_interlock)
+       access |= ACCESS_CAN_REORDER;
+ 
+    bool progress = nir_intrinsic_access(instr) != access;
+diff --git a/src/compiler/nir/nir_opt_copy_prop_vars.c b/src/compiler/nir/nir_opt_copy_prop_vars.c
+index f05f6c7cc..6559b6c8f 100644
+--- a/src/compiler/nir/nir_opt_copy_prop_vars.c
++++ b/src/compiler/nir/nir_opt_copy_prop_vars.c
+@@ -93,6 +93,8 @@ static void
+ value_set_ssa_components(struct value *value, nir_def *def,
+                          unsigned num_components)
+ {
++   if (!value->is_ssa)
++      memset(&value->ssa, 0, sizeof(value->ssa));
+    value->is_ssa = true;
+    for (unsigned i = 0; i < num_components; i++) {
+       value->ssa.def[i] = def;
+@@ -508,6 +510,16 @@ lookup_entry_and_kill_aliases_copy_array(struct copy_prop_var_state *state,
+                                          bool *entry_removed)
+ {
+    util_dynarray_foreach_reverse(copies_array, struct copy_entry, iter) {
++      if (!iter->src.is_ssa) {
++         /* If this write aliases the source of some entry, get rid of it */
++         nir_deref_compare_result result =
++            nir_compare_derefs_and_paths(state->mem_ctx, &iter->src.deref, deref);
++         if (result & nir_derefs_may_alias_bit) {
++            copy_entry_remove(copies_array, iter, entry);
++            continue;
++         }
++      }
++
+       nir_deref_compare_result comp =
+          nir_compare_derefs_and_paths(state->mem_ctx, &iter->dst, deref);
+ 
+@@ -581,18 +593,21 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
+       /*
+        * Fast path for regular variables: different variables can't alias
+        * each other's destinations, so only the same-variable bucket needs
+-       * the full dst+src check.
++       * the full dst+src check.  Don't create a bucket for a variable we
++       * aren't tracking, there is nothing in it to kill.
+        */
+-      struct copies_dynarray *cpda =
+-         copies_array_for_var(state, copies, write_var);
+-      struct util_dynarray *copies_array = &cpda->arr;
++      struct hash_entry *ht_entry =
++         _mesa_hash_table_search(&copies->ht, write_var);
++      if (ht_entry) {
++         struct copies_dynarray *cpda =
++            get_copies_array_from_ht_entry(state, copies, ht_entry);
+ 
+-      lookup_entry_and_kill_aliases_copy_array(state, copies_array, deref,
+-                                               write_mask, remove_entry,
+-                                               &entry, &entry_removed);
++         lookup_entry_and_kill_aliases_copy_array(state, &cpda->arr, deref,
++                                                  write_mask, remove_entry,
++                                                  &entry, &entry_removed);
+ 
+-      if (copies_array->size == 0) {
+-         _mesa_hash_table_remove_key(&copies->ht, deref->_path->path[0]->var);
++         if (cpda->arr.size == 0)
++            _mesa_hash_table_remove(&copies->ht, ht_entry);
+       }
+ 
+       /*
+@@ -631,7 +646,17 @@ kill_aliases(struct copy_prop_var_state *state,
+ {
+    /* TODO: Take into account the write_mask. */
+ 
+-   lookup_entry_and_kill_aliases(state, copies, deref, write_mask, true);
++   nir_deref_path path;
++   nir_deref_and_path tmp = *deref;
++   if (!tmp._path) {
++      nir_deref_path_init(&path, tmp.instr, NULL);
++      tmp._path = &path;
++   }
++
++   lookup_entry_and_kill_aliases(state, copies, &tmp, write_mask, true);
++
++   if (!deref->_path)
++      nir_deref_path_finish(&path);
+ }
+ 
+ static struct copy_entry *
+@@ -684,6 +709,8 @@ value_set_from_value(struct value *value, const struct value *from,
+ 
+    if (from->is_ssa) {
+       /* Clear value if it was being used as non-SSA. */
++      if (!value->is_ssa)
++         memset(&value->ssa, 0, sizeof(value->ssa));
+       value->is_ssa = true;
+       /* Only overwrite the written components */
+       for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
+@@ -765,6 +792,7 @@ load_from_ssa_entry_value(struct copy_prop_var_state *state,
+    }
+ 
+    *value = entry->src;
++   assert(value->is_ssa);
+ 
+    const struct glsl_type *type = entry->dst.instr->type;
+    unsigned num_components = glsl_get_vector_elements(type);
+@@ -1002,6 +1030,12 @@ invalidate_copies_for_cf_node(struct copy_prop_var_state *state,
+ static void
+ print_value(struct value *value, unsigned num_components)
+ {
++   if (!value->is_ssa) {
++      printf(" %s ", glsl_get_type_name(value->deref.instr->type));
++      nir_print_deref(value->deref.instr, stdout);
++      return;
++   }
++
+    bool same_ssa = true;
+    for (unsigned i = 0; i < num_components; i++) {
+       if (value->ssa.component[i] != i ||
+diff --git a/src/compiler/nir/nir_opt_varyings.c b/src/compiler/nir/nir_opt_varyings.c
+index e7eac190c..0e4ddbe5e 100644
+--- a/src/compiler/nir/nir_opt_varyings.c
++++ b/src/compiler/nir/nir_opt_varyings.c
+@@ -2407,7 +2407,7 @@ remove_dead_varyings(struct linkage_info *linkage,
+                            assert(elem == 0);
+ 
+                            b->cursor = nir_before_instr(&load->instr);
+-                           *offset_src = nir_src_for_ssa(nir_imm_int(b, 0));
++                           nir_src_rewrite(offset_src, nir_imm_int(b, 0));
+ 
+                            /* Reduce the number of slots to 1. */
+                            nir_io_semantics sem =
+@@ -2508,7 +2508,7 @@ remove_dead_varyings(struct linkage_info *linkage,
+                         nir_if *if_eq =
+                            nir_push_if(b, nir_ieq_imm(b, offset.def,
+                                                       direct_index));
+-                        *offset_src = nir_src_for_ssa(nir_imm_int(b, 0));
++                        nir_src_rewrite(offset_src, nir_imm_int(b, 0));
+                         nir_instr_move(b->cursor, &store->instr);
+                         b->cursor = nir_after_instr(&store->instr);
+                         nir_pop_if(b, if_eq);
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+index 29f5bf7da..4de742e5d 100644
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -1812,6 +1812,38 @@ get_intrinsic_uub(struct analysis_state *state, struct scalar_query q, uint32_t
+    }
+ }
+ 
++static uint32_t uub_iadd(uint32_t max, uint32_t x, uint32_t y)
++{
++   return MIN2((uint64_t)x + y, max);
++}
++
++static uint32_t uub_shl_const(unsigned bit_size, uint32_t max, uint32_t x, uint32_t C)
++{
++   C &= (bit_size - 1);
++   if (util_last_bit(x) + C > bit_size)
++      return (max << C) & max;
++   return x << C;
++}
++
++static uint32_t uub_imul_const(unsigned bit_size, uint32_t max, uint32_t x, uint32_t C)
++{
++   /* TODO: This is just a conservative approximation. For example:
++    * x=2 and C=129 would have a uub of 130 instead of 129.
++    */
++   uint32_t res = 0;
++
++   while (C) {
++      unsigned b = util_last_bit(C) - 1;
++      C &= ~(1u << b);
++
++      res = uub_iadd(max, res, uub_shl_const(bit_size, max, x, b));
++      /* Because we're scanning the bits in reverse, we know what the low bits are. */
++      res &= ~bitmask(b);
++   }
++
++   return res;
++}
++
+ static void
+ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *result, const uint32_t *src)
+ {
+@@ -1931,18 +1963,18 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
+       break;
+    }
+    case nir_op_imul: {
+-      if (src[0] == 0 || (src[0] * src[1]) / src[0] == src[1]) /* check overflow */
+-         *result = src[0] * src[1];
+-      *result = MIN2(*result, max);
+-
+       nir_scalar src0_scalar = nir_scalar_chase_alu_src(q.scalar, 0);
+       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
+       if (nir_scalar_is_const(src0_scalar)) {
+          uint32_t const_val = nir_scalar_as_uint(src0_scalar);
+-         *result = const_val ? MIN2(*result, max / const_val * const_val) : 0;
++         *result = uub_imul_const(q.scalar.def->bit_size, max, src[1], const_val);
+       } else if (nir_scalar_is_const(src1_scalar)) {
+          uint32_t const_val = nir_scalar_as_uint(src1_scalar);
+-         *result = const_val ? MIN2(*result, max / const_val * const_val) : 0;
++         *result = uub_imul_const(q.scalar.def->bit_size, max, src[0], const_val);
++      } else {
++         if (src[0] == 0 || (src[0] * src[1]) / src[0] == src[1]) /* check overflow */
++            *result = src[0] * src[1];
++         *result = MIN2(*result, max);
+       }
+       break;
+    }
+@@ -1958,7 +1990,7 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
+    case nir_op_ishr: {
+       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
+       uint32_t mask = q.scalar.def->bit_size - 1u;
+-      if (src[0] <= 2147483647 && nir_scalar_is_const(src1_scalar))
++      if (src[0] <= bitmask(mask) && nir_scalar_is_const(src1_scalar))
+          *result = src[0] >> (nir_scalar_as_uint(src1_scalar) & mask);
+       else
+          *result = src[0];
+diff --git a/src/egl/drivers/dri2/platform_wayland.c b/src/egl/drivers/dri2/platform_wayland.c
+index cdc790bf5..00b0f4ff2 100644
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -1334,7 +1334,7 @@ get_back_bo(struct dri2_egl_surface *dri2_surf,
+    if (dri2_surf->base.ProtectedContent) {
+       /* Protected buffers can't be read from another GPU */
+       if (dri2_dpy->fd_render_gpu != dri2_dpy->fd_display_gpu)
+-         return -1;
++         goto fail;
+       use_flags |= __DRI_IMAGE_USE_PROTECTED;
+    }
+ 
+@@ -1402,7 +1402,7 @@ get_back_bo(struct dri2_egl_surface *dri2_surf,
+                         close(buffer_fds[i]);
+                   } while (--i >= 0);
+                   dri2_destroy_image(linear_copy_display_gpu_image);
+-                  return -1;
++                  goto fail;
+                }
+             }
+ 
+@@ -1415,7 +1415,7 @@ get_back_bo(struct dri2_egl_surface *dri2_surf,
+                      close(buffer_fds[i]);
+                } while (--i >= 0);
+                dri2_destroy_image(linear_copy_display_gpu_image);
+-               return -1;
++               goto fail;
+             }
+ 
+             /* The linear buffer was created in the display GPU's vram, so we
+@@ -1449,7 +1449,7 @@ get_back_bo(struct dri2_egl_surface *dri2_surf,
+       }
+ 
+       if (dri2_surf->back->linear_copy == NULL)
+-         return -1;
++         goto fail;
+    }
+ 
+    if (dri2_surf->back->dri_image == NULL) {
+@@ -1469,12 +1469,16 @@ get_back_bo(struct dri2_egl_surface *dri2_surf,
+    }
+ 
+    if (dri2_surf->back->dri_image == NULL)
+-      return -1;
++      goto fail;
+ 
+    loader_wayland_buffer_set_flow(&dri2_surf->back->wayland_buffer, flow);
+    dri2_surf->back->locked = true;
+ 
+    return 0;
++
++fail:
++   dri2_surf->back = NULL;
++   return -1;
+ }
+ 
+ static void
+diff --git a/src/gallium/auxiliary/indices/u_primconvert.c b/src/gallium/auxiliary/indices/u_primconvert.c
+index 3e6afc92b..52a29ba3a 100644
+--- a/src/gallium/auxiliary/indices/u_primconvert.c
++++ b/src/gallium/auxiliary/indices/u_primconvert.c
+@@ -120,6 +120,7 @@ primconvert_init_draw(struct primconvert_context *pc,
+    unsigned ib_offset;
+    unsigned total_index_count = draws->count;
+    void *rewrite_buffer = NULL;
++   bool ret = false;
+ 
+    struct pipe_draw_start_count_bias draw = draws[0];
+ 
+@@ -191,12 +192,9 @@ primconvert_init_draw(struct primconvert_context *pc,
+           *         if no indices were found, this was a single incomplete restart and can be discarded
+           */
+          if (total_index_count)
+-            rewrite_buffer = malloc(index_size * total_index_count);
+-         if (!rewrite_buffer) {
+-            if (src_transfer)
+-               pipe_buffer_unmap(pc->pipe, src_transfer);
+-            return false;
+-         }
++            rewrite_buffer = malloc((size_t)index_size * total_index_count);
++         if (!rewrite_buffer)
++            goto cleanup;
+       }
+       /* (step 4: get the actual primitive conversion translator function) */
+       u_index_translator(pc->cfg.primtypes_mask,
+@@ -207,6 +205,15 @@ primconvert_init_draw(struct primconvert_context *pc,
+                          &trans_func);
+       assert(new_info->mode == mode);
+       assert(new_info->index_size == index_size);
++      if (num_direct_draws) {
++         uint64_t converted_count = 0;
++         for (unsigned i = 0; i < num_direct_draws; i++)
++            converted_count += u_index_count_converted_indices(pc->cfg.primtypes_mask, true,
++                                                               info->mode, direct_draws[i].count);
++         if (converted_count == 0 || converted_count > UINT_MAX)
++            goto cleanup;
++         new_draw->count = (unsigned)converted_count;
++      }
+    }
+    else {
+       enum mesa_prim mode = 0;
+@@ -224,11 +231,11 @@ primconvert_init_draw(struct primconvert_context *pc,
+    /* (step 5: allocate gpu memory sized for the FINAL index count) */
+    uint64_t new_size = (uint64_t)new_info->index_size * new_draw->count;
+    if (new_size > UINT_MAX)
+-      return false;
++      goto cleanup;
+    u_upload_alloc(pc->pipe->stream_uploader, 0, new_size, 4,
+                   &ib_offset, &new_info->index.resource, releasebuf, &dst);
+    if (!dst)
+-      return false;
++      goto cleanup;
+    new_draw->start = ib_offset / new_info->index_size;
+    new_draw->index_bias = info->index_size ? draw.index_bias : 0;
+ 
+@@ -253,8 +260,7 @@ primconvert_init_draw(struct primconvert_context *pc,
+             ptr += new_info->index_size * direct_draws[i].count;
+             dst_ptr += new_info->index_size * tmp_count;
+          }
+-         /* step 7: set the final index count, which is the converted total index count from the original draw rewrite */
+-         new_draw->count = u_index_count_converted_indices(pc->cfg.primtypes_mask, true, info->mode, total_index_count);
++         assert((size_t)(dst_ptr - (uint8_t *)dst) == (size_t)new_info->index_size * new_draw->count);
+       } else
+          trans_func(src, draw.start, draw.count, new_draw->count, info->restart_index, dst);
+ 
+@@ -270,15 +276,15 @@ primconvert_init_draw(struct primconvert_context *pc,
+       gen_func(draw.start, new_draw->count, dst);
+    }
+    new_info->was_line_loop = info->mode == MESA_PRIM_LINE_LOOP;
++   u_upload_unmap(pc->pipe->stream_uploader);
++   ret = true;
+ 
++cleanup:
+    if (src_transfer)
+       pipe_buffer_unmap(pc->pipe, src_transfer);
+-
+-   u_upload_unmap(pc->pipe->stream_uploader);
+-
+    free(direct_draws);
+    free(rewrite_buffer);
+-   return true;
++   return ret;
+ }
+ 
+ static void
+diff --git a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+index dc631b4c8..d030845a5 100644
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+@@ -240,7 +240,6 @@ pipe_loader_drm_probe_internal(struct pipe_loader_device **devs, int ndev, bool
+       if (j < ndev) {
+          devs[j] = dev;
+       } else {
+-         close(fd);
+          dev->ops->release(&dev);
+       }
+       j++;
+@@ -317,7 +316,6 @@ pipe_loader_accel_probe(struct pipe_loader_device **devs, int ndev)
+       if (j < ndev) {
+          devs[j] = dev;
+       } else {
+-         close(fd);
+          dev->ops->release(&dev);
+       }
+       j++;
+diff --git a/src/gallium/drivers/etnaviv/etnaviv_shader.c b/src/gallium/drivers/etnaviv/etnaviv_shader.c
+index eb5279139..bd623a5ed 100644
+--- a/src/gallium/drivers/etnaviv/etnaviv_shader.c
++++ b/src/gallium/drivers/etnaviv/etnaviv_shader.c
+@@ -660,8 +660,7 @@ etna_set_max_shader_compiler_threads(struct pipe_screen *pscreen,
+ {
+    struct etna_screen *screen = etna_screen(pscreen);
+ 
+-   util_queue_adjust_num_threads(&screen->shader_compiler_queue, max_threads,
+-                                 false);
++   util_queue_adjust_num_threads(&screen->shader_compiler_queue, max_threads);
+ }
+ 
+ static bool
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+index 7eb3a6337..052f28ef2 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+@@ -475,8 +475,7 @@ ir3_set_max_shader_compiler_threads(struct pipe_screen *pscreen,
+    /* This function doesn't allow a greater number of threads than
+     * the queue had at its creation.
+     */
+-   util_queue_adjust_num_threads(&screen->compile_queue, max_threads,
+-                                 false);
++   util_queue_adjust_num_threads(&screen->compile_queue, max_threads);
+ }
+ 
+ static bool
+diff --git a/src/gallium/drivers/iris/iris_program.c b/src/gallium/drivers/iris/iris_program.c
+index 917f85f6c..5b11e7c74 100644
+--- a/src/gallium/drivers/iris/iris_program.c
++++ b/src/gallium/drivers/iris/iris_program.c
+@@ -3961,8 +3961,7 @@ iris_set_max_shader_compiler_threads(struct pipe_screen *pscreen,
+                                      unsigned max_threads)
+ {
+    struct iris_screen *screen = (struct iris_screen *) pscreen;
+-   util_queue_adjust_num_threads(&screen->shader_compiler_queue, max_threads,
+-                                 false);
++   util_queue_adjust_num_threads(&screen->shader_compiler_queue, max_threads);
+ }
+ 
+ static bool
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_gfx_screen.c b/src/gallium/drivers/radeonsi/gfx/si_gfx_screen.c
+index cfdc8b0f6..3ca3e62a2 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_gfx_screen.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_gfx_screen.c
+@@ -123,7 +123,7 @@ static void si_set_max_shader_compiler_threads(struct pipe_screen *screen, unsig
+ 
+    /* This function doesn't allow a greater number of threads than
+     * the queue had at its creation. */
+-   util_queue_adjust_num_threads(&sscreen->shader_compiler_queue, max_threads, false);
++   util_queue_adjust_num_threads(&sscreen->shader_compiler_queue, max_threads);
+    /* Don't change the number of threads on the low priority queue. */
+ }
+ 
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 3872bc1ae..33af9d25e 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -256,7 +256,7 @@ static void
+ zink_set_max_shader_compiler_threads(struct pipe_screen *pscreen, unsigned max_threads)
+ {
+    struct zink_screen *screen = zink_screen(pscreen);
+-   util_queue_adjust_num_threads(&screen->cache_get_thread, max_threads, false);
++   util_queue_adjust_num_threads(&screen->cache_get_thread, max_threads);
+ }
+ 
+ static bool
+diff --git a/src/gallium/frontends/dri/dri2.c b/src/gallium/frontends/dri/dri2.c
+index e73807578..96381602c 100644
+--- a/src/gallium/frontends/dri/dri2.c
++++ b/src/gallium/frontends/dri/dri2.c
+@@ -822,8 +822,8 @@ dri_create_image_from_winsys(struct dri_screen *screen,
+       struct pipe_resource *tex;
+ 
+       templ.next = img->texture;
+-      templ.width0 = width >> map->planes[i].width_shift;
+-      templ.height0 = height >> map->planes[i].height_shift;
++      templ.width0 = DIV_ROUND_UP(width, 1 << map->planes[i].width_shift);
++      templ.height0 = DIV_ROUND_UP(height, 1 << map->planes[i].height_shift);
+       if (use_lowered)
+          templ.format = map->planes[i].dri_format;
+       else
+diff --git a/src/gallium/include/pipe/p_context.h b/src/gallium/include/pipe/p_context.h
+index 51bb420ea..e2dd3dddf 100644
+--- a/src/gallium/include/pipe/p_context.h
++++ b/src/gallium/include/pipe/p_context.h
+@@ -1205,7 +1205,7 @@ struct pipe_context {
+     *
+     * \param ctx        pipe context
+     * \param handle     64-bit image handle
+-    * \param access     GL_READ_ONLY, GL_WRITE_ONLY or GL_READ_WRITE
++    * \param access     PIPE_IMAGE_ACCESS_* flags
+     * \param resident   TRUE for resident, FALSE otherwise
+     */
+    void (*make_image_handle_resident)(struct pipe_context *ctx, uint64_t handle,
+diff --git a/src/mesa/main/api_arrayelt.c b/src/mesa/main/api_arrayelt.c
+index b5cfb94b0..93f71b3ef 100644
+--- a/src/mesa/main/api_arrayelt.c
++++ b/src/mesa/main/api_arrayelt.c
+@@ -1421,11 +1421,21 @@ attrib_src(const struct gl_vertex_array_object *vao,
+ {
+    const struct gl_vertex_buffer_binding *binding =
+       &vao->BufferBinding[array->BufferBindingIndex];
+-   const GLubyte *src = _mesa_vertex_attrib_address(array, binding);
+-
+-   if (binding->BufferObj) {
+-      src = ADD_POINTERS(binding->BufferObj->Mappings[MAP_INTERNAL].Pointer,
+-                         src);
++   const GLubyte *src;
++
++   if (binding->BufferObj && binding->BufferObj->GLThreadInternal) {
++      /* glthread uploads user arrays for draws and leaves its buffer bound.
++       * The buffer only has the vertices of the last draw that used it, so
++       * read the user array, whose pointer is kept in gl_array_attributes.
++       */
++      src = array->Ptr;
++   } else {
++      src = _mesa_vertex_attrib_address(array, binding);
++
++      if (binding->BufferObj) {
++         src = ADD_POINTERS(binding->BufferObj->Mappings[MAP_INTERNAL].Pointer,
++                            src);
++      }
+    }
+ 
+    return src + elt * binding->Stride;
+diff --git a/src/mesa/main/arrayobj.c b/src/mesa/main/arrayobj.c
+index e96aaabc9..18a6f6177 100644
+--- a/src/mesa/main/arrayobj.c
++++ b/src/mesa/main/arrayobj.c
+@@ -808,7 +808,10 @@ _mesa_vao_map_arrays(struct gl_context *ctx, struct gl_vertex_array_object *vao,
+ 
+       struct gl_buffer_object *bo = binding->BufferObj;
+       assert(bo);
+-      if (_mesa_bufferobj_mapped(bo, MAP_INTERNAL))
++      /* Buffers that glthread bound for user arrays aren't read, the user
++       * arrays are.
++       */
++      if (bo->GLThreadInternal || _mesa_bufferobj_mapped(bo, MAP_INTERNAL))
+          continue;
+ 
+       _mesa_bufferobj_map_range(ctx, 0, bo->Size, access, bo, MAP_INTERNAL);
+@@ -850,7 +853,7 @@ _mesa_vao_unmap_arrays(struct gl_context *ctx,
+ 
+       struct gl_buffer_object *bo = binding->BufferObj;
+       assert(bo);
+-      if (!_mesa_bufferobj_mapped(bo, MAP_INTERNAL))
++      if (bo->GLThreadInternal || !_mesa_bufferobj_mapped(bo, MAP_INTERNAL))
+          continue;
+ 
+       _mesa_bufferobj_unmap(ctx, bo, MAP_INTERNAL);
+diff --git a/src/mesa/main/externalobjects.c b/src/mesa/main/externalobjects.c
+index 9ebf18a8e..325b02945 100644
+--- a/src/mesa/main/externalobjects.c
++++ b/src/mesa/main/externalobjects.c
+@@ -59,7 +59,7 @@ memoryobj_alloc(struct gl_context *ctx, GLuint name)
+    return obj;
+ }
+ 
+-static void
++static bool
+ import_memoryobj_fd(struct gl_context *ctx,
+                     struct gl_memory_object *obj,
+                     GLuint64 size,
+@@ -80,12 +80,17 @@ import_memoryobj_fd(struct gl_context *ctx,
+                                                    &whandle,
+                                                    obj->Dedicated);
+ 
+-   /* We own fd, but we no longer need it. So get rid of it */
+-   close(fd);
++   if (obj->memory) {
++      /* We own fd, but we no longer need it. So get rid of it */
++      close(fd);
++      return true;
++   }
+ #endif
++
++   return false;
+ }
+ 
+-static void
++static bool
+ import_memoryobj_win32(struct gl_context *ctx,
+                        struct gl_memory_object *obj,
+                        GLuint64 size,
+@@ -110,6 +115,7 @@ import_memoryobj_win32(struct gl_context *ctx,
+    obj->memory = screen->memobj_create_from_handle(screen,
+                                                    &whandle,
+                                                    obj->Dedicated);
++   return obj->memory;
+ }
+ 
+ /**
+@@ -620,7 +626,7 @@ semaphoreobj_alloc(struct gl_context *ctx, GLuint name)
+    return obj;
+ }
+ 
+-static void
++static bool
+ import_semaphoreobj_fd(struct gl_context *ctx,
+                           struct gl_semaphore_object *semObj,
+                           int fd)
+@@ -629,13 +635,17 @@ import_semaphoreobj_fd(struct gl_context *ctx,
+ 
+    pipe->create_fence_fd(pipe, &semObj->fence, fd, semObj->type);
+ 
++   if (!semObj->fence)
++      return false;
++
+ #if !defined(_WIN32)
+    /* We own fd, but we no longer need it. So get rid of it */
+    close(fd);
+ #endif
++   return true;
+ }
+ 
+-static void
++static bool
+ import_semaphoreobj_win32(struct gl_context *ctx,
+                           struct gl_semaphore_object *semObj,
+                           void *handle,
+@@ -645,6 +655,7 @@ import_semaphoreobj_win32(struct gl_context *ctx,
+    struct pipe_context *pipe = ctx->pipe;
+ 
+    pipe->screen->create_fence_win32(pipe->screen, &semObj->fence, handle, name, type);
++   return semObj->fence;
+ }
+ 
+ static void
+@@ -1038,6 +1049,12 @@ _mesa_WaitSemaphoreEXT(GLuint semaphore,
+    if (!semObj)
+       return;
+ 
++   if (!semObj->fence) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "%s(no associated semaphore)",
++                  func);
++      return;
++   }
++
+    FLUSH_VERTICES(ctx, 0, 0);
+ 
+    bufObjs = malloc(sizeof(struct gl_buffer_object *) * numBufferBarriers);
+@@ -1098,6 +1115,12 @@ _mesa_SignalSemaphoreEXT(GLuint semaphore,
+    if (!semObj)
+       return;
+ 
++   if (!semObj->fence) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "%s(no associated semaphore)",
++                  func);
++      return;
++   }
++
+    FLUSH_VERTICES(ctx, 0, 0);
+ 
+    bufObjs = malloc(sizeof(struct gl_buffer_object *) * numBufferBarriers);
+@@ -1156,7 +1179,11 @@ _mesa_ImportMemoryFdEXT(GLuint memory,
+    if (!memObj)
+       return;
+ 
+-   import_memoryobj_fd(ctx, memObj, size, fd);
++   if (!import_memoryobj_fd(ctx, memObj, size, fd)) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(import failed)", func);
++      return;
++   }
++
+    memObj->Immutable = GL_TRUE;
+ }
+ 
+@@ -1187,7 +1214,11 @@ _mesa_ImportMemoryWin32HandleEXT(GLuint memory,
+    if (!memObj)
+       return;
+ 
+-   import_memoryobj_win32(ctx, memObj, size, handle, NULL);
++   if (!import_memoryobj_win32(ctx, memObj, size, handle, NULL)) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(import failed)", func);
++      return;
++   }
++
+    memObj->Immutable = GL_TRUE;
+ }
+ 
+@@ -1218,7 +1249,11 @@ _mesa_ImportMemoryWin32NameEXT(GLuint memory,
+    if (!memObj)
+       return;
+ 
+-   import_memoryobj_win32(ctx, memObj, size, NULL, name);
++   if (!import_memoryobj_win32(ctx, memObj, size, NULL, name)) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(import failed)", func);
++      return;
++   }
++
+    memObj->Immutable = GL_TRUE;
+ }
+ 
+@@ -1250,7 +1285,8 @@ _mesa_ImportSemaphoreFdEXT(GLuint semaphore,
+    if (!semObj)
+       return;
+ 
+-   import_semaphoreobj_fd(ctx, semObj, fd);
++   if (!import_semaphoreobj_fd(ctx, semObj, fd))
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(import failed)", func);
+ }
+ 
+ void GLAPIENTRY
+@@ -1289,7 +1325,8 @@ _mesa_ImportSemaphoreWin32HandleEXT(GLuint semaphore,
+    if (!semObj)
+       return;
+ 
+-   import_semaphoreobj_win32(ctx, semObj, handle, NULL, type);
++   if (!import_semaphoreobj_win32(ctx, semObj, handle, NULL, type))
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(import failed)", func);
+ }
+ 
+ void GLAPIENTRY
+@@ -1328,5 +1365,6 @@ _mesa_ImportSemaphoreWin32NameEXT(GLuint semaphore,
+    if (!semObj)
+       return;
+ 
+-   import_semaphoreobj_win32(ctx, semObj, NULL, name, type);
++   if (!import_semaphoreobj_win32(ctx, semObj, NULL, name, type))
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(import failed)", func);
+ }
+diff --git a/src/mesa/main/multisample.c b/src/mesa/main/multisample.c
+index a726f4afd..ecb11c469 100644
+--- a/src/mesa/main/multisample.c
++++ b/src/mesa/main/multisample.c
+@@ -258,7 +258,7 @@ _mesa_check_sample_count(struct gl_context *ctx, GLenum target,
+     * for <internalformat> then the error INVALID_OPERATION is generated."
+     */
+    if (_mesa_has_internalformat_query(ctx)) {
+-      GLint buffer[MAX_SAMPLES] = {-1};
++      GLint buffer[MAX_SAMPLES] = {0};
+       GLint limit;
+ 
+       st_QueryInternalFormat(ctx, target, internalFormat,
+diff --git a/src/mesa/main/shader_query.cpp b/src/mesa/main/shader_query.cpp
+index 2c72549ea..a9498148c 100644
+--- a/src/mesa/main/shader_query.cpp
++++ b/src/mesa/main/shader_query.cpp
+@@ -738,9 +738,9 @@ _mesa_program_resource_find_name(struct gl_shader_program *shProg,
+        *    string would exactly match the name of the variable if the suffix
+        *    "[0]" were appended to the string; [...]"
+        */
+-      /* Remove array's index from interface block name comparison only if
+-       * array's index is zero and the resulting string length is the same
+-       * than the provided name's length.
++      /* Also match a name that equals the resource name without its
++       * trailing "[0]", unless that resource is reported with another "[0]"
++       * appended: "a[0]" of "a[2][2]" is reported as "a[0][0]".
+        */
+       int length_without_array_index =
+          rname.last_square_bracket >= 0 ? rname.last_square_bracket : rname.length;
+@@ -750,16 +750,16 @@ _mesa_program_resource_find_name(struct gl_shader_program *shProg,
+       if (len >= rname.length && strncmp(rname.string, name, rname.length) == 0)
+          found = true;
+       else if (rname_has_array_index_zero &&
+-               strncmp(rname.string, name, length_without_array_index) == 0)
+-         found = true;
++               strncmp(rname.string, name, length_without_array_index) == 0 &&
++               (int)_mesa_program_resource_name_length_array(res) == rname.length)
++         return res;
+ 
+       if (found) {
+          switch (programInterface) {
+          case GL_UNIFORM_BLOCK:
+          case GL_SHADER_STORAGE_BLOCK:
+             /* Basename match, check if array or struct. */
+-            if (rname_has_array_index_zero ||
+-                name[rname.length] == '\0' ||
++            if (name[rname.length] == '\0' ||
+                 name[rname.length] == '[' ||
+                 name[rname.length] == '.') {
+                return res;
+diff --git a/src/mesa/main/texturebindless.c b/src/mesa/main/texturebindless.c
+index 9c8d4079a..ac5bb0e3c 100644
+--- a/src/mesa/main/texturebindless.c
++++ b/src/mesa/main/texturebindless.c
+@@ -186,7 +186,7 @@ make_image_handle_resident(struct gl_context *ctx,
+       _mesa_hash_table_u64_insert(ctx->ResidentImageHandles, handle,
+                                   imgHandleObj);
+ 
+-      ctx->pipe->make_image_handle_resident(ctx->pipe, handle, access, GL_TRUE);
++      ctx->pipe->make_image_handle_resident(ctx->pipe, handle, st_image_access(access), GL_TRUE);
+ 
+       /* Reference the texture object to be sure it won't be deleted until it
+        * is not bound anywhere and there are no handles using the object that
+@@ -198,7 +198,7 @@ make_image_handle_resident(struct gl_context *ctx,
+ 
+       _mesa_hash_table_u64_remove(ctx->ResidentImageHandles, handle);
+ 
+-      ctx->pipe->make_image_handle_resident(ctx->pipe, handle, access, GL_FALSE);
++      ctx->pipe->make_image_handle_resident(ctx->pipe, handle, st_image_access(access), GL_FALSE);
+ 
+       /* Unreference the texture object but keep the pointer intact, if
+        * refcount hits zero, the texture and all handles will be deleted.
+diff --git a/src/mesa/main/version.c b/src/mesa/main/version.c
+index ccce19d39..f6a3ef5d3 100644
+--- a/src/mesa/main/version.c
++++ b/src/mesa/main/version.c
+@@ -569,6 +569,7 @@ _mesa_get_version(const struct gl_extensions *extensions,
+                   struct gl_constants *consts, gl_api api)
+ {
+    switch (api) {
++#if HAVE_OPENGL
+    case API_OPENGL_COMPAT:
+       /* Disable higher GLSL versions for legacy contexts.
+        * This disallows creation of higher compatibility contexts. */
+@@ -578,10 +579,17 @@ _mesa_get_version(const struct gl_extensions *extensions,
+       FALLTHROUGH;
+    case API_OPENGL_CORE:
+       return compute_version(extensions, consts, api);
++#endif
++#if HAVE_OPENGL_ES_1
+    case API_OPENGLES:
+       return 11;
++#endif
++#if HAVE_OPENGL_ES_2
+    case API_OPENGLES2:
+       return compute_version_es2(extensions, consts);
++#endif
++   default:
++      break;
+    }
+    return 0;
+ }
+diff --git a/src/mesa/state_tracker/st_atom_array.cpp b/src/mesa/state_tracker/st_atom_array.cpp
+index 2a2dacdd7..76de4ccee 100644
+--- a/src/mesa/state_tracker/st_atom_array.cpp
++++ b/src/mesa/state_tracker/st_atom_array.cpp
+@@ -268,6 +268,12 @@ st_setup_arrays(struct st_context *st,
+        vp_variant->vert_attrib_mask,
+        vp_variant->vert_attrib_mask & enabled_arrays,
+        velements, vbuffer, num_vbuffers);
++
++   /* The elements are laid out by their position in the mask, with holes
++    * left for the current values that st_setup_current_user() fills in, so
++    * count every attrib in the mask, not just the enabled arrays.
++    */
++   velements->count = util_bitcount(vp_variant->vert_attrib_mask);
+ }
+ 
+ /* ALWAYS_INLINE helps the compiler realize that most of the parameters are
+diff --git a/src/mesa/state_tracker/st_atom_image.c b/src/mesa/state_tracker/st_atom_image.c
+index 95f5f89a5..6bab9ab85 100644
+--- a/src/mesa/state_tracker/st_atom_image.c
++++ b/src/mesa/state_tracker/st_atom_image.c
+@@ -54,19 +54,7 @@ st_convert_image(const struct st_context *st, const struct gl_image_unit *u,
+ 
+    img->format = st_mesa_format_to_pipe_format(st, u->_ActualFormat);
+ 
+-   switch (u->Access) {
+-   case GL_READ_ONLY:
+-      img->access = PIPE_IMAGE_ACCESS_READ;
+-      break;
+-   case GL_WRITE_ONLY:
+-      img->access = PIPE_IMAGE_ACCESS_WRITE;
+-      break;
+-   case GL_READ_WRITE:
+-      img->access = PIPE_IMAGE_ACCESS_READ_WRITE;
+-      break;
+-   default:
+-      UNREACHABLE("bad gl_image_unit::Access");
+-   }
++   img->access = st_image_access(u->Access);
+ 
+    img->shader_access = 0;
+    if (!(shader_access & ACCESS_NON_READABLE))
+diff --git a/src/mesa/state_tracker/st_atom_pixeltransfer.c b/src/mesa/state_tracker/st_atom_pixeltransfer.c
+index 1beb2dcb6..11b02ad89 100644
+--- a/src/mesa/state_tracker/st_atom_pixeltransfer.c
++++ b/src/mesa/state_tracker/st_atom_pixeltransfer.c
+@@ -90,13 +90,14 @@ st_update_pixel_transfer(struct st_context *st)
+    struct gl_context *ctx = st->ctx;
+ 
+    if (ctx->Pixel.MapColorFlag) {
+-      /* create the colormap/texture now if not already done */
+-      if (!st->pixel_xfer.pixelmap_texture) {
+-         st->pixel_xfer.pixelmap_texture = st_create_color_map_texture(ctx);
+-         st->pixel_xfer.pixelmap_sampler_view =
+-            st_create_texture_sampler_view(st->pipe,
+-                                           st->pixel_xfer.pixelmap_texture);
+-      }
++      /* draws in flight may still sample the old map, so use a new texture */
++      st->pipe->sampler_view_release(st->pipe,
++                                     st->pixel_xfer.pixelmap_sampler_view);
++      pipe_resource_reference(&st->pixel_xfer.pixelmap_texture, NULL);
++      st->pixel_xfer.pixelmap_texture = st_create_color_map_texture(ctx);
++      st->pixel_xfer.pixelmap_sampler_view =
++         st_create_texture_sampler_view(st->pipe,
++                                        st->pixel_xfer.pixelmap_texture);
+       load_color_map_texture(ctx, st->pixel_xfer.pixelmap_texture);
+    }
+ }
+diff --git a/src/mesa/state_tracker/st_cb_drawpixels.c b/src/mesa/state_tracker/st_cb_drawpixels.c
+index 8848db1d9..4785ff78c 100644
+--- a/src/mesa/state_tracker/st_cb_drawpixels.c
++++ b/src/mesa/state_tracker/st_cb_drawpixels.c
+@@ -1381,8 +1381,10 @@ st_DrawPixels(struct gl_context *ctx, GLint x, GLint y,
+                             ctx->Current.RasterColor,
+                             GL_FALSE, write_depth, write_stencil);
+ 
+-         for (int i = 0; i < num_sampler_view; i++)
+-            st->pipe->sampler_view_release(st->pipe, sv[i]);
++         /* sv[1] is the shared pixel map view unless it's a stencil view */
++         st->pipe->sampler_view_release(st->pipe, sv[0]);
++         if (write_stencil)
++            st->pipe->sampler_view_release(st->pipe, sv[1]);
+          pipe_resource_reference(&pt, NULL);
+       }
+    }
+diff --git a/src/mesa/state_tracker/st_draw_feedback.c b/src/mesa/state_tracker/st_draw_feedback.c
+index bcf764d88..a3c0eb54e 100644
+--- a/src/mesa/state_tracker/st_draw_feedback.c
++++ b/src/mesa/state_tracker/st_draw_feedback.c
+@@ -157,7 +157,7 @@ st_feedback_draw_vbo(struct gl_context *ctx,
+       }
+    }
+ 
+-   draw_set_vertex_elements(draw, vp->num_inputs, velements.velems);
++   draw_set_vertex_elements(draw, velements.count, velements.velems);
+    draw_set_vertex_buffers(draw, num_vbuffers, vbuffers);
+ 
+    if (info->index_size) {
+diff --git a/src/mesa/state_tracker/st_format.c b/src/mesa/state_tracker/st_format.c
+index 7e50e49e9..6ee4ed637 100644
+--- a/src/mesa/state_tracker/st_format.c
++++ b/src/mesa/state_tracker/st_format.c
+@@ -1484,6 +1484,28 @@ st_ChooseTextureFormat(struct gl_context *ctx, GLenum target,
+ }
+ 
+ 
++/**
++ * EXT_color_buffer_float only requires single sample renderbuffers for these
++ * formats and allows NUM_SAMPLE_COUNTS to be zero.
++ */
++static bool
++is_float_format_with_optional_msaa(const struct gl_context *ctx,
++                                   GLenum internalFormat)
++{
++   if (!_mesa_is_gles(ctx))
++      return false;
++
++   switch (internalFormat) {
++   case GL_RGBA16F:
++   case GL_R32F:
++   case GL_RG32F:
++   case GL_RGBA32F:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ /**
+  * Called via ctx->Driver.QueryInternalFormat().
+  */
+@@ -1517,18 +1539,22 @@ st_QuerySamplesForFormat(struct gl_context *ctx, GLenum target,
+       internalFormat = _mesa_get_linear_internalformat(internalFormat);
+    }
+ 
++   const bool optional_msaa =
++      is_float_format_with_optional_msaa(ctx, internalFormat);
++
+    /* Set sample counts in descending order. */
+    for (i = MAX_SAMPLES; i > 1; i--) {
+       format = st_choose_format(st, internalFormat, GL_NONE, GL_NONE,
+                                 PIPE_TEXTURE_2D, i, i, bind,
+                                 false, false);
+ 
+-      if (format != PIPE_FORMAT_NONE || i == min_max_samples) {
++      if (format != PIPE_FORMAT_NONE ||
++          (i == min_max_samples && !optional_msaa)) {
+          samples[num_sample_counts++] = i;
+       }
+    }
+ 
+-   if (!num_sample_counts) {
++   if (!num_sample_counts && !optional_msaa) {
+       samples[num_sample_counts++] = 1;
+    }
+ 
+diff --git a/src/mesa/state_tracker/st_nir_lower_drawpixels.c b/src/mesa/state_tracker/st_nir_lower_drawpixels.c
+index 51bfe9a01..8808e66cd 100644
+--- a/src/mesa/state_tracker/st_nir_lower_drawpixels.c
++++ b/src/mesa/state_tracker/st_nir_lower_drawpixels.c
+@@ -133,46 +133,21 @@ lower_color(nir_builder *b, lower_drawpixels_state *state, nir_intrinsic_instr *
+       nir_def *def_xy, *def_zw;
+ 
+       /* TEX def.xy, def.xyyy, pixelmap_sampler, 2D; */
+-      nir_tex_instr *tex = nir_tex_instr_create(state->shader, 3);
+-      tex->op = nir_texop_tex;
+-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+-      tex->coord_components = 2;
+-      tex->sampler_index = state->options->pixelmap_sampler;
+-      tex->texture_index = state->options->pixelmap_sampler;
+-      tex->can_speculate = true;
+-      tex->dest_type = nir_type_float32;
+-      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+-                                        &pixelmap_deref->def);
+-      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref,
+-                                        &pixelmap_deref->def);
+-      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord,
+-                                        nir_trim_vector(b, def, 2));
+-
+-      nir_def_init(&tex->instr, &tex->def, 4, 32);
+-      nir_builder_instr_insert(b, &tex->instr);
+-      def_xy = &tex->def;
++      def_xy = nir_tex(b, nir_trim_vector(b, def, 2),
++                       .texture_deref = pixelmap_deref,
++                       .sampler_deref = pixelmap_deref, .can_speculate = true);
+ 
+       /* TEX def.zw, def.zwww, pixelmap_sampler, 2D; */
+-      tex = nir_tex_instr_create(state->shader, 1);
+-      tex->op = nir_texop_tex;
+-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+-      tex->coord_components = 2;
+-      tex->sampler_index = state->options->pixelmap_sampler;
+-      tex->can_speculate = true;
+-      tex->dest_type = nir_type_float32;
+-      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+-                                        nir_channels(b, def, 0xc));
+-
+-      nir_def_init(&tex->instr, &tex->def, 4, 32);
+-      nir_builder_instr_insert(b, &tex->instr);
+-      def_zw = &tex->def;
++      def_zw = nir_tex(b, nir_channels(b, def, 0xc),
++                       .texture_deref = pixelmap_deref,
++                       .sampler_deref = pixelmap_deref, .can_speculate = true);
+ 
+       /* def = vec4(def.xy, def.zw); */
+       def = nir_vec4(b,
+                      nir_channel(b, def_xy, 0),
+                      nir_channel(b, def_xy, 1),
+-                     nir_channel(b, def_zw, 0),
+-                     nir_channel(b, def_zw, 1));
++                     nir_channel(b, def_zw, 2),
++                     nir_channel(b, def_zw, 3));
+    }
+ 
+    nir_def_rewrite_uses(&intr->def, def);
+diff --git a/src/mesa/state_tracker/st_pbo_compute.c b/src/mesa/state_tracker/st_pbo_compute.c
+index 95a031e95..7409515ff 100644
+--- a/src/mesa/state_tracker/st_pbo_compute.c
++++ b/src/mesa/state_tracker/st_pbo_compute.c
+@@ -1366,7 +1366,8 @@ st_pbo_compute_deinit(struct st_context *st)
+             util_queue_fence_destroy(&spec->fence);
+             if (spec->created) {
+                ralloc_free(spec->nir);
+-               st->pipe->delete_compute_state(st->pipe, spec->cs);
++               if (spec->cs)
++                  st->pipe->delete_compute_state(st->pipe, spec->cs);
+             }
+             free(spec);
+          }
+diff --git a/src/mesa/state_tracker/st_sampler_view.c b/src/mesa/state_tracker/st_sampler_view.c
+index a255af172..df3556b9f 100644
+--- a/src/mesa/state_tracker/st_sampler_view.c
++++ b/src/mesa/state_tracker/st_sampler_view.c
+@@ -643,6 +643,10 @@ st_get_buffer_sampler_view_from_stobj(struct st_context *st,
+    if (!size)
+       return NULL;
+ 
++   /* Size must be bigger than format blocksize. */
++   if (size < util_format_get_blocksize(format))
++      return NULL;
++
+    /* Create a new sampler view. There is no need to clear the entire
+     * structure (consider CPU overhead).
+     */
+diff --git a/src/mesa/state_tracker/st_texture.c b/src/mesa/state_tracker/st_texture.c
+index 2a95b4da2..76fcdbeb6 100644
+--- a/src/mesa/state_tracker/st_texture.c
++++ b/src/mesa/state_tracker/st_texture.c
+@@ -509,7 +509,7 @@ st_destroy_bound_image_handles_per_stage(struct st_context *st,
+    for (i = 0; i < bound_handles->num_handles; i++) {
+       uint64_t handle = bound_handles->handles[i];
+ 
+-      pipe->make_image_handle_resident(pipe, handle, GL_READ_WRITE, false);
++      pipe->make_image_handle_resident(pipe, handle, PIPE_IMAGE_ACCESS_READ_WRITE, false);
+       pipe->delete_image_handle(pipe, handle);
+    }
+    free(bound_handles->handles);
+@@ -652,7 +652,7 @@ st_make_bound_images_resident(struct st_context *st,
+       if (!handle)
+          continue;
+ 
+-      pipe->make_image_handle_resident(st->pipe, handle, GL_READ_WRITE, true);
++      pipe->make_image_handle_resident(st->pipe, handle, PIPE_IMAGE_ACCESS_READ_WRITE, true);
+ 
+       /* Overwrite the image unit value by the resident handle before uploading
+        * the constant buffer.
+diff --git a/src/mesa/state_tracker/st_texture.h b/src/mesa/state_tracker/st_texture.h
+index e92596d70..0dd367c2b 100644
+--- a/src/mesa/state_tracker/st_texture.h
++++ b/src/mesa/state_tracker/st_texture.h
+@@ -220,6 +220,21 @@ st_astc_format_fallback(const struct st_context *st, mesa_format format);
+ bool
+ st_compressed_format_fallback(struct st_context *st, mesa_format format);
+ 
++static inline unsigned
++st_image_access(GLenum access)
++{
++   switch (access) {
++   case GL_READ_ONLY:
++      return PIPE_IMAGE_ACCESS_READ;
++   case GL_WRITE_ONLY:
++      return PIPE_IMAGE_ACCESS_WRITE;
++   case GL_READ_WRITE:
++      return PIPE_IMAGE_ACCESS_READ_WRITE;
++   default:
++      UNREACHABLE("bad image access");
++   }
++}
++
+ void
+ st_convert_image(const struct st_context *st, const struct gl_image_unit *u,
+                  struct pipe_image_view *img, enum gl_access_qualifier shader_access);
+diff --git a/src/mesa/vbo/vbo_exec_api.c b/src/mesa/vbo/vbo_exec_api.c
+index 7791051eb..9ab00d7ad 100644
+--- a/src/mesa/vbo/vbo_exec_api.c
++++ b/src/mesa/vbo/vbo_exec_api.c
+@@ -963,8 +963,11 @@ _mesa_End(void)
+ 
+          if (exec->vtx.markers[last].begin == 0)
+             last_draw->start++; /* skip vertex0 */
++         else {
++            assert(!driver_supports_lineloop);
++            last_draw->count++;
++         }
+ 
+-         /* note that the count stays unchanged */
+          exec->vtx.mode[last] = GL_LINE_STRIP;
+ 
+          /* Increment the vertex count so the next primitive doesn't
+@@ -972,9 +975,6 @@ _mesa_End(void)
+           */
+          exec->vtx.vert_count++;
+          exec->vtx.buffer_ptr += exec->vtx.vertex_size;
+-
+-         if (!driver_supports_lineloop)
+-            last_draw->count++;
+       }
+ 
+       try_vbo_merge(exec);
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 1f4338820..3aaa4a8bf 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -162,6 +162,8 @@ disk_cache_type_create(const char *gpu_name,
+ 
+    if (cache->type == DISK_CACHE_DATABASE)
+       mesa_cache_db_multipart_set_size_limit(&cache->cache_db, cache->max_size);
++   else if (cache->type == DISK_CACHE_MULTI_FILE && !disk_cache_size_is_valid(cache))
++      disk_cache_recompute_size(cache);
+ 
+    if (!disk_cache_init_queue(cache))
+       goto fail;
+@@ -466,7 +468,10 @@ cache_put(void *job, void *gdata, int thread_index)
+       /* If the cache is too large, evict something else first. */
+       while (p_atomic_read_relaxed(&dc_job->cache->size->value) + dc_job->size > dc_job->cache->max_size &&
+              i < 8) {
+-         disk_cache_evict_lru_item(dc_job->cache);
++         if (!disk_cache_size_is_valid(dc_job->cache) ||
++             !disk_cache_evict_lru_item(dc_job->cache)) {
++            disk_cache_recompute_size(dc_job->cache);
++         }
+          i++;
+       }
+ 
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 66a3f5b18..15b6a819b 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -95,6 +95,7 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
+ #include <sys/mman.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
++#include <sys/statvfs.h>
+ #include <unistd.h>
+ #include "utime.h"
+ 
+@@ -482,7 +483,7 @@ write_all(int fd, const void *buf, size_t count)
+ }
+ 
+ /* Evict least recently used cache item */
+-void
++bool
+ disk_cache_evict_lru_item(struct disk_cache *cache)
+ {
+    char *dir_path;
+@@ -494,7 +495,7 @@ disk_cache_evict_lru_item(struct disk_cache *cache)
+     */
+    uint64_t rand64 = rand_xorshift128plus(cache->seed_xorshift128plus);
+    if (asprintf(&dir_path, "%s/%02" PRIx64 , cache->path, rand64 & 0xff) < 0)
+-      return;
++      return false;
+ 
+    size_t size = unlink_lru_file_from_directory(dir_path);
+ 
+@@ -502,7 +503,7 @@ disk_cache_evict_lru_item(struct disk_cache *cache)
+ 
+    if (size) {
+       p_atomic_add(&cache->size->value, - (uint64_t)size);
+-      return;
++      return true;
+    }
+ 
+    /* In the case where the random choice of directory didn't find
+@@ -516,7 +517,7 @@ disk_cache_evict_lru_item(struct disk_cache *cache)
+    struct list_head *lru_file_list =
+       choose_lru_file_matching(cache->path, is_two_character_sub_directory);
+    if (lru_file_list == NULL)
+-      return;
++      return false;
+ 
+    assert(!list_is_empty(lru_file_list));
+ 
+@@ -529,6 +530,82 @@ disk_cache_evict_lru_item(struct disk_cache *cache)
+ 
+    if (size)
+       p_atomic_add(&cache->size->value, - (uint64_t)size);
++
++   return size > 0;
++}
++
++bool
++disk_cache_size_is_valid(struct disk_cache *cache)
++{
++   uint64_t size = p_atomic_read_relaxed(&cache->size->value);
++
++   if (size % 512)
++      return false;
++
++   struct statvfs vfs;
++   if (statvfs(cache->path, &vfs) == 0 &&
++       size > (uint64_t)vfs.f_blocks * vfs.f_frsize)
++      return false;
++
++   return true;
++}
++
++#define DISK_CACHE_STALE_TMP_AGE (60 * 60)
++
++void
++disk_cache_recompute_size(struct disk_cache *cache)
++{
++   uint64_t total = 0;
++   time_t now = time(NULL);
++
++   for (unsigned i = 0; i < 256; i++) {
++      char *dir_path;
++      if (asprintf(&dir_path, "%s/%02x", cache->path, i) < 0)
++         continue;
++
++      DIR *dir = opendir(dir_path);
++      free(dir_path);
++      if (dir == NULL)
++         continue;
++
++      const int dir_fd = dirfd(dir);
++      struct dirent *dir_ent;
++      while ((dir_ent = readdir(dir)) != NULL) {
++         struct stat sb;
++         if (fstatat(dir_fd, dir_ent->d_name, &sb, AT_SYMLINK_NOFOLLOW) != 0 ||
++             !S_ISREG(sb.st_mode))
++            continue;
++
++         size_t len = strlen(dir_ent->d_name);
++         if (len >= 4 && strcmp(&dir_ent->d_name[len - 4], ".tmp") == 0) {
++            if (now - sb.st_mtime > DISK_CACHE_STALE_TMP_AGE) {
++               int fd = openat(dir_fd, dir_ent->d_name, O_WRONLY | O_CLOEXEC);
++               if (fd != -1) {
++#ifdef HAVE_FLOCK
++                  int err = flock(fd, LOCK_EX | LOCK_NB);
++#else
++                  struct flock lock = {
++                     .l_start = 0,
++                     .l_len = 0,
++                     .l_type = F_WRLCK,
++                     .l_whence = SEEK_SET
++                  };
++                  int err = fcntl(fd, F_SETLK, &lock);
++#endif
++                  if (err == 0)
++                     unlinkat(dir_fd, dir_ent->d_name, 0);
++                  close(fd);
++               }
++            }
++            continue;
++         }
++
++         total += (uint64_t)sb.st_blocks * 512;
++      }
++      closedir(dir);
++   }
++
++   p_atomic_set(&cache->size->value, total);
+ }
+ 
+ void
+@@ -540,10 +617,10 @@ disk_cache_evict_item(struct disk_cache *cache, char *filename)
+       return;
+    }
+ 
+-   unlink(filename);
++   int ret = unlink(filename);
+    free(filename);
+ 
+-   if (sb.st_blocks)
++   if (ret == 0 && sb.st_blocks)
+       p_atomic_add(&cache->size->value, - (uint64_t)sb.st_blocks * 512);
+ }
+ 
+@@ -1160,11 +1237,21 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+     * guarantees of the cryptographic hash, a corrupt entry is
+     * unlikely to ever match a real cache key).
+     */
+-   cache->index_mmap = mmap(NULL, size, PROT_READ | PROT_WRITE,
+-                            MAP_SHARED, fd, 0);
+-   if (cache->index_mmap == MAP_FAILED)
++   const size_t page_size = sysconf(_SC_PAGESIZE);
++   const size_t reserve_size = ALIGN_POT(size, page_size) + 2 * page_size;
++   uint8_t *reserve = mmap(NULL, reserve_size, PROT_NONE,
++                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++   if (reserve == MAP_FAILED)
+       goto path_fail;
+-   cache->index_mmap_size = size;
++
++   cache->index_mmap = mmap(reserve + page_size, size, PROT_READ | PROT_WRITE,
++                            MAP_SHARED | MAP_FIXED, fd, 0);
++   if (cache->index_mmap == MAP_FAILED) {
++      munmap(reserve, reserve_size);
++      goto path_fail;
++   }
++   cache->index_reserve = reserve;
++   cache->index_reserve_size = reserve_size;
+ 
+    cache->size = (p_atomic_uint64_t *) cache->index_mmap;
+    cache->stored_keys = cache->index_mmap + sizeof(uint64_t);
+@@ -1180,7 +1267,7 @@ path_fail:
+ void
+ disk_cache_destroy_mmap(struct disk_cache *cache)
+ {
+-   munmap(cache->index_mmap, cache->index_mmap_size);
++   munmap(cache->index_reserve, cache->index_reserve_size);
+ }
+ 
+ void *
+diff --git a/src/util/disk_cache_os.h b/src/util/disk_cache_os.h
+index 8950839e4..40251f347 100644
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -76,7 +76,8 @@ struct disk_cache {
+ 
+    /* A pointer to the mmapped index file within the cache directory. */
+    uint8_t *index_mmap;
+-   size_t index_mmap_size;
++   uint8_t *index_reserve;
++   size_t index_reserve_size;
+ 
+    /* Pointer to total size of all objects in cache (within index_mmap) */
+    p_atomic_uint64_t *size;
+@@ -135,9 +136,15 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+                               enum disk_cache_type cache_type,
+                               bool mkdir);
+ 
+-void
++bool
+ disk_cache_evict_lru_item(struct disk_cache *cache);
+ 
++bool
++disk_cache_size_is_valid(struct disk_cache *cache);
++
++void
++disk_cache_recompute_size(struct disk_cache *cache);
++
+ void
+ disk_cache_evict_item(struct disk_cache *cache, char *filename);
+ 
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 80a6b5d97..eeff6ea25 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -46,8 +46,7 @@
+ #define S_256MB (256 * 1024 * 1024)
+ 
+ static void
+-util_queue_kill_threads(struct util_queue *queue, unsigned keep_num_threads,
+-                        bool locked);
++util_queue_kill_threads_locked(struct util_queue *queue, unsigned keep_num_threads);
+ 
+ /****************************************************************************
+  * Wait for all queues to assert idle when exit() is called.
+@@ -71,7 +70,11 @@ atexit_handler(void)
+    mtx_lock(&exit_mutex);
+    /* Wait for all queues to assert idle. */
+    LIST_FOR_EACH_ENTRY(iter, &queue_list, head) {
+-      util_queue_kill_threads(iter, 0, false);
++      simple_mtx_lock(&iter->finish_lock);
++      mtx_lock(&iter->lock);
++      util_queue_kill_threads_locked(iter, 0);
++      mtx_unlock(&iter->lock);
++      simple_mtx_unlock(&iter->finish_lock);
+    }
+    mtx_unlock(&exit_mutex);
+ }
+@@ -350,28 +353,21 @@ util_queue_create_thread(struct util_queue *queue, unsigned index)
+    return true;
+ }
+ 
+-void
+-util_queue_adjust_num_threads(struct util_queue *queue, unsigned num_threads,
+-                              bool locked)
++static void
++util_queue_adjust_num_threads_locked(struct util_queue *queue,
++                                     unsigned num_threads)
+ {
+    num_threads = MIN2(num_threads, queue->max_threads);
+    num_threads = MAX2(num_threads, 1);
+ 
+-   if (!locked)
+-      mtx_lock(&queue->lock);
+-
+    unsigned old_num_threads = queue->num_threads;
+ 
+    if (num_threads == old_num_threads) {
+-      if (!locked)
+-         mtx_unlock(&queue->lock);
+       return;
+    }
+ 
+    if (num_threads < old_num_threads) {
+-      util_queue_kill_threads(queue, num_threads, true);
+-      if (!locked)
+-         mtx_unlock(&queue->lock);
++      util_queue_kill_threads_locked(queue, num_threads);
+       return;
+    }
+ 
+@@ -387,9 +383,16 @@ util_queue_adjust_num_threads(struct util_queue *queue, unsigned num_threads,
+          break;
+       }
+    }
++}
+ 
+-   if (!locked)
+-      mtx_unlock(&queue->lock);
++void
++util_queue_adjust_num_threads(struct util_queue *queue, unsigned num_threads)
++{
++   simple_mtx_lock(&queue->finish_lock);
++   mtx_lock(&queue->lock);
++   util_queue_adjust_num_threads_locked(queue, num_threads);
++   mtx_unlock(&queue->lock);
++   simple_mtx_unlock(&queue->finish_lock);
+ }
+ 
+ bool
+@@ -437,6 +440,7 @@ util_queue_init(struct util_queue *queue,
+    queue->max_jobs = max_jobs;
+    queue->global_data = global_data;
+ 
++   simple_mtx_init(&queue->finish_lock, mtx_plain);
+    (void) mtx_init(&queue->lock, mtx_plain);
+ 
+    queue->num_queued = 0;
+@@ -476,6 +480,7 @@ fail:
+       cnd_destroy(&queue->has_space_cond);
+       cnd_destroy(&queue->has_queued_cond);
+       mtx_destroy(&queue->lock);
++      simple_mtx_destroy(&queue->finish_lock);
+       free(queue->jobs);
+    }
+    /* also util_queue_is_initialized can be used to check for success */
+@@ -484,16 +489,13 @@ fail:
+ }
+ 
+ static void
+-util_queue_kill_threads(struct util_queue *queue, unsigned keep_num_threads,
+-                        bool locked)
++util_queue_kill_threads_locked(struct util_queue *queue,
++                               unsigned keep_num_threads)
+ {
+-   /* Signal all threads to terminate. */
+-   if (!locked)
+-      mtx_lock(&queue->lock);
++   simple_mtx_assert_locked(&queue->finish_lock);
+ 
++   /* Signal all threads to terminate. */
+    if (keep_num_threads >= queue->num_threads) {
+-      if (!locked)
+-         mtx_unlock(&queue->lock);
+       return;
+    }
+ 
+@@ -510,11 +512,7 @@ util_queue_kill_threads(struct util_queue *queue, unsigned keep_num_threads,
+       mtx_unlock(&queue->lock);
+       for (unsigned i = keep_num_threads; i < old_num_threads; i++)
+          thrd_join(queue->threads[i], NULL);
+-      if (locked)
+-         mtx_lock(&queue->lock);
+-   } else {
+-      if (!locked)
+-         mtx_unlock(&queue->lock);
++      mtx_lock(&queue->lock);
+    }
+ }
+ 
+@@ -529,7 +527,11 @@ util_queue_finish_execute(void *data, void *gdata, int num_thread)
+ void
+ util_queue_destroy(struct util_queue *queue)
+ {
+-   util_queue_kill_threads(queue, 0, false);
++   simple_mtx_lock(&queue->finish_lock);
++   mtx_lock(&queue->lock);
++   util_queue_kill_threads_locked(queue, 0);
++   mtx_unlock(&queue->lock);
++   simple_mtx_unlock(&queue->finish_lock);
+ 
+    /* This makes it safe to call on a queue that failed util_queue_init. */
+    if (queue->head.next != NULL)
+@@ -538,6 +540,7 @@ util_queue_destroy(struct util_queue *queue)
+    cnd_destroy(&queue->has_space_cond);
+    cnd_destroy(&queue->has_queued_cond);
+    mtx_destroy(&queue->lock);
++   simple_mtx_destroy(&queue->finish_lock);
+    free(queue->jobs);
+    free(queue->threads);
+ }
+@@ -574,7 +577,7 @@ util_queue_add_job_locked(struct util_queue *queue,
+        queue->create_threads_on_demand &&
+        execute != util_queue_finish_execute &&
+        queue->num_threads < queue->max_threads) {
+-      util_queue_adjust_num_threads(queue, queue->num_threads + 1, true);
++      util_queue_adjust_num_threads_locked(queue, queue->num_threads + 1);
+    }
+ 
+    if (queue->num_queued == queue->max_jobs) {
+@@ -692,6 +695,8 @@ util_queue_finish(struct util_queue *queue)
+    util_barrier barrier;
+    struct util_queue_fence *fences;
+ 
++   simple_mtx_lock(&queue->finish_lock);
++
+    /* If 2 threads were adding jobs for 2 different barries at the same time,
+     * a deadlock would happen, because 1 barrier requires that all threads
+     * wait for it exclusively.
+@@ -701,6 +706,7 @@ util_queue_finish(struct util_queue *queue)
+    /* The number of threads can be changed to 0, e.g. by the atexit handler. */
+    if (!queue->num_threads) {
+       mtx_unlock(&queue->lock);
++      simple_mtx_unlock(&queue->finish_lock);
+       return;
+    }
+ 
+@@ -728,6 +734,7 @@ util_queue_finish(struct util_queue *queue)
+       util_queue_fence_wait(&fences[i]);
+       util_queue_fence_destroy(&fences[i]);
+    }
++   simple_mtx_unlock(&queue->finish_lock);
+ 
+    free(fences);
+ }
+diff --git a/src/util/u_queue.h b/src/util/u_queue.h
+index 1ab6197e0..62bc38695 100644
+--- a/src/util/u_queue.h
++++ b/src/util/u_queue.h
+@@ -225,6 +225,7 @@ struct util_queue_job {
+ struct util_queue {
+    char name[14]; /* 13 characters = the thread name without the index */
+    mtx_t lock;
++   simple_mtx_t finish_lock;
+    bool create_threads_on_demand;
+    cnd_t has_queued_cond;
+    cnd_t has_space_cond;
+@@ -268,8 +269,7 @@ void util_queue_finish(struct util_queue *queue);
+  * and it can't be less than 1.
+  */
+ void
+-util_queue_adjust_num_threads(struct util_queue *queue, unsigned num_threads,
+-                              bool locked);
++util_queue_adjust_num_threads(struct util_queue *queue, unsigned num_threads);
+ 
+ int64_t util_queue_get_thread_time_nano(struct util_queue *queue,
+                                         unsigned thread_index);

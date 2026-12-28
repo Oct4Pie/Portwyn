@@ -1,0 +1,95 @@
+Subject: Reuse and free the memory of links between blocks
+
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0081
+Upstream: https://github.com/FEX-Emu/FEX/issues/6129 reports this growth
+(open, no fix)
+
+Links that were cut were never used again, and those of a replaced code buffer
+were never freed. A page's list of blocks also got the same blocks again each
+time they were translated.
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index a0e2aea..5932215 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -16,7 +16,7 @@ $end_info$
+ namespace FEXCore {
+ GuestToHostMap::GuestToHostMap()
+   : BlockLinks_mbr {"FEXMem_BlockLinks"} {
+-  BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(&BlockLinks_mbr);
++  BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(&BlockLinks_pool);
+   // Setup our PMR map.
+   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+ }
+@@ -104,6 +104,8 @@ void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
+ 
+ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
+   // Allocate a new pointer from the BlockLinks pma again.
++  BlockLinks_pool.release();
++  BlockLinks_mbr.release();
+   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+   // All code is gone, clear the block list
+   BlockList.clear();
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 2a17591..78d102a 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -12,7 +12,10 @@
+ #include <FEXCore/fextl/vector.h>
+ #include <FEXCore/fextl/memory_resource.h>
+ 
++#include <algorithm>
+ #include <cstdint>
++#include <memory_resource>
++#include <ranges>
+ #include <span>
+ #include <stddef.h>
+ #include <utility>
+@@ -76,8 +79,11 @@ struct GuestToHostMap {
+   // If we had allocated the block link map without the MBR, then clearing the map would require slowly
+   // walking each block member and destructing objects.
+   //
++  // The pool in between uses the memory of severed links again, as code that keeps being rewritten is linked anew each time.
++  //
+   // This makes `BlockLinks` look like a raw pointer that could memory leak, but since it is backed by the MBR, it won't.
+   fextl::pmr::named_monotonic_page_buffer_resource BlockLinks_mbr;
++  std::pmr::unsynchronized_pool_resource BlockLinks_pool {&BlockLinks_mbr};
+   using BlockLinksMapType = std::pmr::map<BlockLinkTag, FEXCore::Context::BlockDelinkerFunc>;
+   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
+   BlockLinksMapType* BlockLinks;
+@@ -155,12 +161,19 @@ struct GuestToHostMap {
+     BlockLinks->insert({{GuestDestination, HostLink}, delinker});
+   }
+ 
+-  bool AddBlockExecutableRange(const std::ranges::input_range auto& Addresses, uint64_t Start, uint64_t Length, const LookupCacheWriteLockToken&) {
++  bool AddBlockExecutableRange(const std::ranges::sized_range auto& Addresses, uint64_t Start, uint64_t Length, const LookupCacheWriteLockToken&) {
+     bool rv = false;
+ 
+     for (auto CurrentPage = Start >> 12, EndPage = (Start + Length - 1) >> 12; CurrentPage <= EndPage; CurrentPage++) {
+       auto& CodePage = CodePages[CurrentPage];
+       rv |= CodePage.empty();
++      if (const auto Count = std::ranges::size(Addresses); CodePage.size() + Count > CodePage.capacity()) {
++        // A block in several pages stays in the lists of the others when one of them is written. Don't let it add up.
++        std::ranges::sort(CodePage);
++        const auto Duplicates = std::ranges::unique(CodePage);
++        CodePage.erase(Duplicates.begin(), Duplicates.end());
++        CodePage.reserve(CodePage.size() * 2 + Count);
++      }
+       CodePage.insert(CodePage.end(), Addresses.begin(), Addresses.end());
+     }
+ 
+diff --git a/FEXCore/include/FEXCore/fextl/memory_resource.h b/FEXCore/include/FEXCore/fextl/memory_resource.h
+index 686feec..91f62bc 100644
+--- a/FEXCore/include/FEXCore/fextl/memory_resource.h
++++ b/FEXCore/include/FEXCore/fextl/memory_resource.h
+@@ -38,6 +38,10 @@ namespace pmr {
+     explicit named_monotonic_page_buffer_resource(const char* Name)
+       : Name {Name} {}
+ 
++    ~named_monotonic_page_buffer_resource() {
++      release();
++    }
++
+     void release() noexcept {
+       for (auto& Iter : Buffers) {
+         FEXCore::Allocator::VirtualFree(Iter.Buffer, Iter.BufferSize);

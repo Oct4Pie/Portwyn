@@ -1,0 +1,78 @@
+Subject: neptune: enter full screen from D3D11CreateDeviceAndSwapChain
+
+Base: osy/virtio-win-mesa 9af316b3d8690c6f8a3026e4e88bd8035362d0b1 after 0020.
+Upstream: osy/virtio-win-mesa main does this only for swapchains made by the factory.
+
+Windowed = FALSE was ignored here.
+
+diff --git a/src/virtio/neptune/npt_entry_d3d11.c b/src/virtio/neptune/npt_entry_d3d11.c
+index 27baaa5..9a3fc7e 100644
+--- a/src/virtio/neptune/npt_entry_d3d11.c
++++ b/src/virtio/neptune/npt_entry_d3d11.c
+@@ -320,6 +320,9 @@ npt_d3d11_create_device_and_swap_chain_internal(IDXGIAdapter *pAdapter,
+       npt_com_default_release(sc_wrapper);
+ 
+    if (pFeatureLevel) *pFeatureLevel = fl;
++
++   if (sc_wrapper && !pSwapChainDesc->Windowed)
++      npt_swapchain_apply_initial_fullscreen(sc_wrapper);
+    return hr;
+ }
+ 
+diff --git a/src/virtio/neptune/npt_overrides_dxgi_factory.c b/src/virtio/neptune/npt_overrides_dxgi_factory.c
+index e6df015..e2028f6 100644
+--- a/src/virtio/neptune/npt_overrides_dxgi_factory.c
++++ b/src/virtio/neptune/npt_overrides_dxgi_factory.c
+@@ -18,19 +18,6 @@
+ #include "neptune-protocol/npt_protocol_client_idxgiswapchain.h"
+ #include "neptune-protocol/npt_protocol_defs.h"
+ 
+-/* A swap chain created with a fullscreen desc must transition to fullscreen
+- * immediately.  The swap chain wrapper's SetFullscreenState override does the
+- * guest-side window management. */
+-static void
+-npt_swapchain_apply_initial_fullscreen(void *swapchain)
+-{
+-   if (!swapchain)
+-      return;
+-   const struct npt_idxgiswapchain_client_vtbl *v =
+-      (const void *)((struct npt_com_base *)swapchain)->lpVtbl;
+-   v->SetFullscreenState(swapchain, TRUE, NULL);
+-}
+-
+ static HRESULT NPT_STDMETHODCALLTYPE
+ fac_MakeWindowAssociation_override(void *self, HWND WindowHandle, UINT Flags)
+ {
+diff --git a/src/virtio/neptune/npt_swapchain.c b/src/virtio/neptune/npt_swapchain.c
+index dbfe300..25ce30d 100644
+--- a/src/virtio/neptune/npt_swapchain.c
++++ b/src/virtio/neptune/npt_swapchain.c
+@@ -1268,3 +1268,13 @@ npt_guest_swapchain_create_legacy(void *device_unknown,
+                                      desc->OutputWindow, factory_wrapper,
+                                      out_swapchain);
+ }
++
++void
++npt_swapchain_apply_initial_fullscreen(void *swapchain)
++{
++   if (!swapchain)
++      return;
++   const struct npt_idxgiswapchain_client_vtbl *v =
++      (const void *)((struct npt_com_base *)swapchain)->lpVtbl;
++   v->SetFullscreenState(swapchain, TRUE, NULL);
++}
+diff --git a/src/virtio/neptune/npt_swapchain.h b/src/virtio/neptune/npt_swapchain.h
+index 24ec486..531b410 100644
+--- a/src/virtio/neptune/npt_swapchain.h
++++ b/src/virtio/neptune/npt_swapchain.h
+@@ -38,4 +38,10 @@ npt_guest_swapchain_create_legacy(void *device_unknown,
+                                   void *factory_wrapper,
+                                   void **out_swapchain);
+ 
++/* A swap chain created with a fullscreen desc must transition to fullscreen
++ * immediately.  The swap chain wrapper's SetFullscreenState override does the
++ * guest-side window management.  NULL is allowed. */
++void
++npt_swapchain_apply_initial_fullscreen(void *swapchain);
++
+ #endif /* NPT_SWAPCHAIN_H */

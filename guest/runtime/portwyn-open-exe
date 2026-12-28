@@ -1,0 +1,131 @@
+#!/bin/sh
+# Launch a Windows program picked from the desktop or file manager.
+#
+# A file manager reports nothing when a program fails to start, so a bad
+# launch would be indistinguishable from a game that closed itself. This
+# wrapper keeps every run's log. The launch-scoped diagnostics adapter reports
+# fatal exits to the Mac; it never leaves a terminal over the guest desktop.
+set -u
+
+target=${1:-}
+if test -z "$target"; then
+    echo "usage: portwyn-open-exe <program.exe> [arguments...]" >&2
+    exit 2
+fi
+shift || true
+
+case "$target" in
+    /*) ;;
+    *) target="$(pwd)/$target" ;;
+esac
+
+if ! test -f "$target"; then
+    echo "program not found: $target" >&2
+    test -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ||
+        python3 -I /usr/local/bin/portwyn-game-diagnostics launch-error "${target##*/}"
+    exit 1
+fi
+
+name=$(basename "$target" | sed -e 's/\.[Ee][Xx][Ee]$//' -e 's/\.[Mm][Ss][Ii]$//')
+slug=$(printf '%s' "$name" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//')
+unnamed=
+case "$slug" in
+    *[!.]*) ;;
+    *) slug=program unnamed=1 ;;  # No Latin letter or digit, or a folder's own name.
+esac
+
+# Standalone programs use the filename slug and a hash of the containing
+# directory. Steam games reuse their existing prefix below.
+prefix_key=$(printf '%s' "$(dirname "$target")" | md5sum | cut -c1-12)
+user_home=${HOME:-/home/portwyn}
+user_data_root=${XDG_DATA_HOME:-"$user_home/.local/share"}/portwyn
+user_cache_root=${XDG_CACHE_HOME:-"$user_home/.cache"}/portwyn
+prefix="$user_data_root/proton-prefixes/$slug-$prefix_key"
+if test -n "$unnamed" && ! test -e "$prefix"; then
+    slug=program-$(printf '%s' "$name" | md5sum | cut -c1-8)
+    prefix="$user_data_root/proton-prefixes/$slug-$prefix_key"
+fi
+steam_prefix=$(python3 -I /usr/local/bin/portwyn-steam-prefix "$target")
+if test -n "$steam_prefix"; then
+    SteamAppId=$(printf '%s\n' "$steam_prefix" | head -n 1)
+    prefix=$(printf '%s\n' "$steam_prefix" | tail -n 1)
+    export SteamAppId
+elif ! test -e "$prefix" && ! test -L "$prefix"; then
+    # TrackMania's separate settings utility must see the game's registry.
+    # Match the shipped pair and replay, not arbitrary neighbours in Downloads.
+    # Never move or merge legacy data: an existing exact prefix always wins.
+    case "${target##*/}" in
+        TmForever.exe|TmForeverLauncher.exe)
+            folder=${target%/*}
+            if test -f "$folder/TmForever.exe" && ! test -L "$folder/TmForever.exe" \
+                && test -f "$folder/TmForeverLauncher.exe" && ! test -L "$folder/TmForeverLauncher.exe" \
+                && test -f "$folder/GameData/Tracks/Replays/Bench.Replay.Gbx"; then
+                main="$user_data_root/proton-prefixes/TmForever-$prefix_key"
+                launcher="$user_data_root/proton-prefixes/TmForeverLauncher-$prefix_key"
+                if test -d "$launcher" && ! test -L "$launcher"; then
+                    prefix=$launcher
+                elif ! test -L "$main" && { test ! -e "$main" || test -d "$main"; }; then
+                    prefix=$main
+                fi
+            fi
+            ;;
+    esac
+fi
+title_id=$(python3 -I /usr/local/bin/portwyn-title-key launch "$target")
+
+# Portwyn.app points this at its log share (/mnt/mac/Shared/PortwynLogs) so the
+# logs land on the Mac as they are written.
+log_dir="${PORTWYN_GAME_LOG_DIR:-$user_cache_root/games}"
+mkdir -p "$log_dir" "$prefix"
+log="$log_dir/$slug.log"
+
+# With Settings > Advanced > Game logs on Verbose, Portwyn.app sets PROTON_LOG.
+# Keep the newest 20 per program so each run has its own log. With Minimal, the
+# default, Proton still writes one short log per program, replaced at each run.
+proton_log=
+if test -n "${PROTON_LOG:-}" && test "${PROTON_LOG}" != 0; then
+    proton_base="${PROTON_LOG_DIR:-/mnt/mac/Shared/PortwynLogs/proton}"
+    run_dir="$proton_base/$slug/$(date -u '+%Y%m%dT%H%M%SZ')-$$"
+    mkdir -p "$run_dir"
+    export PROTON_LOG_DIR="$run_dir"
+    proton_log="$run_dir/$title_id.log"
+    ls -1d "$proton_base/$slug"/*/ 2>/dev/null | sort | head -n -20 | xargs -r rm -rf
+elif test -n "${PROTON_LOG_DIR:-}"; then
+    proton_log="$PROTON_LOG_DIR/$title_id.log"
+fi
+
+{
+    echo "=== $(date -u '+%Y-%m-%dT%H:%M:%SZ') ==="
+    echo "program: $target"
+    echo "prefix:  $prefix"
+    test -z "$steam_prefix" || echo "PORTWYN_STEAM_PREFIX_REUSED:appid=$SteamAppId"
+    test -z "$proton_log" || echo "proton log: $proton_log"
+    echo
+} >>"$log"
+
+started=$(date +%s)
+STEAM_COMPAT_DATA_PATH="$prefix" \
+    python3 -I /usr/local/bin/portwyn-run-logged "$log" proton-run "$target" "$@"
+status=$?
+echo "PORTWYN_GAME_EXIT:title_id=$title_id:status=$status" >>"$log"
+
+# A log from an earlier run says nothing about this one.
+if test "$status" != 0 && test -n "$proton_log" && test -f "$proton_log" &&
+   test "$(date -r "$proton_log" +%s)" -ge "$started"; then
+    if python3 -I /usr/local/bin/portwyn-run-logged "$log" \
+        python3 -I /usr/local/bin/portwyn-deps "$prefix" --offer --program "$target" \
+        --log "$proton_log" --title "$title_id"; then
+        :
+    else
+        deps_status=$?
+        if test "$deps_status" = 10; then
+            cp "$proton_log" "$proton_log.before-dependencies"
+            PORTWYN_DEPS_RELAUNCH=1 STEAM_COMPAT_DATA_PATH="$prefix" \
+                python3 -I /usr/local/bin/portwyn-run-logged "$log" proton-run "$target" "$@"
+            status=$?
+            echo "PORTWYN_GAME_RELAUNCH_EXIT:title_id=$title_id:status=$status" >>"$log"
+        fi
+    fi
+fi
+
+exit "$status"

@@ -1,0 +1,225 @@
+Base: 727948a503f1d90fcfb08c4194a18fdeb3f6a6d0, after 0007 and 0021
+Upstream: https://github.com/FEX-Emu/FEX/issues/6022 (open)
+
+0007 stopped caching every block in a volatile region and compiled all but
+its shared jump stubs again on each visit. .NET games put ordinary code in
+such regions and hung (OpenRA).
+
+Cache and write-trap ordinary blocks there as usual. If a page is rewritten
+within 200 us of being trapped, compile its next visits untracked, 16 at most.
+Use the visited address for crash recovery only in shared stubs.
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -154,7 +154,10 @@ public:
+   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+   void AddVolatileCodeRegion(uint64_t Base, uint64_t Size) override;
+   bool IsVolatileCode(uint64_t Address) const override;
+-  uintptr_t CompileVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
++  void NoteVolatilePageWrite(uint64_t Page) override;
++  std::optional<uintptr_t> CompileVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
++  bool IsSharedVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t BlockRIP) const;
++  bool ShouldTrackVolatilePage(uint64_t Page);
+   uintptr_t TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst);
+   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
+   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
+@@ -542,9 +545,19 @@ private:
+     uint64_t Generation;
+     uint64_t Target;
+     uintptr_t Host;
++    uint64_t BlockBegin;
+     uint8_t Len;
+     uint8_t Bytes[15];
+   };
++  // Ordinary code in a volatile region is tracked by page as usual. A page that is written again soon after it was
++  // trapped is left untracked for its next few visits.
++  struct VolatilePageState {
++    uint64_t TrappedAt;
++    uint32_t Backoff;
++    uint32_t UntrackedVisits;
++  };
++  fextl::unordered_map<uint64_t, VolatilePageState> VolatilePages;
++  std::mutex VolatilePagesMutex;
+   fextl::vector<VolatileCacheEntry> VolatileCache;
+   std::mutex VolatileCacheMutex;
+   struct ReuseEntry {
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -208,7 +208,7 @@ bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* T
+ 
+ uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) {
+   auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+-  if (InlineTail && Thread->VolatileEntryRIP && IsVolatileCode(InlineTail->RIP)) {
++  if (InlineTail && IsSharedVolatileBlock(Thread, InlineTail->RIP)) {
+     return Thread->VolatileEntryRIP;
+   }
+   return InlineTail ? InlineTail->RIP : 0;
+@@ -231,7 +231,7 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
+       // Reconstruct RIP from JIT entries for this block.
+       uint64_t StartingHostPC = BlockBegin;
+       uint64_t StartingGuestRIP = InlineTail->RIP;
+-      if (Thread->VolatileEntryRIP && IsVolatileCode(StartingGuestRIP)) {
++      if (IsSharedVolatileBlock(Thread, StartingGuestRIP)) {
+         // Shared volatile block: its tail names the slot it was first compiled for.
+         StartingGuestRIP = Thread->VolatileEntryRIP;
+       }
+@@ -969,12 +969,58 @@ static uint64_t VolatileKeyHash(const uint8_t* Bytes, uint8_t Len, uint64_t Targ
+   return H ^ (H >> 29);
+ }
+ 
+-// A block in a volatile region. It is never added to the lookup caches, so this runs on every visit. Blocks of the
+-// form [one position-independent instruction][jmp rel8/rel32 out of the region] produce the same host code wherever they
+-// are (the JIT resolves the exit to an absolute target), so they are cached by content for the thread's current code
+-// buffer. Anything else is compiled for this one visit.
+-uintptr_t ContextImpl::CompileVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
++bool ContextImpl::IsSharedVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t BlockRIP) const {
++  return Thread->VolatileBlockBegin && Thread->VolatileBlockBegin == Thread->CurrentFrame->State.InlineJITBlockHeader &&
++         Thread->VolatileBlockGeneration == Thread->CPUBackend->GetCurrentCodeBufferGeneration() && IsVolatileCode(BlockRIP);
++}
++
++static uint64_t VolatileTicks() {
++  uint64_t Ticks;
++  __asm__ volatile("mrs %0, cntvct_el0" : "=r"(Ticks));
++  return Ticks;
++}
++
++static uint64_t VolatileTicksPerSecond() {
++  uint64_t Frequency;
++  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(Frequency));
++  return Frequency;
++}
++
++// Tracking a page costs a write fault and a recompile when it changes, about as much as a few untracked visits.
++static constexpr uint32_t VOLATILE_MAX_BACKOFF = 16;
++static constexpr uint64_t VOLATILE_SHORT_LIVED_US = 200;
++
++void ContextImpl::NoteVolatilePageWrite(uint64_t Page) {
++  std::scoped_lock lk(VolatilePagesMutex);
++  auto It = VolatilePages.find(Page);
++  if (It == VolatilePages.end()) {
++    return;
++  }
++  auto& State = It->second;
++  const bool ShortLived = (VolatileTicks() - State.TrappedAt) < VolatileTicksPerSecond() * VOLATILE_SHORT_LIVED_US / 1'000'000;
++  State.Backoff = ShortLived ? std::min(std::max(State.Backoff * 2, 1u), VOLATILE_MAX_BACKOFF) : 0;
++  State.UntrackedVisits = State.Backoff;
++}
++
++bool ContextImpl::ShouldTrackVolatilePage(uint64_t Page) {
++  std::scoped_lock lk(VolatilePagesMutex);
++  auto& State = VolatilePages[Page];
++  if (State.UntrackedVisits) {
++    --State.UntrackedVisits;
++    return false;
++  }
++  State.TrappedAt = VolatileTicks();
++  return true;
++}
++
++// A block in a volatile region that isn't in the lookup caches. Blocks of the form [one position-independent
++// instruction][jmp rel8/rel32 out of the region] produce the same host code wherever they are (the JIT resolves the exit
++// to an absolute target), so they are cached by content for the thread's current code buffer and never by address.
++// Returns nullopt for any other block, which the caller compiles and tracks as usual, unless its page keeps being
++// rewritten. Then the block is compiled for this one visit.
++std::optional<uintptr_t> ContextImpl::CompileVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
+   Thread->VolatileEntryRIP = GuestRIP;
++  Thread->VolatileBlockBegin = 0;
+ 
+   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 2);
+   Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(GuestRIP));
+@@ -1024,6 +1070,7 @@ uintptr_t ContextImpl::CompileVolatileBlock(FEXCore::Core::InternalThreadState*
+     const void* Buffer = Thread->CPUBackend->GetCurrentCodeBufferPtr();
+     const uint64_t Generation = Thread->CPUBackend->GetCurrentCodeBufferGeneration();
+     uintptr_t Host = 0;
++    uint64_t BlockBegin = 0;
+     {
+       std::scoped_lock lk(VolatileCacheMutex);
+       if (!VolatileCache.empty()) {
+@@ -1033,6 +1080,7 @@ uintptr_t ContextImpl::CompileVolatileBlock(FEXCore::Core::InternalThreadState*
+           if (E.Host && E.Buffer == Buffer && E.Generation == Generation && E.Target == Target && E.Len == Len &&
+               !memcmp(E.Bytes, Bytes, Len)) {
+             Host = E.Host;
++            BlockBegin = E.BlockBegin;
+             break;
+           }
+         }
+@@ -1043,8 +1091,12 @@ uintptr_t ContextImpl::CompileVolatileBlock(FEXCore::Core::InternalThreadState*
+       Thread->FrontendDecoder->DelayedDisownBuffer();
+       Thread->FrontendDecoder->ValidateDisownedOrFree();
+       Thread->OpDispatcher->ValidateDisownedOrFree();
++      Thread->VolatileBlockBegin = BlockBegin;
++      Thread->VolatileBlockGeneration = Generation;
+       return Host;
+     }
++  } else if (ShouldTrackVolatilePage(GuestRIP & FEXCore::Utils::FEX_PAGE_MASK)) {
++    return std::nullopt;
+   }
+ 
+   // Compile for this visit only: no lookup cache entry, no executable-range tracking (so no write trap).
+@@ -1086,6 +1138,7 @@ uintptr_t ContextImpl::CompileVolatileBlock(FEXCore::Core::InternalThreadState*
+     E.Generation = Generation;
+     E.Target = Target;
+     E.Host = reinterpret_cast<uintptr_t>(CodePtr);
++    E.BlockBegin = reinterpret_cast<uint64_t>(CompiledCode.BlockBegin);
+     E.Len = Len;
+     memcpy(E.Bytes, Bytes, Len);
+     __atomic_fetch_add(&VolatileCodeStats.Misses, 1, __ATOMIC_RELAXED);
+@@ -1167,7 +1220,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   }
+ 
+   if (IsVolatileCode(GuestRIP)) {
+-    return CompileVolatileBlock(Thread, GuestRIP);
++    if (auto HostCode = CompileVolatileBlock(Thread, GuestRIP)) {
++      return *HostCode;
++    }
+   }
+ 
+   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -87,6 +87,8 @@ public:
+   ///< blocks are never cached by address.
+   FEX_DEFAULT_VISIBILITY virtual void AddVolatileCodeRegion(uint64_t Base, uint64_t Size) = 0;
+   FEX_DEFAULT_VISIBILITY virtual bool IsVolatileCode(uint64_t Address) const = 0;
++  ///< A trapped page inside a volatile region was written.
++  FEX_DEFAULT_VISIBILITY virtual void NoteVolatilePageWrite(uint64_t Page) = 0;
+ 
+   ///< State reconstruction helpers
+   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
+diff --git a/FEXCore/include/FEXCore/Debug/InternalThreadState.h b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+@@ -116,6 +116,9 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
+ 
+   // Guest RIP of the volatile-region block this thread entered last (see ContextImpl::CompileVolatileBlock).
+   uint64_t VolatileEntryRIP {};
++  // Host block and code buffer of that visit. Only a block shared by content needs VolatileEntryRIP.
++  uint64_t VolatileBlockBegin {};
++  uint64_t VolatileBlockGeneration {};
+   // Hash of the guest bytes of the last decoded compile unit (see ContextImpl::TryReuseBlock).
+   uint64_t ReuseDecodeHash {};
+ 
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -262,6 +262,7 @@ void InvalidationTracker::DetectVolatileRegion(uint64_t FaultAddress) {
+   }
+   const uint64_t Page = FaultAddress & FEXCore::Utils::FEX_PAGE_MASK;
+   if (CTX.IsVolatileCode(Page)) {
++    CTX.NoteVolatilePageWrite(Page);
+     return;
+   }
+   const size_t Idx = (Page >> 12) & 1023;
+@@ -454,9 +455,6 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+         // Trap page by page: the old protection NtProtectVirtualMemory reports is that of the first page only, and a
+         // page is only recorded as trapped if the guest really had it writable (it may have set it read-only since).
+         for (uint64_t Page = Address & FEXCore::Utils::FEX_PAGE_MASK; Page < RangeEnd; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+-          if (CTX.IsVolatileCode(Page)) {
+-            continue;
+-          }
+           void* TmpAddress = reinterpret_cast<void*>(Page);
+           SIZE_T TmpSize = FEXCore::Utils::FEX_PAGE_SIZE;
+           ULONG TmpProt = 0;
