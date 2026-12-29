@@ -79,12 +79,12 @@ if strings -a "$library" | grep -E -q "$project_dir|/Users/"; then
     echo 'libslirp embeds a build-machine path' >&2
     exit 1
 fi
-python3 - "$output" "$version" "$source_sha" "$project_dir" "$meson_version" "$minimum_macos" <<'PY'
+python3 - "$output" "$version" "$archive" "$project_dir" "$meson_version" "$minimum_macos" <<'PY'
 import hashlib,json,sys
 from pathlib import Path
-out,version,digest,root,meson,minimum=Path(sys.argv[1]),sys.argv[2],sys.argv[3],Path(sys.argv[4]),sys.argv[5],sys.argv[6]
+out,version,archive,root,meson,minimum=Path(sys.argv[1]),sys.argv[2],Path(sys.argv[3]),Path(sys.argv[4]),sys.argv[5],sys.argv[6]
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
-(out/'build.lock').write_text(json.dumps({'version':version,'source_sha256':digest,
+(out/'build.lock').write_text(json.dumps({'version':version,'source_sha256':sha(archive),
     'meson':meson,'minimum_macos':minimum,
     'builder_sha256':sha(root/'scripts/build/host/build-slirp-host'),
     'glib_library_sha256':sha(root/'build/runtime/glib-host/lib/libglib-2.0.0.dylib'),
